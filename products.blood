@@ -9,6 +9,19 @@ priv struct Product {
     team: str,
 }
 
+priv struct AppIdentity {
+    id: str,
+    team: str,
+}
+
+// Generic keys encode only a fixed Applications folder and one validated
+// single-component bundle name. They never encode arbitrary paths. 108 bytes
+// leaves room for the fixed 19-digit ID, prefixes and Trash's ".app" suffix
+// inside the 255-byte filesystem name limit.
+priv const GENERIC_STEM_MAX: u64 = 108
+priv const GENERIC_GLOBAL: str = "gapp."
+priv const GENERIC_LOCAL: str = "glocal."
+
 priv const PRODUCTS: [Product; 10] = [
     Product { alias: "zed", name: "Zed", id: "dev.zed.Zed", team: "MQ55VZLNZQ" },
     Product { alias: "bruno", name: "Bruno", id: "com.usebruno.app", team: "W7LPPWA48L" },
@@ -33,6 +46,9 @@ priv fn product(name: str) -> Option<Product> {
 }
 
 priv fn product_key(key: str) -> Option<Product> {
+    if !(key.starts_with("app.") || key.starts_with("local.") || key.starts_with("logs.") || key.starts_with("cache.")) {
+        return .None
+    }
     let parts = key.split(".")
     if parts.len() != 2 { return .None }
     let .Some(p) = product(parts[1]) else { return .None }
@@ -40,7 +56,147 @@ priv fn product_key(key: str) -> Option<Product> {
     .Some(move p)
 }
 
-priv fn bundle_key(key: str) -> bool { key.starts_with("app.") || key.starts_with("local.") }
+priv fn generic_key(key: str) -> bool {
+    key.starts_with(GENERIC_GLOBAL) || key.starts_with(GENERIC_LOCAL)
+}
+
+priv fn bundle_key(key: str) -> bool {
+    key.starts_with("app.") || key.starts_with("local.") || generic_key(key)
+}
+
+priv fn generic_stem_ok(stem: str) -> bool {
+    review_name(stem) && printable(stem) && stem.len() <= GENERIC_STEM_MAX &&
+        !std.text.ascii_lower_str(stem).ends_with(".app")
+}
+
+priv fn generic_key_for(global: bool, stem: str) -> Option<str> {
+    if !generic_stem_ok(stem) { return .None }
+    let bytes = std.bytes.of_str(stem)
+    let hex = ""
+    std.enc.push_hex(mut hex, bytes, bytes.len())
+    .Some(if global { "gapp.$hex" } else { "glocal.$hex" })
+}
+
+priv fn generic_cache(global: bool, stem: str) -> Option<Cache> {
+    let .Some(key) = generic_key_for(global, stem) else { return .None }
+    .Some(Cache {
+        key: move key,
+        parent: if global { "/Applications" } else { "Applications" },
+        leaf: "$stem.app",
+    })
+}
+
+priv fn generic_cache_for(key: str) -> Option<Cache> {
+    let global = key.starts_with(GENERIC_GLOBAL)
+    let prefix = if global { GENERIC_GLOBAL } else if key.starts_with(GENERIC_LOCAL) { GENERIC_LOCAL } else { return .None }
+    if key.len() <= prefix.len() { return .None }
+    let hex = key[prefix.len()..key.len()]
+    if hex.is_empty() || hex.len() % 2 != 0 || hex.len() > GENERIC_STEM_MAX * 2 || !std.enc.is_lower_hex(hex) {
+        return .None
+    }
+    let bytes = try { std.text.from_hex(hex)? } catch { std.Malformed { .. } => return .None }
+    let stem = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => return .None }
+    let .Some(item) = generic_cache(global, stem) else { return .None }
+    if item.key != key { return .None }
+    .Some(move item)
+}
+
+priv fn generic_for_path(home: str, path: str) -> Option<Cache> {
+    let global = path.starts_with("/Applications/")
+    let local = path.starts_with("$home/Applications/")
+    if !global && !local { return .None }
+    let prefix = if global { "/Applications/" } else { "$home/Applications/" }
+    if !path.starts_with(prefix) || path.len() <= prefix.len() { return .None }
+    let leaf = path[prefix.len()..path.len()].clone()
+    if leaf.is_empty() || leaf.contains("/") || leaf.len() <= 4 || !leaf.ends_with(".app") {
+        return .None
+    }
+    let stem = leaf[0..(leaf.len() - 4)].clone()
+    generic_cache(global, stem)
+}
+
+priv fn valid_team(team: str) -> bool {
+    if team.len() != 10 { return false }
+    for i in 0..team.len() {
+        let b = team.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+priv fn parse_team(output: str) -> Option<str> {
+    let found: Option<str> = .None
+    for line in output.lines() {
+        if !line.starts_with("TeamIdentifier=") { continue }
+        let value = line["TeamIdentifier=".len()..line.len()]
+        if !valid_team(value) || found is .Some(_) { return .None }
+        found = .Some(value.clone())
+    }
+    found
+}
+
+priv fn developer_rule(id: str, team: str) -> Option<str> {
+    if !valid_id(id) || !valid_team(team) { return .None }
+    .Some("identifier \"$id\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"")
+}
+
+priv fn generic_name_blocked(name: str, folder: bool) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains("uninstall") || lower == "loginitems" || lower == "launchagents" ||
+        lower == "launchdaemons" || lower == "launchservices" || lower == "privilegedhelpertools" ||
+        lower == "systemextensions" { return true }
+    for suffix in [".app", ".appex", ".xpc", ".kext", ".systemextension", ".dext", ".plugin", ".prefpane", ".bundle"] {
+        if lower.ends_with(suffix) { return true }
+    }
+    if folder {
+        for blocked in ["library", "plugins", "plug-ins", "xpccomponents", "xpcservices", "helpers",
+                        "extensions", "updaters", "installers"] {
+            if lower == blocked { return true }
+        }
+    }
+    false
+}
+
+// Generic identity comes only from a plain, sealed bundle and its Developer
+// ID Application certificate. It is not a pinned Team ID: the reviewed
+// identity is derived from the bundle and shown before confirmation. Fixed
+// catalog bundle IDs stay on their pinned products.
+priv fn generic_identity(path: str) -> Option<AppIdentity> needs { std.sys.Fs, std.sys.Process } {
+    if !(path_state(path, .Dir) is .Present) { return .None }
+    let root = try { std.sys.Fs.list_lossless(path)? } catch { std.sys.IoError { .. } => return .None }
+    if !root.invalid.is_empty() || root.entries.len() != 1 || root.entries[0].name != "Contents" ||
+        root.entries[0].kind != .Dir { return .None }
+    let contents = "$path/Contents"
+    let direct = try { std.sys.Fs.list_lossless(contents)? } catch { std.sys.IoError { .. } => return .None }
+    if !direct.invalid.is_empty() { return .None }
+    for entry in direct.entries {
+        if (entry.kind != .Dir && entry.kind != .File) || !printable(entry.name) ||
+            generic_name_blocked(entry.name, entry.kind == .Dir) { return .None }
+    }
+    let info = "$contents/Info.plist"
+    let .Some(id) = plist(info, true) else { return .None }
+    if !valid_id(id) || product(id) is .Some(_) { return .None }
+    if plist_field(info, "CFBundlePackageType") != .Some("APPL") { return .None }
+    let .Some(executable) = plist_field(info, "CFBundleExecutable") else { return .None }
+    if !review_name(executable) || generic_name_blocked(executable, false) { return .None }
+    let macos = "$contents/MacOS"
+    if !(path_state(macos, .Dir) is .Present) { return .None }
+    let entries = try { std.sys.Fs.list_lossless(macos)? } catch { std.sys.IoError { .. } => return .None }
+    if !entries.invalid.is_empty() || entries.entries.len() != 1 || entries.entries[0].name != executable {
+        return .None
+    }
+    let executable_path = "$macos/$executable"
+    if !(path_state(executable_path, .File) is .Present) { return .None }
+    let executable_stat = try { std.sys.Fs.lstat(executable_path)? } catch { std.sys.IoError { .. } => return .None }
+    if executable_stat.kind != .File || (executable_stat.mode & 0o100) == 0 { return .None }
+    let .Some(display) = capture_stderr("/usr/bin/codesign", ["-d", "--verbose=4", path.clone()]) else { return .None }
+    let .Some(team) = parse_team(display) else { return .None }
+    let .Some(rule) = developer_rule(id, team) else { return .None }
+    if capture("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R=$rule", path.clone()]) is .None {
+        return .None
+    }
+    .Some(AppIdentity { id: move id, team: move team })
+}
 
 priv fn product_target(key: str) -> Option<Cache> {
     let .Some(p) = product_key(key) else { return .None }
@@ -63,7 +219,7 @@ priv fn trash_leaf(id: str, key: str) -> str { if bundle_key(key) { "Purge-$id.a
 
 priv fn signed_product(path: str, p: Product) -> bool needs { std.sys.Fs, std.sys.Process } {
     if plist("$path/Contents/Info.plist", true) != .Some(p.id.clone()) { return false }
-    let rule = "identifier \"${p.id}\" and anchor apple generic and certificate leaf[subject.OU] = \"${p.team}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    let .Some(rule) = developer_rule(p.id, p.team) else { return false }
     capture("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R=$rule", path.clone()]) is .Some(_)
 }
 
@@ -82,8 +238,66 @@ priv fn removal_block(r: Review, expected: str) -> str {
     ""
 }
 
+priv fn generic_target(id: str, stem: str) -> Option<Browser> {
+    let .Some(app) = target_for(id) else { return .None }
+    if app.folder.is_empty() { app.folder = stem.clone() }
+    .Some(move app)
+}
+
+priv fn generic_recovery_path(home: str, cache: Cache, path: str) -> bool {
+    if !generic_key(cache.key) { return false }
+    let vault = "$home/$VAULT/"
+    let payload_suffix = "/payload.app"
+    if path.starts_with(vault) && path.ends_with(payload_suffix) &&
+        path.len() > vault.len() + payload_suffix.len() {
+        let id = path[vault.len()..(path.len() - payload_suffix.len())]
+        if id.contains("/") { return false }
+        let .Some(item) = operation_cache(id) else { return false }
+        return item.key == cache.key
+    }
+    let trash = "$home/.Trash/Purge-"
+    let suffix = ".app"
+    if path.starts_with(trash) && path.ends_with(suffix) &&
+        path.len() > trash.len() + suffix.len() {
+        let id = path[trash.len()..(path.len() - suffix.len())]
+        if id.contains("/") { return false }
+        let .Some(item) = operation_cache(id) else { return false }
+        return item.key == cache.key
+    }
+    false
+}
+
+priv fn check_generic(home: str, dev: u64, ui: Screen, key: str, path: str, staging: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(cache) = cache_for(key) else { return "Unsupported generic app key." }
+    if staging {
+        if path != original(home, cache) { return "Unexpected app path." }
+    } else if !generic_recovery_path(home, cache, path) {
+        return "Unexpected app path."
+    }
+    if key.starts_with(GENERIC_GLOBAL) {
+        let .Some(login) = capture("/usr/bin/id", ["-un"]) else { return "Login unavailable." }
+        if home != "/Users/${login.trim()}" { return "Global app moves require your standard login home." }
+    }
+    let .Some(identity) = generic_identity(path) else {
+        return "Developer ID, bundle metadata, layout or sealed signature verification failed."
+    }
+    let stem = cache.leaf[0..(cache.leaf.len() - 4)].clone()
+    let .Some(target) = generic_target(identity.id, stem) else { return "Unsupported bundle identifier." }
+    let r = investigate(home, dev, .Some(move target), false, ui, Set.new())
+    let block = removal_block(r, if staging { path.clone() } else { "" })
+    if !block.is_empty() { return block }
+    // A process launched from the recovery folder must also block the move.
+    let .Some(ps) = capture("/bin/ps", ["-axww", "-o", "comm="]) else { return "Cannot check active applications." }
+    if ps.trim().is_empty() || ps.contains("$path/") || ps.contains("/${cache.leaf}/") {
+        return "Possible active application. Quit it before continuing."
+    }
+    ""
+}
+
 priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, staging: bool) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if generic_key(key) { return check_generic(home, dev, ui, key, path, staging) }
     let .Some(p) = product_key(key) else { return "" }
     if key.starts_with("app.") {
         let .Some(login) = capture("/usr/bin/id", ["-un"]) else { return "Login unavailable." }
@@ -139,7 +353,15 @@ priv fn extra_entry(key: str, section: str, name: str, depth: u64, folder: bool)
     if !bundle_key(key) { return false }
     if depth == 0 { return folder && name == "Contents" }
     let lower = std.text.ascii_lower_str(name)
-    !lower.contains("uninstall") && lower != "loginitems" && lower != "launchagents" &&
-        lower != "launchdaemons" && lower != "launchservices" && lower != "privilegedhelpertools" &&
-        lower != "systemextensions" && !lower.ends_with(".kext") && !lower.ends_with(".systemextension")
+    if lower.contains("uninstall") || lower == "loginitems" || lower == "launchagents" ||
+        lower == "launchdaemons" || lower == "launchservices" || lower == "privilegedhelpertools" ||
+        lower == "systemextensions" || lower.ends_with(".kext") || lower.ends_with(".systemextension") {
+        return false
+    }
+    if generic_key(key) {
+        // Generic moves stay limited to plain app bundles. Nested bundles,
+        // extensions and helper/installer folders need guided review.
+        if generic_name_blocked(name, folder) { return false }
+    }
+    true
 }

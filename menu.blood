@@ -129,45 +129,191 @@ priv fn product_status(home: str, p: Product, ps: str) -> str needs { std.sys.Fs
     ""
 }
 
+priv fn catalog_path(home: str, path: str) -> bool {
+    for p in PRODUCTS {
+        if path == "/Applications/${p.name}.app" || path == "$home/Applications/${p.name}.app" { return true }
+    }
+    false
+}
+
+priv fn app_paths(home: str, mut listing: Review) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for dir in ["/Applications", "$home/Applications"] {
+        let names = entries(dir, mut listing)
+        for name in names {
+            if std.text.ascii_lower_str(name).ends_with(".app") { paths.push("$dir/$name") }
+        }
+    }
+    move paths
+}
+
+priv fn generic_picker_reason(home: str, path: str, declared: str, declared_ids: Vec<str>, ps: str) -> str {
+    if generic_for_path(home, path) is .None { return "Unsupported bundle name" }
+    if ps.trim().is_empty() { return "Process check unavailable" }
+    if ps.contains("$path/") { return "Running · quit first" }
+    if declared.is_empty() { return "Missing or unreadable Info.plist" }
+    if product(declared) is .Some(_) { return "Fixed catalog bundle ID in a nonstandard app · guided removal only" }
+    if !valid_id(declared) { return "Unsupported bundle identifier" }
+    let copies: u64 = 0
+    for j in 0..declared_ids.len() {
+        if std.text.eq_ignore_ascii_case(declared_ids[j], declared) { copies += 1 }
+    }
+    if copies > 1 { return "Multiple copies ($declared)" }
+    ""
+}
+
 priv fn pick_product(home: str, interactive: bool, ui: Screen) -> str
     needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let options: Vec<str> = []
     let blocked = ""
     let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
-    std.sys.Stdio.write_out("\n  ◆ Purge  /  Remove a signed app\n\n  Publisher checked · full review after selection\n\n")?
+    std.sys.Stdio.write_out("\n  ◆ Purge  /  Remove a Developer ID-signed app\n\n  Initial checks · full review after selection\n\n")?
     for p in PRODUCTS {
         show_status(ui, "Checking ${p.name}…")
         let reason = product_status(home, p, ps)
         clear_status(ui)
         if reason == "absent" { continue }
         if !reason.is_empty() { blocked.push("  · ${p.name}  ·  $reason\n"); continue }
-        options.push(p.alias.clone())
-        std.sys.Stdio.write_out("  ${options.len()}. ${p.name}  ·  ${p.id}\n")?
+        let local = path_state("$home/Applications/${p.name}.app", .Dir) is .Present
+        let key = if local { "local.${p.alias}" } else { "app.${p.alias}" }
+        options.push(key)
+        std.sys.Stdio.write_out("  ${options.len()}. ${p.name}  ·  ${p.id}  ·  Team ${p.team}\n")?
+    }
+    let listing = Review { id: "" }
+    let paths = app_paths(home, mut listing)
+    if !listing.gaps.is_empty() {
+        std.sys.Stdio.write_out("\n  App listing incomplete. Automatic generic removal is off.\n")?
+        for gap in listing.gaps { std.sys.Stdio.write_out("  · $gap\n")? }
+        return ""
+    }
+    let declared_ids: Vec<str> = []
+    for i in 0..paths.len() {
+        let id = plist("${paths[i]}/Contents/Info.plist", true) ?? ""
+        declared_ids.push(move id)
+    }
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        if catalog_path(home, path) { continue }
+        let .Some(cache) = generic_for_path(home, path) else {
+            blocked.push("  · $path  ·  Unsupported bundle name\n")
+            continue
+        }
+        match path_state(path, .Dir) {
+            .Present => {},
+            .Missing => continue,
+            .Error(reason) | .Skipped(reason) => {
+                blocked.push("  · $path  ·  $reason\n")
+                continue
+            },
+        }
+        let reason = generic_picker_reason(home, path, declared_ids[i], declared_ids, ps)
+        if !reason.is_empty() {
+            blocked.push("  · $path  ·  $reason\n")
+            continue
+        }
+        show_status(ui, "Verifying $path…")
+        let identity = generic_identity(path)
+        clear_status(ui)
+        let .Some(identity) = identity else {
+            blocked.push("  · $path  ·  Plain Developer ID-signed bundle unverified\n")
+            continue
+        }
+        let shown = if path.starts_with("/Applications/") { path.clone() } else { "~/Applications/${cache.leaf}" }
+        options.push(cache.key.clone())
+        std.sys.Stdio.write_out("  ${options.len()}. ${cache.leaf}  ·  ${identity.id}  ·  Team ${identity.team}\n     $shown\n")?
     }
     if !blocked.is_empty() { std.sys.Stdio.write_out("\n  ${ink(ui, "33", "Kept in place")}\n$blocked")? }
-    std.sys.Stdio.write_out("\n  Other apps: purge-mac uninstall \"App Name\" for guided removal.\n")?
+    std.sys.Stdio.write_out("\n  Only plain Developer ID-signed apps can be staged. Complex, unsigned, Apple-signed or renamed catalog apps need guided removal: purge-mac uninstall \"App Name\".\n")?
     if !interactive { return "" }
     pick(options)?
 }
 
-priv fn remove_product(home: str, dev: u64, name: str, apply: bool, ui: Screen) -> u8
+priv fn matching_app_paths(home: str, leaf: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let listing = Review { id: "" }
+    for dir in ["/Applications", "$home/Applications"] {
+        let names = entries(dir, mut listing)
+        for name in names {
+            if std.text.eq_ignore_ascii_case(name, leaf) { found.push("$dir/$name") }
+        }
+    }
+    if !listing.gaps.is_empty() { return .None }
+    .Some(move found)
+}
+
+priv fn generic_candidate(home: str, value: str) -> Option<Cache>
+    needs { std.sys.Fs, std.sys.Process } {
+    if !review_name(value) { return .None }
+    let is_file = std.text.ascii_lower_str(value).ends_with(".app")
+    let stem = if is_file { value[0..(value.len() - 4)].clone() } else { value.clone() }
+    if !stem.is_empty() {
+        let leaf = if is_file { value.clone() } else { "$stem.app" }
+        let .Some(found) = matching_app_paths(home, leaf) else { return .None }
+        if found.len() > 1 { return .None }
+        if found.len() == 1 { return generic_for_path(home, found[0].clone()) }
+    }
+    if !valid_id(value) || product(value) is .Some(_) { return .None }
+    let listing = Review { id: "" }
+    let paths = app_paths(home, mut listing)
+    if !listing.gaps.is_empty() { return .None }
+    // Any unreadable bundle makes uniqueness unprovable. Fail closed rather
+    // than skipping a candidate that might share this bundle ID.
+    let matches: Vec<str> = []
+    for path in paths {
+        if system_safari(path) { continue }
+        let .Some(id) = plist("$path/Contents/Info.plist", true) else { return .None }
+        if std.text.eq_ignore_ascii_case(id, value) { matches.push(path.clone()) }
+    }
+    if matches.len() != 1 { return .None }
+    generic_for_path(home, matches[0].clone())
+}
+
+priv fn resolve_generic_key(home: str, value: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } {
+    let .Some(cache) = generic_candidate(home, value) else { return .None }
+    let path = original(home, cache)
+    if generic_identity(path) is .Some(_) { .Some(cache.key) } else { .None }
+}
+
+priv fn resolve_removal_key(home: str, name: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } {
+    if product(name) is .Some(p) {
+        let local = path_state("$home/Applications/${p.name}.app", .Dir) is .Present
+        return .Some(if local { "local.${p.alias}" } else { "app.${p.alias}" })
+    }
+    resolve_generic_key(home, name)
+}
+
+priv fn remove_key(home: str, dev: u64, key: str, apply: bool, ui: Screen) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools } fails { std.sys.IoError } {
-    let .Some(p) = product(name) else { return 2 }
-    let first = investigate(home, dev, target_for(p.id), false, ui, Set.new())
+    let .Some(cache) = cache_for(key) else { return 2 }
+    let app_path = original(home, cache)
+    let selected: Option<Browser> = if product_key(key) is .Some(p) {
+        target_for(p.id)
+    } else {
+        let .Some(identity) = generic_identity(app_path) else {
+            std.sys.Stdio.write_out("  Stopped: Publisher, signature or plain bundle layout unverified.\n  Try purge-mac uninstall \"${cache.leaf}\" for guided manual removal.\n")?
+            return 1
+        }
+        let stem = cache.leaf[0..(cache.leaf.len() - 4)].clone()
+        generic_target(identity.id, stem)
+    }
+    let .Some(selected) = selected else { return 2 }
+    let first_target = Browser { id: selected.id.clone(), folder: selected.folder.clone() }
+    let first = investigate(home, dev, .Some(move first_target), false, ui, Set.new())
     std.sys.Stdio.write_out(review_text(first, ui, .None))?
-    let local = "$home/Applications/${p.name}.app"
-    let global = "/Applications/${p.name}.app"
-    let here = path_state(local, .Dir) is .Present
-    let expected = if here { local.clone() } else { global.clone() }
-    let block = removal_block(first, expected)
+    let block = removal_block(first, app_path)
     if !block.is_empty() {
-        std.sys.Stdio.write_out("  Stopped: $block\n  Try purge-mac uninstall ${p.alias} for guided manual removal.\n")?
+        if product_key(key) is .Some(p) {
+            std.sys.Stdio.write_out("  Stopped: $block\n  Try purge-mac uninstall ${p.alias} for guided manual removal.\n")?
+        } else {
+            std.sys.Stdio.write_out("  Stopped: $block\n  Try purge-mac uninstall \"${cache.leaf}\" for guided manual removal.\n")?
+        }
         return 1
     }
-    let key = if here { "local.${p.alias}" } else { "app.${p.alias}" }
     let code = recover_command(home, dev, "clean", key, apply)
     if code != 0 || !apply { return code }
-    let after = investigate(home, dev, target_for(p.id), false, ui, previous_jobs(first))
+    let after = investigate(home, dev, .Some(move selected), false, ui, previous_jobs(first))
     std.sys.Stdio.write_out(review_text(after, ui, .Some(move first)))?
     if !removal_block(after, "").is_empty() {
         std.sys.Stdio.write_out("  App moved. Follow-up checks incomplete or another copy or service was found. Keep remaining data.\n")?
@@ -175,6 +321,15 @@ priv fn remove_product(home: str, dev: u64, name: str, apply: bool, ui: Screen) 
     }
     std.sys.Stdio.write_out("  Data kept. Use Clean up to inspect individual eligible logs or caches.\n")?
     0
+}
+
+priv fn remove_named(home: str, dev: u64, name: str, apply: bool, ui: Screen) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools } fails { std.sys.IoError } {
+    let .Some(key) = resolve_removal_key(home, name) else {
+        std.sys.Stdio.write_out("  Cannot identify one installed removable Developer ID-signed app by that name or bundle ID.\n  Use its app filename or bundle ID, or purge-mac uninstall for guided removal.\n")?
+        return 2
+    }
+    remove_key(home, dev, key, apply, ui)?
 }
 
 priv fn actions(home: str, dev: u64, cmd: str, arg: str, apply: bool, ui: Screen) -> u8
@@ -187,11 +342,15 @@ priv fn actions(home: str, dev: u64, cmd: str, arg: str, apply: bool, ui: Screen
         std.sys.Stdio.eprintln("Choose an item in a terminal or specify an app or operation ID.")
         return 2
     }
-    let name = if choose && cmd == "clean" { clean_choices(home, dev, true, ui)? }
-        else if choose && cmd == "remove" { pick_product(home, true, ui)? } else { arg.clone() }
-    if name.is_empty() && (cmd == "clean" || cmd == "remove") { return 0 }
-    if cmd == "remove" { remove_product(home, dev, name, apply || choose, ui)? }
-    else { recover_command(home, dev, cmd, name, apply || choose) }
+    if cmd == "remove" {
+        let key = if choose { pick_product(home, true, ui)? } else { arg.clone() }
+        if choose && key.is_empty() { return 0 }
+        if !choose { return remove_named(home, dev, key, apply, ui)? }
+        return remove_key(home, dev, key, apply || choose, ui)?
+    }
+    let name = if choose && cmd == "clean" { clean_choices(home, dev, true, ui)? } else { arg.clone() }
+    if name.is_empty() && cmd == "clean" { return 0 }
+    recover_command(home, dev, cmd, name, apply || choose)
 }
 
 priv fn menu(home: str, dev: u64, ui: Screen) -> u8

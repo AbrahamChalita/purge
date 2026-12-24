@@ -184,3 +184,476 @@ test "picker binds the displayed row to its ID and never accepts a path" {
         }
     }
 }
+
+priv fn hex_text(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = ""
+    std.enc.push_hex(mut out, bytes, bytes.len())
+    move out
+}
+
+priv fn make_plain_bundle(path: str, id: str, executable: str, package_type: str, mode: u32) -> bool
+    needs { std.sys.Fs, std.os.Libc } {
+    try {
+        std.sys.Fs.make_dir_all("$path/Contents/MacOS")?
+        let xml = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$id</string><key>CFBundlePackageType</key><string>$package_type</string><key>CFBundleExecutable</key><string>$executable</string></dict></plist>"
+        std.sys.write_text("$path/Contents/Info.plist", xml)?
+        let file = std.os.open("$path/Contents/MacOS/$executable", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, mode)?
+        defer std.os.close_quiet(move file)
+        std.os.write_all(file, "fixture executable")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.os.Errno { .. } => false,
+    }
+}
+
+test "generic app keys encode only bounded Applications names" {
+    let .Some(global) = generic_key_for(true, "Fixture App") else { assert false; return }
+    assert global == "gapp.4669787475726520417070"
+    let .Some(cache) = cache_for(global) else { assert false; return }
+    assert cache.parent == "/Applications" && cache.leaf == "Fixture App.app"
+    assert original("/Users/me", cache) == "/Applications/Fixture App.app"
+    assert payload(global) == "payload.app"
+    let .Some(local) = generic_key_for(false, "Fixture App") else { assert false; return }
+    let .Some(local_cache) = cache_for(local) else { assert false; return }
+    assert local_cache.parent == "Applications"
+    assert original("/Users/me", local_cache) == "/Users/me/Applications/Fixture App.app"
+    assert generic_for_path("/Users/me", "/Applications/Fixture App.app") is .Some(_)
+    assert generic_for_path("/Users/me", "/Users/me/Applications/Fixture App.app") is .Some(_)
+    for path in ["/Applications/Fixture App.app/Contents", "/Applications/../Fixture App.app",
+                 "/Applications/Fixture App.txt", "/Applications/Fixture.app.app", "/tmp/Fixture.app"] {
+        assert generic_for_path("/Users/me", path) is .None
+    }
+    for bad in ["", ".hidden", "-dash", "a/b", "a:b", "Foo.app", " trailing", "trailing "] {
+        assert generic_key_for(true, bad) is .None
+    }
+    let long = std.text.repeat("a", GENERIC_STEM_MAX + 1)
+    assert generic_key_for(true, long) is .None
+    let max = std.text.repeat("a", GENERIC_STEM_MAX)
+    let .Some(max_key) = generic_key_for(false, max) else { assert false; return }
+    let .Some(max_cache) = cache_for(max_key) else { assert false; return }
+    assert max_cache.leaf.len() == GENERIC_STEM_MAX + 4
+    let max_id = "1798086659027470000-$max_key"
+    assert operation_cache(max_id) is .Some(_)
+    assert trash_leaf(max_id, max_key).len() <= 255
+    // Malformed, uppercase, non-UTF-8, traversal and app-suffixed encodings fail closed.
+    for bad_key in ["gapp.", "gapp.0", "gapp.zz", "gapp.${std.text.ascii_upper_str(hex_text("Zed"))}",
+                    "gapp.${hex_text(".hidden")}", "gapp.${hex_text("../escape")}",
+                    "gapp.${hex_text("Foo.app")}", "glocal.${hex_text("")}"] {
+        assert cache_for(bad_key) is .None
+    }
+    let .Some(base) = generic_key_for(true, "Fixture") else { assert false; return }
+    let hex = base["gapp.".len()..base.len()].clone()
+    assert cache_for("logs.$base") is .None
+    assert cache_for("cache.$base") is .None
+    assert cache_for("local.$base") is .None
+    assert operation_cache("1798086659027470000-logs.gapp.$hex") is .None
+    assert operation_cache("1798086659027470000-gapp.${hex_text("../escape")}") is .None
+    let unicode = generic_key_for(true, "Caf\u{e9} App")
+    assert unicode is .Some(_)
+}
+
+test "generic publisher helpers require Developer ID and reject malformed metadata" {
+    assert valid_team("W7LPPWA48L") && valid_team("0000000000")
+    for bad in ["", "W7LPPWA48", "W7LPPWA48LL", "w7lppwa48l", "W7LP-PWA48", "W7LPPWA48!"] {
+        assert !valid_team(bad)
+    }
+    assert parse_team("Identifier=x\nTeamIdentifier=W7LPPWA48L\n") == .Some("W7LPPWA48L")
+    assert parse_team("TeamIdentifier=W7LPPWA48L\nTeamIdentifier=W7LPPWA48L\n") is .None
+    assert parse_team("TeamIdentifier=not set\n") is .None
+    assert parse_team("Identifier=x\n") is .None
+    let .Some(rule) = developer_rule("com.example.App", "W7LPPWA48L") else { assert false; return }
+    assert rule.contains("anchor apple generic")
+    assert rule.contains("1.2.840.113635.100.6.2.6")
+    assert rule.contains("1.2.840.113635.100.6.1.13")
+    assert rule.contains("leaf[subject.OU] = \"W7LPPWA48L\"")
+    assert developer_rule("com.apple.finder", "W7LPPWA48L") is .None
+    assert developer_rule("com.example.App", "bad") is .None
+    // Generic eligibility is restricted to plain app layouts.
+    let .Some(key) = generic_key_for(true, "Fixture") else { assert false; return }
+    assert !cache_entry(key, "Contents", "Helpers", 2, true)
+    assert !cache_entry(key, "Contents", "Embedded.app", 4, true)
+    assert !cache_entry(key, "Contents", "Updates.bundle", 3, false)
+    assert !cache_entry(key, "Contents", "Uninstall Tool", 3, false)
+    assert !cache_entry(key, "Contents", "XPCServices", 3, true)
+    assert !cache_entry(key, "Contents", "LaunchAgents", 3, true)
+    assert !cache_entry(key, "Contents", "Tool.appex", 3, true)
+    assert cache_entry(key, "Contents", "Resources", 2, true)
+    assert cache_entry(key, "Contents", "Info.plist", 2, false)
+    assert generic_name_blocked("Uninstall Helper", false)
+    assert generic_name_blocked("LoginItems", false)
+    assert generic_name_blocked("Library", true)
+    assert !generic_name_blocked("Library", false)
+    assert !generic_name_blocked("Resources", true)
+    assert generic_name_blocked("Helper.APP", true)
+    assert cache_entry(key, "Contents", "Frameworks", 1, true)
+    assert cache_entry(key, "Contents", "Test.framework", 2, true)
+    assert cache_entry(key, "Contents", "Versions", 3, true)
+    assert !cache_entry(key, "Contents", "Plug-ins", 2, true)
+    let .Some(fallback) = generic_target("com.example.fixture", "Fixture App") else { assert false; return }
+    assert fallback.folder == "Fixture App"
+    let .Some(mapped) = generic_target("com.google.Chrome", "Fixture App") else { assert false; return }
+    assert mapped.folder == "Google/Chrome"
+}
+
+test "unsigned plain generic app fails the real signature gate" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic-unsigned")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let path = "$home/Applications/Fixture.app"
+        std.sys.Fs.make_dir_all("$path/Contents/MacOS")?
+        std.sys.write_text("$path/Contents/Info.plist", "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.fixture</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleExecutable</key><string>Fixture</string></dict></plist>")?
+        let file = std.os.open("$path/Contents/MacOS/Fixture", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o755)?
+        defer std.os.close_quiet(move file)
+        std.os.write_all(file, "unsigned fixture")?
+        assert plist("$path/Contents/Info.plist", true) == .Some("com.example.fixture")
+        assert product("com.example.fixture") is .None
+        assert generic_identity(path) is .None
+        // A fixed catalog identifier in a nonstandard app is never generic.
+        let renamed = "$home/Applications/Renamed.app"
+        assert make_plain_bundle(renamed, "com.usebruno.app", "Renamed", "APPL", 0o755)
+        assert product("com.usebruno.app") is .Some(_)
+        assert generic_identity(renamed) is .None
+    }
+}
+
+test "simulated generic app stages, trashes and restores only its bundle" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let bundle = "$home/Applications/Fixture App.app"
+        let profile = "$home/Library/Application Support/Fixture App"
+        for dir in ["$bundle/Contents/MacOS", "$bundle/Contents/Resources", profile.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.write_text("$bundle/Contents/Info.plist", "metadata")?
+        std.sys.write_text("$bundle/Contents/MacOS/Fixture", "binary")?
+        std.sys.write_text("$bundle/Contents/Resources/data", "resource")?
+        std.sys.write_text("$profile/private", "keep")?
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let .Some(key) = generic_key_for(false, "Fixture App") else { assert false; return }
+        assert recover_command(home, dev, "clean", key, false) == 0
+        assert probe(home, dev, VAULT, .Dir) is .Missing
+        assert std.sys.Fs.read_text("$bundle/Contents/MacOS/Fixture")? == "binary"
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+        assert recover_command(home, dev, "clean", key, true) == 0
+        assert probe(home, dev, "Applications/Fixture App.app", .Dir) is .Missing
+        let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+        let id = ""
+        for item in list.entries {
+            if item.name.ends_with("-$key") { id = item.name.clone() }
+        }
+        assert !id.is_empty()
+        assert std.sys.Fs.read_text("$home/$VAULT/$id/payload.app/Contents/MacOS/Fixture")? == "binary"
+        assert std.sys.Fs.read_text("$profile/private")? == "keep"
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("org.example.Fixture")
+        assert recover_command(home, dev, "clean", "logs.$key", false) == 2
+        std.sys.Stdio.CaptureControl.feed_text("trash $id\n")
+        assert recover_command(home, dev, "trash", id, true) == 0
+        assert std.sys.Fs.read_text("$home/.Trash/Purge-$id.app/Contents/Resources/data")? == "resource"
+        assert probe(home, dev, "$VAULT/$id/payload.app", .Dir) is .Missing
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert std.sys.Fs.read_text("$bundle/Contents/MacOS/Fixture")? == "binary"
+        assert std.sys.Fs.read_text("$bundle/Contents/Resources/data")? == "resource"
+        assert std.sys.Fs.read_text("$profile/private")? == "keep"
+        assert probe(home, dev, ".Trash/Purge-$id.app", .Dir) is .Missing
+    }
+}
+
+test "generic layout rejects embedded bundles and helper folders before moving" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        for (name, rel) in [("Embedded", "Contents/Resources/Helper.app/Contents/Info.plist"),
+                            ("Helpers", "Contents/Helpers/tool"),
+                            ("PluginFixture", "Contents/Resources/Tool.plugin/data"),
+                            ("LaunchFixture", "Contents/Resources/LaunchAgents/job.plist"),
+                            ("XPCFixture", "Contents/XPCServices/com.example.xpc/tool"),
+                            ("DeepFixture", "Contents/Resources/Data/Uninstall Helper/tool"),
+                            ("RootFixture", "Other/file")] {
+            let bundle = "$home/Applications/$name.app"
+            std.sys.Fs.make_dir_all("$bundle/Contents/MacOS")?
+            std.sys.write_text("$bundle/Contents/Info.plist", "metadata")?
+            std.sys.write_text("$bundle/Contents/MacOS/$name", "binary")?
+            let extra = "$bundle/$rel"
+            let parts = rel.split("/")
+            let parent = ""
+            for i in 0..(parts.len() - 1) {
+                parent.push(if i == 0 { "" } else { "/" })
+                parent.push(parts[i])
+            }
+            std.sys.Fs.make_dir_all("$bundle/$parent")?
+            std.sys.write_text(extra, "extra")?
+            let .Some(key) = generic_key_for(false, name) else { assert false; return }
+            assert recover_command(home, dev, "clean", key, false) == 1
+            assert std.sys.Fs.read_text("$bundle/Contents/MacOS/$name")? == "binary"
+            assert probe(home, dev, VAULT, .Dir) is .Missing
+        }
+    }
+}
+
+test "generic layout accepts sealed framework structures during review" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic-framework")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let bundle = "$home/Applications/Framework Fixture.app"
+        assert make_plain_bundle(bundle, "com.example.frameworkfixture", "Framework", "APPL", 0o755)
+        let framework = "$bundle/Contents/Frameworks/Test.framework"
+        std.sys.Fs.make_dir_all("$framework/Versions/A/Resources")?
+        std.sys.write_text("$framework/Versions/A/Test", "framework binary")?
+        std.sys.write_text("$framework/Versions/A/Resources/Info.plist", "framework metadata")?
+        std.sys.Fs.symlink("A", "$framework/Versions/Current")?
+        std.sys.Fs.symlink("Versions/Current/Test", "$framework/Test")?
+        let .Some(key) = generic_key_for(false, "Framework Fixture") else { assert false; return }
+        assert recover_command(home, dev, "clean", key, false) == 0
+        assert probe(home, dev, VAULT, .Dir) is .Missing
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+        assert recover_command(home, dev, "clean", key, true) == 0
+        let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+        let id = ""
+        for item in list.entries {
+            if item.name.ends_with("-$key") { id = item.name.clone() }
+        }
+        assert !id.is_empty()
+        assert probe(home, dev, "Applications/Framework Fixture.app", .Dir) is .Missing
+        let staged = "$home/$VAULT/$id/payload.app"
+        assert std.sys.Fs.read_text("$staged/Contents/Frameworks/Test.framework/Versions/A/Resources/Info.plist")? == "framework metadata"
+        assert std.sys.Fs.read_text("$staged/Contents/Frameworks/Test.framework/Versions/A/Test")? == "framework binary"
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert probe(home, dev, "$VAULT/$id/payload.app", .Dir) is .Missing
+        assert std.sys.Fs.read_text("$bundle/Contents/MacOS/Framework")? == "fixture executable"
+        assert std.sys.Fs.read_text("$framework/Versions/A/Test")? == "framework binary"
+    }
+}
+
+test "generic picker screening blocks running, duplicate, pinned and invalid candidates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic-picker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let alpha = "$home/Applications/Alpha Fixture.app"
+        let beta = "$home/Applications/Beta Fixture.app"
+        assert make_plain_bundle(alpha, "com.example.pickfixture", "Alpha", "APPL", 0o755)
+        assert make_plain_bundle(beta, "com.example.pickfixture", "Beta", "APPL", 0o755)
+        let ids: Vec<str> = ["com.example.pickfixture", "com.example.pickfixture"]
+        assert generic_picker_reason(home, alpha, "com.example.pickfixture", ids, "/usr/bin/ps").contains("Multiple copies")
+        let one: Vec<str> = ["com.example.pickfixture"]
+        assert generic_picker_reason(home, alpha, "com.example.pickfixture", one, " \n").contains("Process check unavailable")
+        assert generic_picker_reason(home, alpha, "com.example.pickfixture", one, "ps\n$alpha/Contents/MacOS/Alpha\n").contains("Running")
+        assert generic_picker_reason(home, "$home/Applications/Missing Info.app", "", one, "ps").contains("Missing or unreadable")
+        assert generic_picker_reason(home, "$home/Applications/Pinned Fixture.app", "com.usebruno.app", one, "ps").contains("Fixed catalog bundle ID")
+        assert generic_picker_reason(home, "$home/Applications/Invalid Fixture.app", "com.apple.Safari", one, "ps").contains("Unsupported bundle identifier")
+        assert generic_picker_reason(home, "$home/Applications/Upper Fixture.APP", "com.example.upper", one, "ps").contains("Unsupported bundle name")
+        assert generic_picker_reason(home, alpha, "com.example.pickfixture", one, "ps").is_empty()
+    }
+}
+
+test "generic resolution limits candidates, canonical casing and ambiguous IDs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        assert resolve_removal_key(home, "bruno") == .Some("app.bruno")
+        assert resolve_removal_key(home, "dev.zed.Zed") == .Some("app.zed")
+        let local_zed = "$home/Applications/Zed.app"
+        assert make_plain_bundle(local_zed, "dev.zed.Zed", "Zed", "APPL", 0o755)
+        assert resolve_removal_key(home, "zed") == .Some("local.zed")
+        let stem = "Purge Resolve Fixture 4D2A"
+        let path = "$home/Applications/$stem.app"
+        assert make_plain_bundle(path, "com.example.purgefixture", "Fixture", "APPL", 0o755)
+        let lower_leaf = "${std.text.ascii_lower_str(stem)}.app"
+        let lower_stem = std.text.ascii_lower_str(stem)
+        let .Some(found) = matching_app_paths(home, lower_leaf) else { assert false; return }
+        assert found.len() == 1 && found[0] == path
+        let .Some(cache) = generic_for_path(home, found[0].clone()) else { assert false; return }
+        let .Some(canonical) = generic_key_for(false, stem) else { assert false; return }
+        let .Some(lower) = generic_key_for(false, lower_stem) else { assert false; return }
+        assert cache.key == canonical && cache.leaf == "$stem.app" && cache.key != lower
+        // Case-insensitive lookup always yields the cache for the on-disk name.
+        let .Some(by_lower) = generic_candidate(home, lower_leaf) else { assert false; return }
+        assert by_lower.key == canonical && by_lower.leaf == "$stem.app"
+        let .Some(by_stem) = generic_candidate(home, lower_stem) else { assert false; return }
+        assert by_stem.key == canonical
+        let .Some(by_upper_suffix) = generic_candidate(home, "$lower_stem.APP") else { assert false; return }
+        assert by_upper_suffix.key == canonical
+        let .Some(by_id) = generic_candidate(home, "com.example.purgefixture") else { assert false; return }
+        assert by_id.key == canonical
+        // Unsigned candidates resolve to a path but never authorize removal.
+        assert resolve_generic_key(home, lower_leaf) is .None
+        // A bundle ID with two matching candidates never resolves.
+        let duplicate = "$home/Applications/Purge Duplicate Fixture 6A8C.app"
+        assert make_plain_bundle(duplicate, "com.example.purgefixture", "Duplicate", "APPL", 0o755)
+        assert generic_candidate(home, "com.example.purgefixture") is .None
+        assert resolve_generic_key(home, "com.example.purgefixture") is .None
+        let .Some(dup_name) = generic_candidate(home, "Purge Duplicate Fixture 6A8C") else { assert false; return }
+        assert dup_name.leaf == "Purge Duplicate Fixture 6A8C.app"
+        // A fixed catalog identifier stays pinned, even on a renamed fixture.
+        let renamed = "$home/Applications/Purge Renamed Catalog 5C4D.app"
+        assert make_plain_bundle(renamed, "com.usebruno.app", "Renamed", "APPL", 0o755)
+        assert product("com.usebruno.app") is .Some(_)
+        assert generic_candidate(home, "com.usebruno.app") is .None
+        assert resolve_generic_key(home, "com.usebruno.app") is .None
+        assert generic_candidate(home, "Purge Renamed Catalog 5C4D") is .Some(_)
+        assert resolve_generic_key(home, "Purge Renamed Catalog 5C4D") is .None
+        // The actual on-disk name must end in lowercase .app.
+        let upper = "$home/Applications/Purge Upper Fixture 9E1B.APP"
+        assert make_plain_bundle(upper, "com.example.purgeupper", "Upper", "APPL", 0o755)
+        assert generic_candidate(home, "Purge Upper Fixture 9E1B") is .None
+        assert generic_candidate(home, "com.example.purgeupper") is .None
+        assert resolve_generic_key(home, "Purge Upper Fixture 9E1B") is .None
+        assert resolve_generic_key(home, "com.example.purgeupper") is .None
+        // Listing errors fail closed for resolution and the ID scan.
+        let broken = "$home/BrokenHome"
+        std.sys.Fs.make_dir_all(broken)?
+        std.sys.write_text("$broken/Applications", "not a directory")?
+        let listing = Review { id: "" }
+        let _ = app_paths(broken, mut listing)
+        assert !listing.gaps.is_empty()
+        assert matching_app_paths(broken, "Any.app") is .None
+        assert generic_candidate(broken, "com.example.purgefixture") is .None
+        assert resolve_generic_key(broken, lower_leaf) is .None
+        for bad in ["", ".hidden", "-dash", "a/b", "a:b", "a*b", "a?b", "a\\b", " trailing", "trailing "] {
+            assert generic_candidate(home, bad) is .None
+            assert resolve_generic_key(home, bad) is .None
+        }
+    }
+}
+
+test "generic identity refuses ad-hoc, forged and non-plain bundles" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic-identity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let adhoc = "$home/Applications/Purge AdHoc Fixture 2B6E.app"
+        assert make_plain_bundle(adhoc, "com.example.purgeadhoc", "AdHoc", "APPL", 0o755)
+        let info = "$adhoc/Contents/Info.plist"
+        let forged = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.purgeadhoc</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleExecutable</key><string>AdHoc</string><key>TeamIdentifier</key><string>W7LPPWA48L</string></dict></plist>"
+        std.sys.write_text(info, forged)?
+        assert capture("/usr/bin/codesign", ["--force", "--sign", "-", adhoc.clone()]) is .Some(_)
+        assert capture("/usr/bin/codesign", ["--verify", "--strict", "--deep", adhoc.clone()]) is .Some(_)
+        assert generic_identity(adhoc) is .None
+        std.sys.Fs.make_dir_all("$adhoc/Contents/Resources")?
+        std.sys.write_text("$adhoc/Contents/Resources/injected", "changed after signing")?
+        assert capture("/usr/bin/codesign", ["--verify", "--strict", "--deep", adhoc.clone()]) is .None
+        assert generic_identity(adhoc) is .None
+        // Layout gates fail before the signature gate.
+        let root_extra = "$home/Applications/Purge Root Extra 1A2B.app"
+        assert make_plain_bundle(root_extra, "com.example.purgeroot", "Root", "APPL", 0o755)
+        std.sys.write_text("$root_extra/Other", "extra")?
+        assert generic_identity(root_extra) is .None
+        let linked = "$home/Applications/Purge Linked 3C4D.app"
+        assert make_plain_bundle(linked, "com.example.purgelinked", "Linked", "APPL", 0o755)
+        std.sys.Fs.symlink("MacOS", "$linked/Contents/Linked")?
+        assert generic_identity(linked) is .None
+        let helpers = "$home/Applications/Purge Helpers 5E6F.app"
+        assert make_plain_bundle(helpers, "com.example.purgehelpers", "Helpers", "APPL", 0o755)
+        std.sys.Fs.make_dir_all("$helpers/Contents/Helpers")?
+        assert generic_identity(helpers) is .None
+        let extra_macos = "$home/Applications/Purge ExtraMacOS 7A8B.app"
+        assert make_plain_bundle(extra_macos, "com.example.purgeextra", "Extra", "APPL", 0o755)
+        std.sys.write_text("$extra_macos/Contents/MacOS/Other", "extra")?
+        assert generic_identity(extra_macos) is .None
+        let no_exec = "$home/Applications/Purge NoExec 9C0D.app"
+        assert make_plain_bundle(no_exec, "com.example.purgenoexec", "NoExec", "APPL", 0o644)
+        assert generic_identity(no_exec) is .None
+        let wrong_type = "$home/Applications/Purge WrongType 1E2F.app"
+        assert make_plain_bundle(wrong_type, "com.example.purgewrongtype", "Wrong", "BNDL", 0o755)
+        assert generic_identity(wrong_type) is .None
+        let blocked_exec = "$home/Applications/Purge BlockedExec 3A4B.app"
+        assert make_plain_bundle(blocked_exec, "com.example.purgeblocked", "Uninstall", "APPL", 0o755)
+        assert generic_identity(blocked_exec) is .None
+    }
+}
+
+test "generic preflight binds the key, locations, standard home and signature" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic-preflight")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let .Some(key) = generic_key_for(false, "Purge Preflight Fixture") else { assert false; return }
+        assert check_generic(home, dev, Screen {}, key, "/tmp/elsewhere", true).contains("Unexpected app path.")
+        let .Some(cache) = cache_for(key) else { assert false; return }
+        let path = original(home, cache)
+        assert make_plain_bundle(path, "com.example.purgepreflight", "Preflight", "APPL", 0o755)
+        assert check_generic(home, dev, Screen {}, key, path, true).contains("Developer ID")
+        assert check_generic(home, dev, Screen {}, key, path, false).contains("Unexpected app path.")
+        assert check_generic(home, dev, Screen {}, key, "/tmp/elsewhere", false).contains("Unexpected app path.")
+        let id = "1798086659027470000-$key"
+        let vault = "$home/$VAULT/$id/payload.app"
+        assert check_generic(home, dev, Screen {}, key, vault, false).contains("Developer ID")
+        let trash = "$home/.Trash/Purge-$id.app"
+        assert check_generic(home, dev, Screen {}, key, trash, false).contains("Developer ID")
+        assert check_generic(home, dev, Screen {}, key, "$home/.purge-mac/payload.app", false).contains("Unexpected app path.")
+        assert check_generic(home, dev, Screen {}, key, "$home/.purge-mac//payload.app", false).contains("Unexpected app path.")
+        let .Some(other) = generic_key_for(false, "Other Generic Fixture") else { assert false; return }
+        let other_id = "1798086659027470000-$other"
+        assert check_generic(home, dev, Screen {}, key, "$home/$VAULT/$other_id/payload.app", false).contains("Unexpected app path.")
+        assert check_generic(home, dev, Screen {}, key, "$home/.Trash/Purge-$other_id.app", false).contains("Unexpected app path.")
+        let .Some(global) = generic_key_for(true, "Purge Preflight Fixture") else { assert false; return }
+        assert check_generic(home, dev, Screen {}, global, "/Applications/Purge Preflight Fixture.app", true).contains("standard login home")
+    }
+}
+
+test "generic recovery rejects tampered receipts, payloads and endpoints" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-generic-tamper")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let bundle = "$home/Applications/Fixture App.app"
+        assert make_plain_bundle(bundle, "com.example.fixture", "Fixture", "APPL", 0o755)
+        let .Some(key) = generic_key_for(false, "Fixture App") else { assert false; return }
+        let .Some(cache) = cache_for(key) else { assert false; return }
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+        assert recover_command(home, dev, "clean", key, true) == 0
+        let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+        let id = ""
+        for item in list.entries {
+            if item.name.ends_with("-$key") { id = item.name.clone() }
+        }
+        assert !id.is_empty()
+        let op = "$home/$VAULT/$id"
+        let home_fd = open_root(home, "", dev)?
+        defer std.os.DirFd.close_quiet(move home_fd)
+        let user = account_for(home_fd, dev)?
+        let parent = cache_parent(home_fd, cache, user)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let op_fd = open_root(home, "$VAULT/$id", dev)?
+        defer std.os.DirFd.close_quiet(move op_fd)
+        let payload = child_dir(op_fd, "payload.app", user, false)?
+        defer std.os.DirFd.close_quiet(move payload)
+        let plan = snapshot_cache(payload, cache.key, user)?
+        let route = Route { home: home.clone(), id: id.clone(), parent: std.sys.stat_ino(parent.borrow().fstat()?) }
+        verify_route(route, op_fd, "payload.app", parent, cache.leaf, op_fd, cache, user, plan)?
+        let bad_src: Option<()> = try verify_route(route, parent, "payload.app", parent, cache.leaf, op_fd, cache, user, plan)
+        assert bad_src is .None
+        let bad_dst: Option<()> = try verify_route(route, op_fd, "payload.app", op_fd, cache.leaf, op_fd, cache, user, plan)
+        assert bad_dst is .None
+        let receipt_ok = std.sys.Fs.read_text("$op/receipt")?
+        let bad_receipt = "v1 $id 9 1 1 1 ${std.text.repeat("0", 64)}"
+        std.sys.write_text("$op/receipt", bad_receipt)?
+        assert recover_command(home, dev, "undo", id, false) == 1
+        assert recover_command(home, dev, "trash", id, false) == 1
+        assert probe(home, dev, "Applications/Fixture App.app", .Dir) is .Missing
+        assert probe(home, dev, "$VAULT/$id/payload.app", .Dir) is .Present
+        std.sys.write_text("$op/receipt", receipt_ok)?
+        std.sys.write_text("$op/payload.app/Contents/Extra", "tampered")?
+        assert recover_command(home, dev, "undo", id, false) == 1
+        assert probe(home, dev, "Applications/Fixture App.app", .Dir) is .Missing
+        assert probe(home, dev, "$VAULT/$id/payload.app", .Dir) is .Present
+    }
+}

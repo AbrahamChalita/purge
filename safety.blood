@@ -8,6 +8,7 @@ priv struct Cache {
 }
 
 priv fn cache_for(key: str) -> Option<Cache> {
+    if generic_key(key) { return generic_cache_for(key) }
     match key {
         "go" => .Some(Cache { key: "go", parent: "Library/Caches", leaf: "go-build" }),
         "npm" => .Some(Cache { key: "npm", parent: ".npm", leaf: "_cacache" }),
@@ -88,7 +89,7 @@ priv fn child_dir(dir: std.os.DirFd, name: str, user: Account, private_dir: bool
 
 priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.DirFd
     needs { std.os.Libc } fails { std.os.Errno, Refusal } {
-    if cache.parent == "/Applications" && cache.key.starts_with("app.") {
+    if cache.parent == "/Applications" && (cache.key.starts_with("app.") || cache.key.starts_with(GENERIC_GLOBAL)) {
         let apps = open_root("/", "Applications", user.dev)?
         errdefer std.os.DirFd.close_quiet(move apps)
         let st = apps.borrow().fstat()?

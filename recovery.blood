@@ -108,6 +108,7 @@ priv service Tools {
     fn idle(key: str) -> bool
     fn authorize(key: str, path: str, staging: bool) -> str
     fn sealed(key: str, path: str) -> bool
+    fn identity(path: str) -> Option<AppIdentity>
 }
 
 priv layer LiveTools(home: str, dev: u64, ui: Screen): Tools needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
@@ -119,8 +120,12 @@ priv layer LiveTools(home: str, dev: u64, ui: Screen): Tools needs { std.sys.Pro
         check_product(home, dev, ui, key, path, staging)
     }
     fn sealed(key: str, path: str) -> bool {
+        if generic_key(key) { return generic_identity(path) is .Some(_) }
         let .Some(p) = product_key(key) else { return false }
         signed_product(path, p)
+    }
+    fn identity(path: str) -> Option<AppIdentity> {
+        generic_identity(path)
     }
 }
 
@@ -312,6 +317,8 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     std.sys.Stdio.write_out("  → ~/$VAULT/$id/$leaf\n  ${plan.files} files · ${size(plan.allocated)} allocated\n\n  $warning\n  Staging frees no space. Close tools using this directory first.\n")?
     if bundle_key(cache.key) && product_key(cache.key) is .Some(p) {
         std.sys.Stdio.write_out("  Verified ${p.id} · Developer ID team ${p.team}\n")?
+    } else if generic_key(cache.key) && Tools.identity(original(path, cache)) is .Some(identity) {
+        std.sys.Stdio.write_out("  Verified ${identity.id} · Developer ID team ${identity.team}\n")?
     }
     if apply { require_idle(cache.key)? }
     if !confirm("stage ${cache.key}", apply)? { return }

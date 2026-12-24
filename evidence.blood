@@ -100,15 +100,35 @@ priv fn capture(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Pro
     .Some(move text)
 }
 
-priv fn plist(path: str, bundle: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn capture_stderr(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 3_000_000_000
+    let result = try { std.sys.run_bytes(cmd, 2_097_152)? } catch { std.sys.IoError { .. } => return .None }
+    if result.timed_out || result.truncated || !(result.status is .Code(0)) { return .None }
+    let text = try { std.text.from_utf8(result.stderr)? } catch { std.Malformed { .. } => return .None }
+    .Some(move text)
+}
+
+// Extract one fixed string field from a plist. Callees choose the field;
+// never pass user-controlled keys to plutil.
+priv fn plist_field(path: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     if !(path_state(path, .File) is .Present) { return .None }
     let before = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
     if before.kind != .File || before.len > 4_194_304 { return .None }
-    let result = if bundle {
-        capture("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", "-expect", "string", "-n", "-o", "-", "--", path.clone()])
-    } else {
-        capture("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", path.clone()])
-    }
+    let result = capture("/usr/bin/plutil", ["-extract", key.clone(), "raw", "-expect", "string", "-n", "-o", "-", "--", path.clone()])
+    let after = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if after.kind != .File || before.dev != after.dev || before.inode != after.inode ||
+       before.modified.ns != after.modified.ns || before.len != after.len { return .None }
+    move result
+}
+
+priv fn plist(path: str, bundle: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if bundle { return plist_field(path, "CFBundleIdentifier") }
+    if !(path_state(path, .File) is .Present) { return .None }
+    let before = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if before.kind != .File || before.len > 4_194_304 { return .None }
+    let result = capture("/usr/bin/plutil", ["-convert", "json", "-o", "-", "--", path.clone()])
     let after = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
     if after.kind != .File || before.dev != after.dev || before.inode != after.inode ||
        before.modified.ns != after.modified.ns || before.len != after.len { return .None }

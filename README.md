@@ -18,11 +18,11 @@ Start with a read-only command such as `./purge-mac scan` or `./purge-mac orphan
 
 ## Start here
 
-Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a supported app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
+Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
 
-Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbered picker. No need to copy an operation ID. Check the displayed paths and type the confirmation phrase to move one item. With an explicit target, such as `./purge-mac remove bruno`, the command previews only unless you add `--apply`. There is no unattended write mode.
+Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbered picker. No need to copy an operation ID. Check the displayed paths and type the confirmation phrase to move one item. With an explicit target, such as `./purge-mac remove bruno` or `./purge-mac remove "App Name"`, the command previews only unless you add `--apply`. There is no unattended write mode.
 
-`clean` shows allocated size and flags folders that are busy, empty, unreadable or protected. `remove` shows installed catalog apps and checks their publisher and running status. Both lists are preliminary: selecting an item starts the full checks. With redirected input or output, `clean` and `remove` only print the lists.
+`clean` shows allocated size and flags folders that are busy, empty, unreadable or protected. `remove` lists installed catalog apps plus eligible generic apps, with publisher and running checks. Both lists are preliminary: selecting an item starts the full checks. With redirected input or output, `clean` and `remove` only print the lists.
 
 ### macOS permissions
 
@@ -69,21 +69,39 @@ Each move takes the entire named directory. Unrecognized layouts, partial reads,
 - `history` shows the last recorded state. After an interruption or verification error inspect both displayed paths and run `undo ID` without `--apply`. The payload may already have moved. An incomplete receipt, changed payload or occupied destination blocks automated recovery. Keep both copies if a tool regenerated the cache. Do not delete the journal directory: it can hold your staged files.
 - macOS can restrict `~/.Trash`. If access fails, the command stops. Check `history` and the printed paths; avoid retrying with elevated privileges. Move commands exit `0` for a successful preview or operation, `1` on refusal or failure and `2` for invalid usage.
 
-## Remove a supported app
+## Remove a verified app
 
 ```sh
 ./purge-mac remove bruno           # Preview only
 ./purge-mac remove bruno --apply   # Verify again, then ask for confirmation
+./purge-mac remove "App Name"      # Preview a generic app by filename
+./purge-mac remove org.example.app # Preview a generic app by bundle ID
 ./purge-mac clean                  # Inspect eligible data separately
 ```
 
-`remove` supports **Zed, Bruno, Obsidian, Firefox, Notion, Notion Calendar, Warp, Claude, Darkline and ID4**. Use quotes for names with spaces, e.g. `./purge-mac remove "Notion Calendar"`. The corresponding cleanup keys use the short alias, e.g. `logs.notioncalendar`.
+`remove` covers **Zed, Bruno, Obsidian, Firefox, Notion, Notion Calendar, Warp, Claude, Darkline and ID4** from the pinned catalog, plus generic plain apps in `/Applications` or `~/Applications` that pass the checks below. Catalog names, aliases and IDs resolve to their pinned catalog entry. Generic apps can be named by their on-disk filename (with or without `.app`, matched case-insensitively in both Applications folders) or by a unique third-party bundle ID. Ambiguous names, duplicate bundle IDs, unreadable app listings or `Info.plist` files, fixed catalog IDs in nonstandard apps, unsupported bundle IDs and unverified bundles fail closed. Fixed catalog bundle IDs stay on their pinned product and Team ID; they are never accepted by generic identity even if renamed or moved. Use quotes for names with spaces, e.g. `./purge-mac remove "Notion Calendar"`.
 
-Only the expected filename in `~/Applications` or `/Applications` is eligible. Global moves require a standard `/Users/<login>` home and the root-owned, admin-group `/Applications` directory. The bundle and its contents must belong to you. Purge checks the bundle ID, a pinned Developer ID team in [products.blood](products.blood), the strict nested signature, copies, running apps, services and directory metadata. It rejects known helpers and uninstaller layouts. Only narrow, sealed, relative framework symlinks are accepted; traversal never follows them. A particular release may fail these checks. Prefer the vendor uninstaller when available.
+The picker lists catalog apps and eligible generic apps with their bundle ID and Team ID. It checks listing completeness, running processes, duplicate bundle IDs, missing or invalid IDs, catalog IDs in nonstandard locations, plain-bundle layout and signature before offering an item. Selecting an item starts the full review, including fingerprinting the full layout; blocked or complex apps are shown under **Kept in place** with a reason. With redirected input or output, `remove` only prints the lists. Interactive choices still require the full review, a fresh check and typed confirmation.
 
-The bundle moves to `~/.purge-mac/ID/payload.app`; `trash` uses `~/.Trash/Purge-ID.app`. Do not launch either copy. Purge checks the signature again and reports a follow-up review. Staging moves the bundle out of Applications; macOS may retain registrations or still discover a staged app. Purge does not unload services or modify login items.
+### Generic app eligibility
 
-While the verified bundle is staged and no installed copy is detected, `clean cache.bruno` and `clean logs.bruno` can separately review the exact `~/Library/Caches/com.usebruno.app` and `~/Library/Logs/com.usebruno.app` directories. Substitute another supported alias as needed. Only recognized URL cache files and flat `.log` / `.log.gz` layouts qualify. Each directory has its own confirmation and undo record. Restore these folders **before** restoring the app. An installed copy blocks operations on these folders. Profiles, settings, arbitrary Application Support files, credentials, shared locations and uncertain leftovers stay in place.
+A generic app must have exactly one on-disk filename component ending in lowercase `.app` in `/Applications` or `~/Applications`, with a printable stem of at most 108 UTF-8 bytes. Generic keys encode only that fixed folder and filename: `gapp.<lowercase-hex-UTF-8-stem>` for `/Applications` and `glocal.<lowercase-hex-UTF-8-stem>` for `~/Applications`. Keys and restore paths never come from arbitrary CLI paths or receipts. Generic keys are used for confirmation and recovery; `clean` does not accept them.
+
+The bundle must be a plain, self-contained app:
+
+- The bundle root contains only `Contents`. Direct `Contents` entries must be normal files or folders with printable names.
+- `CFBundlePackageType` is `APPL`; `CFBundleIdentifier` is a valid non-Apple third-party ID that is not one of the fixed catalog IDs.
+- `CFBundleExecutable` is a printable, non-blocked name. `Contents/MacOS` contains exactly one entry with that name, and it is a regular executable file, not a link.
+- Names containing `uninstall`; `LoginItems`, `LaunchAgents`, `LaunchDaemons`, `LaunchServices`, `PrivilegedHelperTools`, `SystemExtensions`; bundle-like suffixes (`.app`, `.appex`, `.xpc`, `.kext`, `.systemextension`, `.dext`, `.plugin`, `.prefPane`, `.bundle`); and folders named `Library`, `Plugins`, `Plug-ins`, `XPCServices`, `XPCComponents`, `Helpers`, `Extensions`, `Updaters`, `Installers` are rejected at every depth during fingerprinting.
+- `Contents/Frameworks` and nested `.framework` trees are allowed only as part of the sealed, strictly verified app. Framework symlinks are accepted only in the narrow relative forms `Current -> A` and `<name> -> Versions/Current/<name>`; every other symlink blocks the move and traversal never follows links.
+
+Publisher identity is derived from the reviewed bundle, never accepted from the command line or a receipt. Purge requires one valid 10-character Team ID from `codesign -d --verbose=4` and verifies with `codesign --verify --strict --deep` using a Developer ID Application requirement anchored to Apple: matching bundle identifier, intermediate marker OID `1.2.840.113635.100.6.2.6`, leaf marker OID `1.2.840.113635.100.6.1.13`, and `subject.OU` equal to that Team ID. Catalog products instead pin both bundle ID and Team ID in [products.blood](products.blood). Generic reviews display the derived bundle ID and Team ID before confirmation and re-derive them on later checks.
+
+The bundle and every entry must belong to you on the same volume, be free of group/world write bits and privileged mode bits, and contain no hard-linked files. Global moves require a standard `/Users/<login>` home and the root-owned, admin-group `/Applications` directory on the same volume without world write permission. Local moves use your own `~/Applications` directory. Full review also blocks another installed copy, a running app or helper, related/indexed jobs and incomplete checks. A particular release may fail these checks; prefer the vendor uninstaller when available.
+
+The bundle moves to `~/.purge-mac/ID/payload.app`; `trash` uses `~/.Trash/Purge-ID.app`. Do not launch either copy. Recovery verifies the private receipt, parent route, payload fingerprint and bundle identity before and after the move. Staging accepts only the derived original application path; recovery accepts only the private payload or Trash endpoint derived from the key and operation ID. Signature and layout are rechecked at the endpoint. Staging moves the bundle out of Applications; macOS may retain registrations or still discover a staged app. Purge does not unload services or modify login items. Generic removal does not offer automatic log or cache cleanup.
+
+While a catalog app bundle is staged and no installed copy is detected, `clean cache.bruno` and `clean logs.bruno` can separately review the exact `~/Library/Caches/com.usebruno.app` and `~/Library/Logs/com.usebruno.app` directories. Substitute another catalog alias as needed. Only recognized URL cache files and flat `.log` / `.log.gz` layouts qualify. Each directory has its own confirmation and undo record. Restore these folders **before** restoring the app. An installed copy blocks operations on these folders. Profiles, settings, arbitrary Application Support files, credentials, shared locations and uncertain leftovers stay in place.
 
 ## Find possible leftovers automatically
 
@@ -115,7 +133,7 @@ Results are ordered by matched path count. Select a number under menu **10** for
 
 `verify APP` and `uninstall APP` accept a catalog or browser name, a third-party bundle ID such as `org.mozilla.firefox`, or the filename of an installed app in `/Applications` or `~/Applications`. For a name outside the catalog, Purge reads the declared ID and uses the name as a clue for extra data folders. Conflicting IDs block name resolution. This does not enable app moves. Use the bundle ID if the app is gone.
 
-Discovery checks top-level apps in both Applications directories, plus candidates under `/Applications` or the current home from Spotlight, processes and service targets. `--trash` opts into checking app bundles in `~/.Trash`, which macOS may restrict. Trashed copies appear separately. The data review checks 24 bundle-ID locations or 27 locations with a known name. Label matches, shared updaters and data paths are clues about ownership. The read-only signature check verifies an Apple-anchored signature with the declared ID. Only `remove` also requires a specific publisher team for the app.
+Discovery checks top-level apps in both Applications directories, plus candidates under `/Applications` or the current home from Spotlight, processes and service targets. `--trash` opts into checking app bundles in `~/.Trash`, which macOS may restrict. Trashed copies appear separately. The data review checks 24 bundle-ID locations or 27 locations with a known name. Label matches, shared updaters and data paths are clues about ownership. The read-only signature check verifies an Apple-anchored signature with the declared ID. Only `remove` also requires a Developer ID Application certificate and matching Team ID: pinned for catalog products and derived from the signed bundle for generic apps.
 
 `uninstall APP` is a **guided manual review**. Purge prints the first scan, waits for you to use the vendor uninstaller or Finder, then scans again when you press Enter. Type `q` and Enter to leave. It reports new, persistent and no-longer-observed paths. These are observations by path; a changed file at the same path can appear as persistent. The comparison stays in memory. With redirected input or output it prints a preview only. Run `verify` again after a restart to check for recreated items.
 
@@ -125,7 +143,7 @@ Exit codes: `0` no findings in scope, `1` incomplete checks, `2` invalid invocat
 
 ### Safety requirements for broader app support
 
-Before expanding beyond the current catalog, check the following:
+Generic removal already accepts only the narrow plain-bundle path above. Before broadening app layouts, cleanup rules or automation, check the following:
 
 1. **Confirm identity and scope.** Require a specific selected bundle and trusted publisher identity. Check other copies, running apps, helpers and shared dependencies. Prefer the [vendor's uninstaller](https://support.apple.com/en-us/102610). [Code validity](https://developer.apple.com/library/archive/technotes/tn2206/_index.html) alone cannot tell us who else uses a directory.
 2. **Keep sensitive data.** Leave [shared containers](https://developer.apple.com/documentation/xcode/protecting-local-app-data-using-containers), credentials, user documents, cloud folders, system files and uncertain paths alone. [Browser profiles](https://support.google.com/chrome/answer/95319?hl=en) can hold history and bookmarks. Even a cache must have a known regeneration path. Age and disk size are informational.
@@ -205,7 +223,7 @@ The comparison below uses [Mole's public README at `1ca807b`](https://github.com
 | Find large caches | 14 fixed developer locations, age, logical and allocated sizes, keyboard navigation, JSON | Interactive disk explorer, arbitrary directories, large files and JSON |
 | Clean up | Eight developer targets plus limited app logs and caches | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
 | Recover | Private history and `undo` picker for verified staged or trashed items when the original path is free | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
-| Uninstall | Ten pinned products, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
+| Uninstall | Ten pinned products plus generic plain Developer ID-signed apps, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
 | Maintain the Mac | Read-only checks for unusual apps and background services | System health dashboard, optimization, universal binary slimming and other maintenance commands |
 
 For a known cache, Purge adds a recovery path to try before giving up the old copy. For general cleaning or automated uninstall, Mole covers more tasks. No benchmark here measures whether either tool finds more real app leftovers or makes fewer ownership mistakes.

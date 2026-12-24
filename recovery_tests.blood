@@ -4,6 +4,9 @@ priv layer TestTools(ok: bool): Tools {
     fn idle(_key: str) -> bool { ok }
     fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
     fn sealed(_key: str, _path: str) -> bool { ok }
+    fn identity(_path: str) -> Option<AppIdentity> {
+        if ok { .Some(AppIdentity { id: "org.example.Fixture", team: "TESTTEAM00" }) } else { .None }
+    }
 }
 
 priv fn recovery_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
