@@ -1,0 +1,271 @@
+namespace purge
+
+// One fixed catalog directory per journal. Legacy cache keys remain stable.
+priv struct Cache {
+    key: str,
+    parent: str,
+    leaf: str,
+}
+
+priv fn cache_for(key: str) -> Option<Cache> {
+    match key {
+        "go" => .Some(Cache { key: "go", parent: "Library/Caches", leaf: "go-build" }),
+        "npm" => .Some(Cache { key: "npm", parent: ".npm", leaf: "_cacache" }),
+        "pip" => .Some(Cache { key: "pip", parent: "Library/Caches", leaf: "pip" }),
+        "npm.logs" => .Some(Cache { key: "npm.logs", parent: ".npm", leaf: "_logs" }),
+        "modules" => .Some(Cache { key: "modules", parent: "Library/Developer/Xcode/DerivedData", leaf: "ModuleCache.noindex" }),
+        "bun" => .Some(Cache { key: "bun", parent: "Library/Caches/bun", leaf: "@t@" }),
+        "pnpm" => .Some(Cache { key: "pnpm", parent: "Library/Caches/pnpm", leaf: "v11" }),
+        "node-gyp" => .Some(Cache { key: "node-gyp", parent: "Library/Caches", leaf: "node-gyp" }),
+        _ => product_target(key),
+    }
+}
+
+priv enum Refusal { Blocked { reason: str } }
+
+priv extern service MoveSys {
+    fn uid() -> u32 = "getuid"
+    fn rename_exclusive(src: i32, name: std.ffi.CStr, dst: i32, dest: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np"
+}
+
+priv fn move_once(src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, expected: std.sys.Stat)
+    needs { MoveSys, std.os.Libc } fails { std.os.Errno, Refusal } {
+    for leaf in [name.clone(), dest.clone()] {
+        if leaf == "." || leaf == ".." || leaf.is_empty() || leaf.contains("/") { fail Refusal.Blocked("Invalid move component.") }
+    }
+    // Darwin sys/stdio.h: RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH.
+    // Do not fall back to ordinary rename if these safeguards are unavailable.
+    provide { std.mem.Arena } {
+        try {
+            let a = std.ffi.CStr.from_str(name)?
+            let b = std.ffi.CStr.from_str(dest)?
+            // Darwin may rename the symlink itself even with NOFOLLOW_ANY.
+            // Compare the final entry to the pinned directory immediately before
+            // rename; the caller verifies the inode again after the syscall.
+            let entry = std.sys.stat_meta(src.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+            if entry.kind != .Dir || entry != expected { fail Refusal.Blocked("Move source changed.") }
+            let _ = MoveSys.rename_exclusive(src.raw_fd(), a, dst.raw_fd(), b, std.os.RENAME_EXCL | 0x10u32 | 0x20u32)?
+        } catch { std.Malformed { .. } => fail Refusal.Blocked("Invalid move name."), _ => ? }
+    }
+}
+
+@derive(Copy)
+priv struct Account { uid: u32, dev: u64, home: u64 }
+
+priv fn check_node(st: std.sys.CStat, user: Account, kind: std.sys.FileKind) fails { Refusal } {
+    let m = std.sys.stat_meta(st)
+    if std.sys.stat_uid(st) != user.uid {
+        fail Refusal.Blocked("An entry belongs to another account. Use Finder or the vendor uninstaller for admin-owned apps. Do not use sudo.")
+    }
+    if m.kind != kind || m.dev != user.dev || m.inode == 0 {
+        fail Refusal.Blocked("Unexpected volume, link or file type.")
+    }
+    if (m.mode & 0o022) != 0 || (m.mode & 0o6000) != 0 {
+        fail Refusal.Blocked("Group/world writable or privileged entry.")
+    }
+    if kind == .File && std.sys.stat_nlink(st) != 1 { fail Refusal.Blocked("Hard-linked file.") }
+}
+
+priv fn account_for(dir: std.os.DirFd, dev: u64) -> Account needs { std.os.Libc, MoveSys } fails { std.os.Errno, Refusal } {
+    let uid = std.os.current_euid() ?? 0
+    if uid == 0 || MoveSys.uid() != uid { fail Refusal.Blocked("Run as your normal user, without sudo.") }
+    let st = dir.borrow().fstat()?
+    let user = Account { uid, dev, home: std.sys.stat_ino(st) }
+    check_node(st, user, .Dir)?
+    user
+}
+
+priv fn child_dir(dir: std.os.DirFd, name: str, user: Account, private_dir: bool) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") { fail Refusal.Blocked("Invalid component.") }
+    let child = dir.open_dir_at_nofollow(name)?
+    errdefer std.os.DirFd.close_quiet(move child)
+    let st = child.borrow().fstat()?
+    check_node(st, user, .Dir)?
+    if private_dir && (std.sys.stat_mode(st) & 0o077) != 0 { fail Refusal.Blocked("Recovery directory is not private.") }
+    move child
+}
+
+priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    if cache.parent == "/Applications" && cache.key.starts_with("app.") {
+        let apps = open_root("/", "Applications", user.dev)?
+        errdefer std.os.DirFd.close_quiet(move apps)
+        let st = apps.borrow().fstat()?
+        if std.sys.stat_uid(st) != 0 || std.sys.stat_gid(st) != 80 || (std.sys.stat_mode(st) & 0o002) != 0 {
+            fail Refusal.Blocked("Unexpected /Applications permissions. Use Finder or the vendor uninstaller.")
+        }
+        return move apps
+    }
+    if cache.parent == "Applications" { return child_dir(home, "Applications", user, false)? }
+    if cache.parent == ".npm" { return child_dir(home, ".npm", user, false)? }
+    let library = child_dir(home, "Library", user, false)?
+    defer std.os.DirFd.close_quiet(move library)
+    if cache.parent == "Library/Logs" { return child_dir(library, "Logs", user, false)? }
+    if cache.key == "modules" {
+        let dev = child_dir(library, "Developer", user, false)?
+        defer std.os.DirFd.close_quiet(move dev)
+        let xcode = child_dir(dev, "Xcode", user, false)?
+        defer std.os.DirFd.close_quiet(move xcode)
+        return child_dir(xcode, "DerivedData", user, false)?
+    }
+    if cache.key == "bun" || cache.key == "pnpm" {
+        let caches = child_dir(library, "Caches", user, false)?
+        defer std.os.DirFd.close_quiet(move caches)
+        return child_dir(caches, cache.key, user, false)?
+    }
+    if cache.parent != "Library/Caches" { fail Refusal.Blocked("Unknown catalog parent.") }
+    child_dir(library, "Caches", user, false)?
+}
+
+priv fn node_at(dir: std.os.DirFd, leaf: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { std.os.Errno } {
+    try { .Some(dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?) } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.os.Errno { code }
+        },
+    }
+}
+
+// Do not reuse scan's optimistic bulk metadata for writes. Read relative to
+// pinned descriptors, sort each directory, and compare all descendant metadata.
+priv fn names_in(dir: std.os.DirFd, mut buffer: std.bytes.Bytes) -> Vec<str>
+    needs { std.os.Libc } fails { Refusal, std.os.Errno } {
+    let cursor = std.os.DirCursor.new()
+    let names: Vec<str> = []
+    while cursor.read_chunk(dir, mut buffer, CHUNK)? {
+        while cursor.next_in_chunk(buffer)? is .Some(item) {
+            let bytes = buffer.view_range(item.name_off, item.name_off + item.name_len)
+            let name = try { std.text.from_utf8_slice(bytes)? } catch {
+                std.Malformed { .. } => fail Refusal.Blocked("Invalid file name."),
+            }
+            if !printable(name) || name.contains("/") || name == "." || name == ".." || name.is_empty() || names.len() >= 250_000 {
+                fail Refusal.Blocked("Unexpected name or oversized directory.")
+            }
+            names.push(move name)
+        }
+    }
+    names.sort()
+    move names
+}
+
+priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
+    if key == "bun" { return depth == 0 && !folder && bun_output(name) }
+    if key == "pnpm" { return registry_entry(name, depth, folder) }
+    if key == "node-gyp" { return header_entry(name, depth, folder) }
+    if key == "go" {
+        if depth == 0 {
+            if folder { return name == "fuzz" || (name.len() == 2 && std.enc.is_lower_hex(name)) }
+            return name == "README" || name == "trim.txt"
+        }
+        if section == "fuzz" {
+            if folder { return !name.starts_with(".") && !name.ends_with(".app") }
+            return name.len() == 16 && std.enc.is_lower_hex(name)
+        }
+        // Go also stores a single named executable in a hash-d directory.
+        if depth == 2 { return !folder && !name.starts_with(".") && !name.ends_with(".app") }
+        return depth == 1 && name.len() == 66 && ((!folder && name.ends_with("-a")) || name.ends_with("-d")) &&
+            std.text.is_ascii(name) && std.enc.is_lower_hex(name[0..64]) && name.starts_with(section)
+    }
+    if key == "npm" {
+        if depth == 0 { return folder && (name == "content-v2" || name == "index-v5" || name == "tmp") }
+        if section == "tmp" { return false }
+        if section == "content-v2" && depth == 1 { return folder && name == "sha512" }
+        let last: u64 = if section == "index-v5" { 3 } else { 4 }
+        if depth < last { return folder && name.len() == 2 && std.enc.is_lower_hex(name) }
+        let length: u64 = if section == "index-v5" { 60 } else { 124 }
+        return !folder && name.len() == length && std.enc.is_lower_hex(name)
+    }
+    if key != "pip" { return extra_entry(key, section, name, depth, folder) }
+    if depth == 0 { return folder && (name == "http-v2" || name == "http" || name == "selfcheck" || name == "wheels") }
+    if section == "selfcheck" { return !folder && name.len() == 56 && std.enc.is_lower_hex(name) }
+    if section == "wheels" {
+        if folder { return depth <= 4 && name.len() == (if depth == 4 { 50 } else { 2 }) && std.enc.is_lower_hex(name) }
+        return depth == 5 && (name.ends_with(".whl") || name == "origin.json")
+    }
+    if folder { return depth <= 5 && name.len() == 1 && std.enc.is_lower_hex(name) }
+    depth == 6 && (name.len() == 56 || (name.len() == 61 && name.ends_with(".body"))) &&
+        std.text.is_ascii(name) && std.enc.is_lower_hex(name[0..56])
+}
+
+priv struct TreeCheck {
+    files: u64 = 0,
+    allocated: u64 = 0,
+    hash: std.hash.Blake3 = std.hash.Blake3.new(),
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, depth: u64, mut tree: TreeCheck)
+    needs { std.os.Libc } fails { Refusal, std.os.Errno } {
+    if depth > 40 { fail Refusal.Blocked("Unexpected cache depth.") }
+    let start = std.sys.stat_meta(dir.borrow().fstat()?)
+    let names = names_in(dir, mut tree.buffer)?
+    if key == "node-gyp" && depth == 1 && (!names.contains("installVersion") || !names.contains("include")) {
+        fail Refusal.Blocked("Missing node-gyp installation marker or include directory.")
+    }
+    let executable = key == "go" && section != "fuzz" && depth == 2
+    if executable && names.len() != 1 { fail Refusal.Blocked("Unexpected Go executable directory.") }
+    for name in names {
+        let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
+        let m = std.sys.stat_meta(st)
+        let folder = m.kind == .Dir
+        // Signed frameworks use relative aliases. Never descend through one.
+        // --strict additionally checks the target is sealed within the bundle.
+        if bundle_key(key) && depth >= 3 && m.kind == .Symlink && m.dev == user.dev &&
+            std.sys.stat_uid(st) == user.uid && std.sys.stat_nlink(st) == 1 {
+            let buf: [u8; 1024] = [0u8; 1024]
+            let n = std.os.readlinkat(dir, name, mut buf)?
+            let link = try { std.text.from_utf8_slice(buf[0..n])? } catch {
+                std.Malformed { .. } => fail Refusal.Blocked("Malformed framework link."),
+            }
+            if n >= 1024 || !canonical_path("/$link") ||
+                !((name == "Current" && link == "A") || link == "Versions/Current/$name") {
+                fail Refusal.Blocked("Unexpected framework link.")
+            }
+            tree.hash.update("link:$depth:${name.len()}:$name:${m.inode}:${m.changed.ns}:$link;")
+            continue
+        }
+        check_node(st, user, if folder { .Dir } else { .File })?
+        if !cache_entry(key, section, name, depth, folder) || (executable && (m.mode & 0o100) == 0) {
+            fail Refusal.Blocked("Unrecognized or protected $key entry: $name. Kept in place.")
+        }
+        tree.hash.update("$depth:${name.len()}:$name:${m.inode}:${m.mode}:${m.len}:${m.modified.ns}:${m.changed.ns};")
+        if folder {
+            let child = child_dir(dir, name, user, false)?
+            defer std.os.DirFd.close_quiet(move child)
+            if std.sys.stat_meta(child.borrow().fstat()?) != m { fail Refusal.Blocked("Directory replaced during review.") }
+            if depth == 0 { fingerprint(child, user, key, name, depth + 1, mut tree)? }
+            else { fingerprint(child, user, key, section, depth + 1, mut tree)? }
+        } else {
+            let blocks = std.sys.stat_blocks(st)
+            if blocks < 0 || blocks.to_u64() > (std.u64.MAX - tree.allocated) / 512 { fail Refusal.Blocked("Invalid disk usage.") }
+            tree.allocated += blocks.to_u64() * 512
+            tree.files += 1
+        }
+    }
+    if std.sys.stat_meta(dir.borrow().fstat()?) != start { fail Refusal.Blocked("Directory changed during review.") }
+}
+
+priv struct Plan {
+    inode: u64,
+    changed: i64,
+    files: u64,
+    allocated: u64,
+    digest: str,
+}
+
+priv fn snapshot_cache(dir: std.os.DirFd, key: str, user: Account) -> Plan
+    needs { std.os.Libc } fails { Refusal, std.os.Errno } {
+    let st = dir.borrow().fstat()?
+    check_node(st, user, .Dir)?
+    let m = std.sys.stat_meta(st)
+    let tree = TreeCheck {}
+    // Renaming changes the root ctime, but not its descendants' metadata.
+    tree.hash.update("$key:${user.uid}:${user.dev}:${user.home}:${m.inode}:${m.mode}:${m.modified.ns};")
+    fingerprint(dir, user, key, "", 0, mut tree)?
+    if tree.files == 0 { fail Refusal.Blocked("Directory is empty.") }
+    if std.sys.stat_meta(dir.borrow().fstat()?) != m { fail Refusal.Blocked("Cache changed during review.") }
+    let digest = ""
+    std.enc.push_hex(mut digest, tree.hash.finish(), 32)
+    Plan { inode: m.inode, changed: m.changed.ns, files: tree.files, allocated: tree.allocated, digest: move digest }
+}

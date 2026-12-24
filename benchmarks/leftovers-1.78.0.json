@@ -1,0 +1,176 @@
+{
+  "mole_version": "1.78.0",
+  "scope": "user data discovery only",
+  "results": [
+    {
+      "app": "Firefox",
+      "phase": "installed",
+      "purge": {
+        "found": 20,
+        "expected": 20,
+        "personal_found": 8,
+        "personal_expected": 8,
+        "missed": [],
+        "other_candidates": [],
+        "symlink_listed": false
+      },
+      "mole": {
+        "found": 19,
+        "expected": 20,
+        "personal_found": 7,
+        "personal_expected": 8,
+        "missed": [
+          "Library/WebKit/com.apple.WebKit.Networking/org.mozilla.firefox"
+        ],
+        "other_candidates": [
+          "Library/Group Containers/ABCDEFGHIJ.group.org.mozilla.firefox",
+          "Library/Preferences/ByHost/org.mozilla.firefox.beta.12345678-ABCD-4EF0-8901-234567890ABC.plist"
+        ],
+        "symlink_listed": true
+      }
+    },
+    {
+      "app": "Firefox",
+      "phase": "removed",
+      "purge": {
+        "found": 20,
+        "expected": 20,
+        "personal_found": 8,
+        "personal_expected": 8,
+        "missed": [],
+        "other_candidates": [],
+        "symlink_listed": false
+      },
+      "mole": {
+        "found": 19,
+        "expected": 20,
+        "personal_found": 7,
+        "personal_expected": 8,
+        "missed": [
+          "Library/WebKit/com.apple.WebKit.Networking/org.mozilla.firefox"
+        ],
+        "other_candidates": [
+          "Library/Group Containers/ABCDEFGHIJ.group.org.mozilla.firefox",
+          "Library/Preferences/ByHost/org.mozilla.firefox.beta.12345678-ABCD-4EF0-8901-234567890ABC.plist"
+        ],
+        "symlink_listed": true
+      }
+    },
+    {
+      "app": "Zed",
+      "phase": "installed",
+      "purge": {
+        "found": 20,
+        "expected": 20,
+        "personal_found": 8,
+        "personal_expected": 8,
+        "missed": [],
+        "other_candidates": [],
+        "symlink_listed": false
+      },
+      "mole": {
+        "found": 19,
+        "expected": 20,
+        "personal_found": 7,
+        "personal_expected": 8,
+        "missed": [
+          "Library/WebKit/com.apple.WebKit.Networking/dev.zed.Zed"
+        ],
+        "other_candidates": [
+          "Library/Group Containers/ABCDEFGHIJ.group.dev.zed.Zed",
+          "Library/Preferences/ByHost/dev.zed.Zed.beta.12345678-ABCD-4EF0-8901-234567890ABC.plist"
+        ],
+        "symlink_listed": true
+      }
+    },
+    {
+      "app": "Zed",
+      "phase": "removed",
+      "purge": {
+        "found": 20,
+        "expected": 20,
+        "personal_found": 8,
+        "personal_expected": 8,
+        "missed": [],
+        "other_candidates": [],
+        "symlink_listed": false
+      },
+      "mole": {
+        "found": 19,
+        "expected": 20,
+        "personal_found": 7,
+        "personal_expected": 8,
+        "missed": [
+          "Library/WebKit/com.apple.WebKit.Networking/dev.zed.Zed"
+        ],
+        "other_candidates": [
+          "Library/Group Containers/ABCDEFGHIJ.group.dev.zed.Zed",
+          "Library/Preferences/ByHost/dev.zed.Zed.beta.12345678-ABCD-4EF0-8901-234567890ABC.plist"
+        ],
+        "symlink_listed": true
+      }
+    },
+    {
+      "app": "Starlight",
+      "phase": "installed",
+      "purge": {
+        "found": 17,
+        "expected": 20,
+        "personal_found": 7,
+        "personal_expected": 8,
+        "missed": [
+          "Library/Application Support/Starlight",
+          "Library/Caches/Starlight",
+          "Library/Logs/Starlight"
+        ],
+        "other_candidates": [],
+        "symlink_listed": false
+      },
+      "mole": {
+        "found": 19,
+        "expected": 20,
+        "personal_found": 7,
+        "personal_expected": 8,
+        "missed": [
+          "Library/WebKit/com.apple.WebKit.Networking/io.purgebench.Starlight"
+        ],
+        "other_candidates": [
+          "Library/Group Containers/ABCDEFGHIJ.group.io.purgebench.Starlight",
+          "Library/Preferences/ByHost/io.purgebench.Starlight.beta.12345678-ABCD-4EF0-8901-234567890ABC.plist"
+        ],
+        "symlink_listed": true
+      }
+    },
+    {
+      "app": "Starlight",
+      "phase": "removed",
+      "purge": {
+        "found": 17,
+        "expected": 20,
+        "personal_found": 7,
+        "personal_expected": 8,
+        "missed": [
+          "Library/Application Support/Starlight",
+          "Library/Caches/Starlight",
+          "Library/Logs/Starlight"
+        ],
+        "other_candidates": [],
+        "symlink_listed": false
+      },
+      "mole": {
+        "found": 19,
+        "expected": 20,
+        "personal_found": 7,
+        "personal_expected": 8,
+        "missed": [
+          "Library/WebKit/com.apple.WebKit.Networking/io.purgebench.Starlight"
+        ],
+        "other_candidates": [
+          "Library/Group Containers/ABCDEFGHIJ.group.io.purgebench.Starlight",
+          "Library/Preferences/ByHost/io.purgebench.Starlight.beta.12345678-ABCD-4EF0-8901-234567890ABC.plist"
+        ],
+        "symlink_listed": true
+      }
+    }
+  ]
+}

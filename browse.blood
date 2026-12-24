@@ -1,0 +1,233 @@
+namespace purge
+
+// The terminal stays on the main thread. Workers only publish deltas and the
+// scan coordinator publishes one immutable result per completed cache.
+priv struct Snapshot {
+    rows: Vec<Row> = [],
+    index: u64 = 0,
+    files: u64 = 0,
+    disk: u64 = 0,
+    done: bool = false,
+}
+
+priv shareable service Board {
+    fn snapshot() -> Snapshot
+    fn complete()
+    fn stop()
+}
+
+priv layer BoardProgress: Progress, Board {
+    let state: std.sync.Mutex<Snapshot> = std.sync.Mutex.new(Snapshot {})
+    let cancel: Atomic<bool> = Atomic.new(false)
+
+    fn start(index: u64) {
+        state.with { mut s => s.index = index }
+    }
+    fn visit(files: u64, bytes: u64) {
+        state.with { mut s =>
+            s.files += files
+            s.disk = s.disk.saturating_add(bytes)
+        }
+    }
+    fn finish(row: Row) {
+        state.with { mut s =>
+            s.rows.push(row.clone())
+            // Reconcile provisional counts after link merging or read errors.
+            s.disk = 0
+            s.files = 0
+            for item in s.rows {
+                s.disk = s.disk.saturating_add(item.bytes)
+                s.files += item.files
+            }
+        }
+    }
+    fn stopped() -> bool { cancel.load(.Relaxed) }
+    fn stop() { cancel.store(true, .Relaxed) }
+    fn snapshot() -> Snapshot { state.with { mut s => s.clone() } }
+    fn complete() {
+        state.with { mut s =>
+            sort_rows(mut s.rows)
+            s.done = true
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Cursor {
+    at: u64 = 0,
+    detail: bool = false,
+}
+
+@derive(Copy)
+priv enum Action { Stay, Quit, Rescan }
+
+priv fn navigate(mut cursor: Cursor, event: terminal.Event, data: Snapshot) -> Action {
+    if event is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .Stay }
+        if event.types('q') || ((mods & terminal.MOD_CTRL) != 0 && code == 'c') { return .Quit }
+        if code == terminal.KEY_ESCAPE {
+            if !cursor.detail { return .Quit }
+            cursor.detail = false
+        }
+        if !data.done { return .Stay }
+        if event.types('r') { return .Rescan }
+        if data.rows.is_empty() { return .Stay }
+        if code == terminal.KEY_DOWN || event.types('j') {
+            cursor.at = (cursor.at + 1) % data.rows.len()
+        } else if code == terminal.KEY_UP || event.types('k') {
+            cursor.at = if cursor.at == 0 { data.rows.len() - 1 } else { cursor.at - 1 }
+        } else if code == terminal.KEY_ENTER {
+            cursor.detail = !cursor.detail
+        }
+    }
+    .Stay
+}
+
+priv fn line(mut screen: terminal.Screen, y: u64, text: str, style: terminal.Style) {
+    let width = screen.cols.to_u64().saturating_sub(2)
+    if y >= screen.rows.to_u64() || width == 0 { return }
+    let _ = terminal.put_str_clipped(mut screen.grid, 1, y, width, text, style)
+}
+
+priv fn paint(mut screen: terminal.Screen, data: Snapshot, cursor: Cursor, tick: u64) {
+    terminal.clear(mut screen.grid)
+    let cols = screen.cols.to_u64()
+    let height = screen.rows.to_u64()
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
+    let selected = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_REVERSE }
+    if cols < 28 || height < 10 {
+        line(mut screen, 0, "q quit · Resize to 28×10", warn)
+        return
+    }
+    let title = if cols >= 44 { "◆ Purge  /  Developer caches   read-only" } else { "◆ Purge   read-only" }
+    line(mut screen, 0, title, accent)
+    if !data.done {
+        line(mut screen, 2, progress_line(Screen { cols }, data.index, data.files, data.disk, tick), accent)
+        line(mut screen, height - 1, "q cancel", muted)
+    } else {
+        let summary = if cols < 40 { "${size(data.disk)} on disk" } else { "${size(data.disk)} on disk  ·  ${data.files} files" }
+        if !data.rows.is_empty() && !(data.rows.any { item => item.measured }) {
+            line(mut screen, 2, "No readable caches", warn)
+        } else if scan_status(data.rows) == 1 {
+            line(mut screen, 2, "Partial · $summary", warn)
+        } else {
+            line(mut screen, 2, summary, plain)
+        }
+        let help = if cols < 52 { "↑↓  ↵ view  r scan  q quit" }
+            else { "↑↓ move   Enter details   r rescan   q quit" }
+        line(mut screen, height - 1, help, accent)
+    }
+    if data.rows.is_empty() {
+        if data.done { line(mut screen, 4, "No caches found.", muted) }
+        return
+    }
+    let row = data.rows[cursor.at]
+    if cursor.detail {
+        line(mut screen, 4, "${row.name}  ·  ~/${row.path}", accent)
+        if !row.measured {
+            line(mut screen, 5, "Unavailable: ${row.issue}", warn)
+            return
+        }
+        line(mut screen, 5, "On disk    ${size(row.bytes)}", plain)
+        line(mut screen, 6, "Logical    ${size(row.logical)}", plain)
+        line(mut screen, 7, "30d+       ${size(row.older)}", plain)
+        line(mut screen, 8, "Files      ${row.files}", plain)
+        if height > 10 { line(mut screen, 9, "Linked     ${size(row.linked)}", plain) }
+        if height > 11 { line(mut screen, 10, "Aliases    ${row.duplicates} excluded", plain) }
+        if height > 12 {
+            if row.errors + row.skipped > 0 { line(mut screen, 11, omissions(row), warn) }
+            else { line(mut screen, 11, "No skipped entries or errors", muted) }
+        }
+        if height > 13 { line(mut screen, 12, cleanup_hint(row.path), accent) }
+        if height > 14 { line(mut screen, 13, "Allocated blocks may be shared. Older files can still be in use.", muted) }
+        return
+    }
+    let wide = cols >= 62
+    let medium = cols >= 50
+    let bars = cols >= 74 && data.done
+    let gap = if bars { "            " } else { "" }
+    let heading = if wide { "   On disk     Logical        30d+       Files" }
+        else if medium { "   On disk        30d+       Files" } else { "   On disk" }
+    line(mut screen, 4, "  Cache      $gap$heading", muted)
+    let capacity = height - 8
+    let start = (cursor.at + 1).saturating_sub(capacity)
+    for i in start..std.num.min(data.rows.len(), start + capacity) {
+        let item = data.rows[i]
+        let active = data.done && i == cursor.at
+        let partial = item.errors > 0 || item.skipped > 0
+        let marker = if active { "›" } else { " " }
+        let flag = if partial { "!" } else { " " }
+        let name = "${item.name}${std.text.repeat(" ", 11u64.saturating_sub(item.name.len()))}"
+        let graph = if bars { "${bar(Screen {}, item.bytes, data.rows[0].bytes)}  " } else { "" }
+        let amount = if item.measured { size(item.bytes) } else { "—" }
+        let values = if medium { columns(item, wide) } else { pad(amount, 10) }
+        let style = if active { selected } else if partial { warn } else { plain }
+        line(mut screen, 5 + i - start, "$marker$flag$name$graph$values", style)
+    }
+    if data.done {
+        let info = if !row.measured { "Unavailable · ${row.issue}" }
+            else if row.skipped + row.errors > 0 { "Partial · ${omissions(row)}" }
+            else { "~/${row.path}" }
+        line(mut screen, height - 2, info, if row.skipped + row.errors > 0 { warn } else { muted })
+    }
+}
+
+priv fn review(mut host: terminal.Host, mut screen: terminal.Screen) -> Action
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Board } {
+    let cursor = Cursor {}
+    let tick: u64 = 0
+    let input: [u8; 4096] = [0u8; 4096]
+    loop {
+        let data = Board.snapshot()
+        tick += 1
+        paint(mut screen, data, cursor, tick)
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return .Quit }
+        let deadline = if data.done { 0u64 } else { host.now() + 50_000_000 }
+        let n = host.read(screen.wait_deadline(deadline), mut input)
+        if n < 0 { return .Quit }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let action = navigate(mut cursor, event, data)
+            if !(action is .Stay) { return action }
+        }
+    }
+}
+
+priv fn browse(home: str, dev: u64, color: bool) -> u8
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks,
+            std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() {
+        std.sys.Stdio.eprintln("Cannot open the interactive terminal. Use purge-mac scan.")
+        return 2
+    }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    loop {
+        let now = std.sys.Clock.wall().ns
+        screen.dirty = true
+        let result = provide { BoardProgress } {
+            scope {
+                let task = fork {
+                    let rows = scan(home, dev, now)
+                    Board.complete()
+                    scan_status(rows)
+                }
+                let action = review(mut host, mut screen)
+                let done = Board.snapshot().done
+                Board.stop()
+                let status = std.tasks.Task.join_ok(move task)
+                (action, if done { status } else { 130u8 })
+            }
+        }
+        if !(result.0 is .Rescan) { return result.1 }
+    }
+}

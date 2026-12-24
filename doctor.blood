@@ -1,0 +1,171 @@
+namespace purge
+
+priv struct Job {
+    label: str,
+    program: str,
+}
+
+// launchd.plist(5): Program wins. ProgramArguments[0] is a fallback;
+// BundleProgram requires the registering app's context. Never run the job.
+priv fn parse_job(text: str) -> Option<Job> {
+    let obj = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(field) = obj.get_view("Label") else { return .None }
+    let .Some(label) = field.as_str() else { return .None }
+    if !printable(label) || label.is_empty() || label.len() > 512 { return .None }
+    let program: str = ""
+    if obj.get_view("RootDirectory") is .None && obj.get_view("BundleProgram") is .None && obj.get_view("EnableGlobbing") is .None {
+        if obj.get_view("Program") is .Some(p) {
+            program = p.as_str() ?? ""
+        } else if obj.get_view("ProgramArguments") is .Some(args) {
+            if args.at_view(0) is .Some(first) { program = first.as_str() ?? "" }
+        }
+    }
+    if !canonical_path(program) { program = "" }
+    .Some(Job { label: move label, program: move program })
+}
+
+priv fn app_root(path: str) -> Option<str> {
+    if !canonical_path(path) || !path.contains(".app/") { return .None }
+    let parts = path.split(".app/")
+    .Some("${parts[0]}.app")
+}
+
+priv fn related(label: str, id: str) -> bool {
+    let key = std.text.ascii_lower_str(label)
+    let base = std.text.ascii_lower_str(id)
+    key == base || key.starts_with("$base.")
+}
+
+priv fn shared_service(label: str, id: str) -> bool {
+    let google = related(label, "com.google.keystone") || related(label, "com.google.GoogleUpdater")
+    let microsoft = related(label, "com.microsoft.update") || related(label, "com.microsoft.autoupdate2")
+    (google && (id.is_empty() || related(id, "com.google"))) ||
+    (microsoft && (id.is_empty() || related(id, "com.microsoft")))
+}
+
+priv fn session_state(jobs: Option<str>, label: str) -> str {
+    let .Some(list) = jobs else { return "session unknown" }
+    for line in list.lines() {
+        let fields = line.split("\t")
+        if fields.len() == 3 && fields[2] == label {
+            if fields[0] == "-" { return "loaded · idle" }
+            return "loaded · running"
+        }
+    }
+    "not listed in session"
+}
+
+priv fn inspect_job(mut r: Review, path: str, job: Job, jobs: Option<str>, system: bool, owner: str, prior: bool)
+    needs { std.sys.Fs } {
+    let shared = shared_service(job.label, r.id)
+    let exact_owner = !owner.is_empty() && std.text.eq_ignore_ascii_case(owner, r.id)
+    if !r.id.is_empty() && !related(job.label, r.id) && !shared && !exact_owner && !prior { return }
+    let state = if system { "system status unchecked" } else { session_state(jobs, job.label) }
+    let association = if shared { "possible shared updater" } else if exact_owner { "inside matching bundle" }
+        else if prior { "previously observed path" } else if !r.id.is_empty() { "label match only" } else { "launchd" }
+    let status = "${job.label} · $association · $state"
+    if job.program.is_empty() || job.program.starts_with("/Volumes/") || job.program.starts_with("/Network/") ||
+        (!r.trash && job.program.contains("/.Trash/")) {
+        finding(mut r, "Unknown", path, "$status\n    Cannot resolve executable safely")
+        r.gaps.push("Unresolved target: ${job.label}")
+        return
+    }
+    let kind = if shared { "Shared" } else { "Service" }
+    let detail = match path_state(job.program, .File) {
+        .Present => {
+            if job.program == "/usr/bin/osascript" || job.program == "/usr/bin/env" || job.program == "/usr/bin/open" ||
+               job.program == "/bin/sh" || job.program == "/bin/bash" || job.program == "/bin/zsh" {
+                "Launcher present · payload unchecked"
+            } else { "Target present" }
+        },
+        .Missing => {
+            if !shared { kind = "Missing" }
+            "Target missing"
+        },
+        .Error(reason) | .Skipped(reason) => {
+            kind = "Unknown"
+            r.gaps.push("Target unchecked: ${job.label} ($reason)")
+            "Unchecked"
+        },
+    }
+    finding(mut r, kind, path, "$status\n    $detail: ${job.program}")
+}
+
+priv fn entries(dir: str, mut r: Review) -> Vec<str> needs { std.sys.Fs } {
+    match path_state(dir, .Dir) {
+        .Present => {},
+        .Missing => return [],
+        .Skipped(reason) | .Error(reason) => {
+            r.gaps.push("$dir · $reason")
+            return []
+        },
+    }
+    let list = try { std.sys.Fs.list_lossless(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            r.gaps.push("$dir · $kind")
+            return []
+        }
+    }
+    let names: Vec<str> = []
+    let skipped = list.invalid.len()
+    for item in list.entries {
+        if !printable(item.name) { skipped += 1; continue }
+        names.push(item.name.clone())
+    }
+    if skipped > 0 { r.gaps.push("$dir · $skipped unreadable or unsafe names") }
+    names.sort()
+    move names
+}
+
+priv fn launch_files(home: str, mut r: Review) -> Vec<(str, Job)> needs { std.sys.Fs, std.sys.Process } {
+    let files: Vec<(str, Job)> = []
+    let budget: u64 = 256
+    for dir in ["$home/Library/LaunchAgents", "/Library/LaunchAgents", "/Library/LaunchDaemons"] {
+        let names = entries(dir, mut r)
+        for name in names {
+            if !name.ends_with(".plist") { continue }
+            if budget == 0 { r.gaps.push("Service scan limit reached"); return move files }
+            budget -= 1
+            let path = "$dir/$name"
+            let .Some(text) = plist(path, false) else { r.gaps.push("Unreadable or unsupported: $path"); continue }
+            let .Some(job) = parse_job(text) else { r.gaps.push("Invalid job: $path"); continue }
+            files.push((move path, move job))
+        }
+    }
+    move files
+}
+
+priv fn services(home: str, mut r: Review, mut candidates: std.BTreeSet<str>, prior: Set<str>) needs { std.sys.Fs, std.sys.Process } {
+    let jobs = capture("/bin/launchctl", ["list"])
+    if jobs is .None { r.gaps.push("Could not read the current launchctl session") }
+    let seen: Set<str> = Set.new()
+    let files = launch_files(home, mut r)
+    for file in files {
+        let path = file.0
+        let job = file.1
+        let daemon = path.starts_with("/Library/LaunchDaemons/")
+        if !daemon { let _ = seen.insert(job.label.clone()) }
+        let owner: str = ""
+        if app_root(job.program) is .Some(root) {
+            if root.starts_with("$home/") || root.starts_with("/Applications/") {
+                if !root.starts_with("$home/.Trash/") || r.trash {
+                    let _ = candidates.insert(root.clone())
+                    if !r.id.is_empty() { owner = plist("$root/Contents/Info.plist", true) ?? "" }
+                }
+            }
+        }
+        inspect_job(mut r, path, job, jobs, daemon, owner, prior.contains(path))
+    }
+    if jobs is .Some(list) {
+        for line in list.lines() {
+            let parts = line.split("\t")
+            if parts.len() != 3 { continue }
+            let label = parts[2]
+            if seen.contains(label) || !printable(label) { continue }
+            let shared = shared_service(label, r.id)
+            if !shared && (r.id.is_empty() || !related(label, r.id)) { continue }
+            let kind = if shared { "Shared" } else { "Loaded" }
+            finding(mut r, kind, label, "${session_state(jobs, label)} · label only, no matching agent file observed")
+        }
+    }
+}

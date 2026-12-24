@@ -1,0 +1,74 @@
+namespace purge
+
+test "audit works without an app bundle and does not expose profile contents" {
+    provide { std.sys.MemFs } {
+        let app = browser_for("chrome") ?? Browser { id: "", folder: "" }
+        let profile = "/home/Library/Application Support/Google/Chrome"
+        std.sys.Fs.make_dir_all("$profile/Default")?
+        std.sys.write_text("$profile/Default/History", "private site")?
+        std.sys.Fs.make_dir_all("/home/Library/Preferences")?
+        std.sys.write_text("/home/Library/Preferences/com.google.Chrome.plist", "private setting")?
+        std.sys.Fs.make_dir_all("/home/Library/HTTPStorages")?
+        std.sys.write_text("/home/Library/HTTPStorages/com.google.Chrome.binarycookies", "session")?
+        let report = audit("/home", 0, app)
+        assert audit_status(report) == 3
+        assert report.found == 3
+        assert report.missing == 24
+        assert !audit_text(report, Screen {}).contains("private")
+        assert !audit_text(report, Screen {}).contains("Default")
+        assert std.sys.Fs.read_text("$profile/Default/History")? == "private site"
+    }
+}
+
+test "another channel or a vendor folder alone does not match" {
+    provide { std.sys.MemFs } {
+        let app = browser_for("chrome") ?? Browser { id: "", folder: "" }
+        std.sys.Fs.make_dir_all("/home/Library/Application Support/Google/Chrome Beta")?
+        std.sys.Fs.make_dir_all("/home/Library/Caches/com.google.Chrome.canary")?
+        std.sys.Fs.make_dir_all("/home/Library/Preferences/ByHost")?
+        std.sys.write_text("/home/Library/Preferences/ByHost/com.google.Chrome.beta.plist", "")?
+        let report = audit("/home", 0, app)
+        assert audit_status(report) == 0
+        assert report.found == 0
+        assert report.missing == 27
+    }
+}
+
+test "host preferences hide hardware identifiers and reject lookalikes" {
+    provide { std.sys.MemFs } {
+        let app = browser_for("firefox") ?? Browser { id: "", folder: "" }
+        let dir = "/home/Library/Preferences/ByHost"
+        let uuid = "12345678-ABCD-4ef0-8901-234567890abc"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/org.mozilla.firefox.$uuid.plist", "")?
+        assert !host_pref("org.mozilla.firefox.$uuid.plist.old", app.id)
+        assert !host_pref("org.mozilla.firefox.Z2345678-ABCD-4ef0-8901-234567890abc.plist", app.id)
+        let report = audit("/home", 0, app)
+        assert report.found == 1
+        assert audit_text(report, Screen {}).contains("ByHost")
+        assert !audit_text(report, Screen {}).contains(uuid)
+    }
+}
+
+test "a blocked path takes precedence over matches" {
+    provide { std.sys.MemFs } {
+        let app = browser_for("brave") ?? Browser { id: "", folder: "" }
+        std.sys.Fs.make_dir_all("/home/Library/Caches/com.brave.Browser")?
+        std.sys.Fs.make_dir_all("/external/BraveSoftware/Brave-Browser")?
+        std.sys.Fs.symlink("/external", "/home/Library/Application Support")?
+        let report = audit("/home", 0, app)
+        assert audit_status(report) == 1
+        assert report.unknown > 0
+        assert report.found == 1
+        assert audit_text(report, Screen {}).contains("symbolic link")
+    }
+}
+
+test "browser selection uses a fixed catalog" {
+    assert browser_for("chrome/../../Downloads") is .None
+    assert browser_for("*") is .None
+    assert browser_for("") is .None
+    assert browser_for("edge") is .Some(_)
+    assert browser_for("arc") is .Some(_)
+    assert browser_for("chromium") is .Some(_)
+}

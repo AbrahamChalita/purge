@@ -1,0 +1,287 @@
+namespace purge
+
+// This path only produces audits. A missing owner can never create a move key.
+priv struct OrphanScan {
+    candidates: Vec<Audit> = [],
+    held: u64 = 0,
+    weak: u64 = 0,
+    unchecked: u64 = 0,
+    warnings: Vec<str> = [],
+}
+
+// Automatic discovery is narrower than a manual audit. Ignore shared namespaces,
+// credential stores and common helpers, even if their parent isn't installed.
+priv fn seed_id(id: str) -> bool {
+    if !valid_id(id) { return false }
+    let key = std.text.ascii_lower_str(id)
+    let parts = key.split(".")
+    if parts.len() < 3 || parts[0].len() < 2 || parts[0].len() > 9 ||
+        parts[0] == "group" || parts[0] == "apple" || parts[0] == "system" { return false }
+    for i in 0..parts[0].len() {
+        if parts[0].byte(i) < 'a' || parts[0].byte(i) > 'z' { return false }
+    }
+    for term in ["password", "keychain", "credential", "bitwarden", "lastpass", "keepass", "dashlane",
+                 "enpass", "ssh", "gpg", "gnupg", "shared", "updater", "helper", "extension"] {
+        if key.contains(term) { return false }
+    }
+    for part in parts {
+        if part == "group" || part == "agent" || part == "launcher" || part == "widget" ||
+            part == "widgets" || part == "plugin" || part == "shipit" || part == "installer" { return false }
+    }
+    // Playwright's browser is a developer dependency installed outside Applications.
+    !related(id, "org.webkit.Playwright") && !shared_service(id, "")
+}
+
+priv fn orphan_seeds(home: str, dev: u64, mut r: Review) -> Vec<str> needs { std.sys.Fs } {
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for p in PRODUCTS { let _ = ids.insert(p.id.clone()) }
+    for name in ["chrome", "chromium", "brave", "edge", "arc"] {
+        if browser_for(name) is .Some(app) { let _ = ids.insert(app.id.clone()) }
+    }
+    let roots: [(str, str); 10] = [
+        ("Application Support", ""), ("Caches", ""), ("Logs", ""), ("Containers", ""),
+        ("WebKit", ""), ("HTTPStorages", ""), ("Cookies", ".binarycookies"),
+        ("Preferences", ".plist"), ("SyncedPreferences", ".plist"), ("Saved Application State", ".savedState"),
+    ]
+    for root in roots {
+        let dir = "Library/${root.0}"
+        match probe(home, dev, dir, .Dir) {
+            .Missing => continue,
+            .Present => {},
+            .Skipped(reason) | .Error(reason) => { r.gaps.push("$dir · $reason"); continue },
+        }
+        let listing = Review { id: "" }
+        let names = entries("$home/$dir", mut listing)
+        if !listing.gaps.is_empty() { r.gaps.push("~/$dir · could not list all names; check access") }
+        let skipped = false
+        for name in names {
+            if !name.ends_with(root.1) { continue }
+            let cookie = root.0 == "HTTPStorages" && name.ends_with(".binarycookies")
+            let suffix_len = if root.0 == "Caches" && name.ends_with(".ShipIt") { ".ShipIt".len() }
+                else if cookie { ".binarycookies".len() } else { root.1.len() }
+            let id = name[0..(name.len() - suffix_len)]
+            if !seed_id(id) { continue }
+            let want = if root.1 == ".plist" || root.1 == ".binarycookies" || cookie { std.sys.FileKind.File } else { std.sys.FileKind.Dir }
+            match probe(home, dev, "$dir/$name", want) {
+                .Present => { let _ = ids.insert(id.clone()) },
+                .Skipped(reason) => { if reason != "unexpected file type" { skipped = true } },
+                _ => skipped = true,
+            }
+            if ids.len() >= 512 { r.gaps.push("Discovery limit reached"); return ids.to_vec_cloned() }
+        }
+        if skipped { r.gaps.push("~/$dir · linked, unreadable or changed entries skipped") }
+    }
+    ids.to_vec_cloned()
+}
+
+priv struct Owners {
+    ids: Vec<str> = [],
+    names: Set<str> = Set.new(),
+}
+
+priv fn owner_match(id: str, owners: Owners) -> bool {
+    // Apps can change bundle IDs while retaining their filename.
+    let tokens = std.text.ascii_lower_str(id).split(".")
+    let last = tokens[tokens.len() - 1]
+    if last.len() >= 4 && owners.names.contains(last) { return true }
+    for label in owners.ids {
+        if related(label, id) || related(id, label) || shared_service(label, id) { return true }
+        // A sibling updater or service can belong to several products.
+        let parts = std.text.ascii_lower_str(label).split(".")
+        if parts.len() < 3 { continue }
+        let base = "${parts[0]}.${parts[1]}"
+        if parts[2] == "updater" && related(id, base) { return true }
+        if parts.len() >= 4 && (parts[3].ends_with("service") || parts[3] == "agent" || parts[3] == "helper") &&
+            related(id, "$base.${parts[2]}") { return true }
+    }
+    false
+}
+
+priv fn session_owners(list: str, mut owners: Vec<str>) {
+    for line in list.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 3 { continue }
+        let raw = parts[2]
+        let label = if raw.starts_with("application.") { raw[12..raw.len()].clone() } else { raw.clone() }
+        if valid_id(label) { owners.push(move label) }
+    }
+}
+
+priv fn owner_inventory(home: str, dev: u64, ui: Screen, mut result: OrphanScan) -> Owners
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let owners = Owners {}
+    let paths: std.BTreeSet<str> = std.BTreeSet.new()
+    show_status(ui, "Checking Applications and staged bundles…")
+    let apps = Review { id: "" }
+    bundle_dir("/Applications", mut apps, mut paths)
+    bundle_dir("$home/Applications", mut apps, mut paths)
+    if !apps.gaps.is_empty() { result.warnings.push("Cannot fully list Applications") }
+    let vault = Review { id: "" }
+    for name in entries("$home/$VAULT", mut vault) {
+        let .Some(item) = operation_cache(name) else { continue }
+        if !bundle_key(item.key) { continue }
+        if !(probe(home, dev, "$VAULT/$name/payload.app", .Dir) is .Missing) {
+            if product_key(item.key) is .Some(p) { owners.ids.push(p.id.clone()) }
+        }
+    }
+    if !vault.gaps.is_empty() { result.warnings.push("Cannot fully list staging records") }
+    show_status(ui, "Checking running apps and background services…")
+    if capture("/bin/launchctl", ["list"]) is .Some(list) && !list.trim().is_empty() {
+        session_owners(list, mut owners.ids)
+    } else { result.warnings.push("Session unavailable") }
+    let services_review = Review { id: "" }
+    let jobs = launch_files(home, mut services_review)
+    if !services_review.gaps.is_empty() { result.warnings.push("Incomplete launch job inventory") }
+    for file in jobs {
+        let parts = file.0.split("/")
+        let leaf = parts[parts.len() - 1]
+        owners.ids.push(leaf[0..(leaf.len() - 6)].clone())
+        owners.ids.push(file.1.label.clone())
+        if app_root(file.1.program) is .Some(path) && candidate_path(home, path, false) {
+            let _ = paths.insert(path.clone())
+        }
+    }
+    if capture("/bin/ps", ["-axww", "-o", "comm="]) is .Some(ps) && !ps.trim().is_empty() {
+        for line in ps.lines() {
+            if app_root(line) is .Some(path) && candidate_path(home, path, false) {
+                let _ = paths.insert(path.clone())
+            }
+        }
+    } else { result.warnings.push("Processes unavailable") }
+    let all = paths.to_vec_cloned()
+    for i in 0..all.len() {
+        if i >= 512 { result.warnings.push("Application limit reached"); break }
+        show_status(ui, "Checking app identities  ${i + 1}/${all.len()}")
+        let path = all[i]
+        if system_safari(path) { continue }
+        if plist("$path/Contents/Info.plist", true) is .Some(id) && !id.is_empty() {
+            owners.ids.push(id.clone())
+            let parts = path.split("/")
+            let leaf = parts[parts.len() - 1]
+            let _ = owners.names.insert(std.text.ascii_lower_str(leaf[0..(leaf.len() - 4)].clone()))
+        } else {
+            result.warnings.push("A bundle ID could not be read")
+            break
+        }
+    }
+    move owners
+}
+
+// A cookie and a database in HTTPStorages, for example, are one source.
+priv fn corroborated(data: Audit, known: bool) -> bool {
+    if data.found == 0 || data.unknown > 0 { return false }
+    if known { return true }
+    let areas: Set<str> = Set.new()
+    for item in data.paths {
+        let parts = item.1.split("/")
+        if parts.len() >= 3 { let _ = areas.insert(parts[1].clone()) }
+    }
+    areas.len() >= 2
+}
+
+// Even a stale index hit is enough to withhold a candidate. No paths from
+// Spotlight are opened. Errors and empty successful results are distinct.
+priv fn classify_index(mut result: OrphanScan, move data: Audit, index: Option<str>) {
+    if index is .Some(paths) {
+        if paths.is_empty() { result.candidates.push(move data) }
+        else { result.held += 1 }
+    } else {
+        if !result.warnings.contains("Spotlight check failed") { result.warnings.push("Spotlight check failed") }
+        result.unchecked += 1
+    }
+}
+
+priv fn find_orphans(home: str, dev: u64, ui: Screen) -> OrphanScan
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let result = OrphanScan {}
+    let owners = owner_inventory(home, dev, ui, mut result)
+    if !result.warnings.is_empty() {
+        result.warnings.push("App or service inventory incomplete; results withheld. Check doctor and access.")
+        return move result
+    }
+    show_status(ui, "Looking for app data in Library…")
+    let sources = Review { id: "" }
+    let seeds = orphan_seeds(home, dev, mut sources)
+    for warning in sources.gaps { result.warnings.push(warning.clone()) }
+    let seen: Set<str> = Set.new()
+    let lookups: u64 = 0
+    for i in 0..seeds.len() {
+        let .Some(app) = target_for(seeds[i]) else { continue }
+        if !seen.insert(std.text.ascii_lower_str(app.id)) { continue }
+        show_status(ui, "Checking leftover data  ${i + 1}/${seeds.len()}")
+        let data = audit(home, dev, app)
+        if data.unknown > 0 { result.unchecked += 1; continue }
+        if data.found == 0 { continue }
+        if owner_match(app.id, owners) { result.held += 1; continue }
+        if !corroborated(data, !app.folder.is_empty()) { result.weak += 1; continue }
+        if lookups >= 64 { result.warnings.push("Spotlight check limit reached"); break }
+        lookups += 1
+        let index = capture("/usr/bin/mdfind", ["-0", "kMDItemCFBundleIdentifier == '${app.id}'c"])
+        let failed = index is .None
+        classify_index(mut result, move data, index)
+        if failed { break }
+    }
+    result.candidates.sort_by { a, b => b.found.cmp(a.found).then(a.id.cmp(b.id)) }
+    move result
+}
+
+priv fn orphan_status(result: OrphanScan) -> u8 {
+    if result.unchecked > 0 || !result.warnings.is_empty() { 1 }
+    else if result.candidates.is_empty() { 0 } else { 3 }
+}
+
+priv fn orphan_json(result: OrphanScan) -> str {
+    let items = ""
+    for data in result.candidates {
+        if !items.is_empty() { items.push(",") }
+        items.push("{\"id\":\"${data.id}\",\"matched\":${data.found},\"paths\":${audit_paths_json(data)}}")
+    }
+    let warnings = ""
+    for warning in result.warnings {
+        if !warnings.is_empty() { warnings.push(",") }
+        warnings.push("\"$warning\"")
+    }
+    let status = if orphan_status(result) == 1 { "partial" } else { "complete" }
+    "{\"scan_status\":\"$status\",\"read_only\":true,\"owner_evidence\":${result.held},\"weak_evidence\":${result.weak},\"unchecked\":${result.unchecked},\"warnings\":[$warnings],\"candidates\":[$items]}\n"
+}
+
+priv fn orphan_text(result: OrphanScan, ui: Screen, menu_mode: bool) -> str {
+    let out = title(ui, "Possible app leftovers")
+    out.push("  Review: ${result.candidates.len()}  ·  Possible owner: ${result.held}  ·  Weak evidence: ${result.weak}\n")
+    if orphan_status(result) == 1 {
+        out.push(ink(ui, "33", "\n  Incomplete scan\n"))
+        for warning in result.warnings { out.push("  $warning\n") }
+        if result.unchecked > 0 { out.push("  Incomplete app checks withheld: ${result.unchecked}. Check permissions and links.\n") }
+    }
+    if !result.candidates.is_empty() {
+        out.push("\n  No matching app or service found in the checks below.\n")
+        for i in 0..result.candidates.len() {
+            let data = result.candidates[i]
+            let count = if data.found == 1 { "1 path" } else { "${data.found} paths" }
+            let profile = if data.found == 1 && data.paths[0].0 == "Profile" { "  ·  Profile only, keep" } else { "" }
+            if !menu_mode { out.push("\n") }
+            out.push("  ${i + 1}. ${ink(ui, "1", data.id)}  ·  $count$profile\n")
+            if !menu_mode { out.push(data.matches) }
+        }
+        out.push("\n  Keep personal data. Unindexed apps and shared tools may still use it.\n")
+        if menu_mode { out.push("  Choose an app to review its paths and services.\n") }
+        else { out.push("  Inspect one with purge-mac verify BUNDLE_ID\n") }
+    }
+    out.push("\n  Checks: Applications, running apps, launch jobs, staging and Spotlight.\n  Trash excluded. No files moved.\n\n")
+    move out
+}
+
+priv fn orphans(home: str, dev: u64, ui: Screen, json: bool, menu_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let screen = if json { Screen {} } else { ui }
+    let result = find_orphans(home, dev, screen)
+    clear_status(screen)
+    std.sys.Stdio.write_out(if json { orphan_json(result) } else { orphan_text(result, ui, menu_mode) })?
+    if menu_mode && !result.candidates.is_empty() {
+        let options: Vec<str> = []
+        for item in result.candidates { options.push(item.id.clone()) }
+        let name = pick(options)?
+        if target_for(name) is .Some(app) { let _ = guided(home, dev, .Some(move app), false, ui, false)? }
+    }
+    orphan_status(result)
+}

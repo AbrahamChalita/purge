@@ -1,0 +1,210 @@
+namespace purge
+
+@derive(Copy)
+priv struct Screen {
+    cols: u64 = 80,
+    color: bool = false,
+    live: bool = false,
+}
+
+priv fn terminal() -> Screen needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(1) || std.sys.Env.var("TERM") == .Some("dumb") {
+        return Screen {}
+    }
+    let fd = std.os.from_raw(1)
+    let width = try { std.sys.Tty.winsize(fd)?.cols } catch { std.sys.IoError { .. } => 0u16 }
+    let _ = std.os.into_raw(move fd)
+    Screen {
+        cols: if width == 0 { 60 } else { width.to_u64() },
+        color: std.sys.Env.var("NO_COLOR") is .None,
+        live: std.sys.Stdio.is_tty(2),
+    }
+}
+
+priv fn ink(ui: Screen, code: str, text: str) -> str {
+    if ui.color { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() }
+}
+
+priv fn title(ui: Screen, section: str) -> str {
+    let brand = ink(ui, "1;91", "◆ Purge")
+    let caption = ink(ui, "1", section)
+    let note = ink(ui, "2", "read-only")
+    let gap = if ui.cols < 42 { "\n  " } else { "   " }
+    "\n  $brand  /  $caption$gap$note\n\n"
+}
+
+// Replace one line without taking over the terminal or hiding its cursor.
+priv fn show_status(ui: Screen, text: str) needs { std.sys.Stdio } {
+    if !ui.live { return }
+    let line = if text.char_count() + 3 < ui.cols { text.clone() } else { "Scanning…" }
+    std.sys.Stdio.write_err_bytes("\r\u{1b}[2K  ${ink(ui, "96", line)}") ?? ()
+}
+
+priv fn clear_status(ui: Screen) needs { std.sys.Stdio } {
+    if ui.live { std.sys.Stdio.write_err_bytes("\r\u{1b}[2K") ?? () }
+}
+
+priv shareable service Progress {
+    fn start(index: u64)
+    fn visit(files: u64, bytes: u64)
+    fn finish(row: Row)
+    fn stopped() -> bool
+}
+
+priv layer QuietProgress: Progress {
+    fn start(_index: u64) {}
+    fn visit(_files: u64, _bytes: u64) {}
+    fn finish(_row: Row) {}
+    fn stopped() -> bool { false }
+}
+
+priv fn progress_line(ui: Screen, index: u64, files: u64, bytes: u64, tick: u64) -> str {
+    let frames: [str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
+    let head = "${frames[tick % 8]} Scanning ${ROOTS[index].0}  ${index + 1}/${ROOTS.len()}"
+    let full = "$head  ·  $files files · ${size(bytes)}"
+    if full.char_count() + 3 < ui.cols { return move full }
+    let compact = "$head  ${size(bytes)}"
+    if compact.char_count() + 3 < ui.cols { return move compact }
+    "${frames[tick % 8]} ${ROOTS[index].0} ${index + 1}/${ROOTS.len()}"
+}
+
+priv layer LiveProgress(ui: Screen): Progress needs { std.sys.Stdio, std.sys.Clock } {
+    let current: Atomic<u64> = Atomic.new(0u64)
+    let last: Atomic<u64> = Atomic.new(0u64)
+    let frame: Atomic<u64> = Atomic.new(0u64)
+    let prior_files: Atomic<u64> = Atomic.new(0u64)
+    let prior_bytes: Atomic<u64> = Atomic.new(0u64)
+    let visited: Atomic<u64> = Atomic.new(0u64)
+    let allocated: Atomic<u64> = Atomic.new(0u64)
+
+    fn start(index: u64) {
+        if !ui.live { return }
+        current.store(index, .Relaxed)
+        last.store(std.sys.Clock.now(), .Relaxed)
+        visited.store(prior_files.load(.Relaxed), .Relaxed)
+        allocated.store(prior_bytes.load(.Relaxed), .Relaxed)
+        show_status(ui, progress_line(ui, index, visited.load(.Relaxed), allocated.load(.Relaxed), frame.load(.Relaxed)))
+    }
+
+    fn visit(files: u64, bytes: u64) {
+        if !ui.live { return }
+        let count = visited.fetch_add(files, .Relaxed) + files
+        let total = allocated.fetch_add(bytes, .Relaxed).saturating_add(bytes)
+        let previous = last.load(.Relaxed)
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(previous) < 80_000_000 { return }
+        if !last.compare_exchange(previous, now, .Relaxed, .Relaxed).1 { return }
+        let tick = frame.fetch_add(1, .Relaxed) + 1
+        show_status(ui, progress_line(ui, current.load(.Relaxed), count, total, tick))
+    }
+
+    fn finish(row: Row) {
+        let _ = prior_files.fetch_add(row.files, .Relaxed)
+        prior_bytes.store(prior_bytes.load(.Relaxed).saturating_add(row.bytes), .Relaxed)
+    }
+    fn stopped() -> bool { false }
+}
+
+priv fn pad(text: str, width: u64) -> str {
+    "${std.text.repeat(" ", width.saturating_sub(text.char_count()))}$text"
+}
+
+// Relative to the largest cache. Scale before multiplying to avoid overflow.
+priv fn bar(ui: Screen, bytes: u64, largest: u64) -> str {
+    let width: u64 = 10
+    let step = largest / width + (if largest % width == 0 { 0 } else { 1 })
+    let fill = if bytes == 0 { 0 } else if bytes == largest { width } else { 1 + (bytes - 1) / step }
+    let solid = ink(ui, "36", std.text.repeat("━", fill))
+    let track = ink(ui, "2", std.text.repeat("─", width - fill))
+    "$solid$track"
+}
+
+priv fn columns(row: Row, logical: bool) -> str {
+    let amount = if row.measured { size(row.bytes) } else { "—" }
+    let apparent = if row.measured { size(row.logical) } else { "—" }
+    let middle = if logical { "  ${pad(apparent, 10)}" } else { "" }
+    let aged = if row.measured { size(row.older) } else { "—" }
+    let count = if row.measured { "${row.files}" } else { "—" }
+    "${pad(amount, 10)}$middle  ${pad(aged, 10)}  ${pad(count, 10)}"
+}
+
+priv fn omissions(row: Row) -> str {
+    let links = if row.symlinks == 0 { "" } else if row.symlinks == 1 { "1 symlink skipped" } else { "${row.symlinks} symlinks skipped" }
+    let other = row.skipped.saturating_sub(row.symlinks)
+    if other > 0 {
+        if !links.is_empty() { links.push(" · ") }
+        links.push("$other skipped")
+    }
+    if row.errors > 0 {
+        if !links.is_empty() { links.push(" · ") }
+        links.push(if row.errors == 1 { "1 error" } else { "${row.errors} errors" })
+    }
+    if row.restricted > 0 { links.push(" · ${row.restricted} access denied") }
+    move links
+}
+
+priv fn render(rows: Vec<Row>, ui: Screen) -> str {
+    let out = title(ui, "Developer caches")
+    if rows.is_empty() {
+        out.push("  No matching cache directories found.\n\n")
+        return move out
+    }
+    let total: u64 = 0
+    let logical: u64 = 0
+    let older: u64 = 0
+    let files: u64 = 0
+    let measured: u64 = 0
+    let partial = false
+    let restricted = false
+    for row in rows {
+        total = total.saturating_add(row.bytes)
+        logical = logical.saturating_add(row.logical)
+        older = older.saturating_add(row.older)
+        files += row.files
+        if row.measured { measured += 1 }
+        if row.skipped > 0 || row.errors > 0 { partial = true }
+        if row.restricted > 0 { restricted = true }
+    }
+    if measured > 0 {
+        let summary = ink(ui, "1", "${size(total)} on disk")
+        let count = if files == 1 { "1 file" } else { "$files files" }
+        let gap = if ui.cols < 60 { "\n  " } else { "  ·  " }
+        out.push("  $summary$gap${size(logical)} logical  ·  $count\n")
+        out.push("  ${ink(ui, "36", size(older))} unchanged for 30+ days\n\n")
+    }
+    let narrow = ui.cols < 48
+    let wide = ui.cols >= 60
+    let bars = ui.cols >= 72
+    if !narrow {
+        let gap = if bars { "            " } else { "" }
+        let middle = if wide { "  ${pad("Logical", 10)}" } else { "" }
+        out.push(ink(ui, "2", "  Cache      ${gap}${pad("On disk", 10)}$middle  ${pad("30d+", 10)}  ${pad("Files", 10)}\n"))
+    }
+    for row in rows {
+        let name = ink(ui, "1", row.name)
+        let space = std.text.repeat(" ", 11u64.saturating_sub(row.name.len()))
+        let amount = if row.measured { size(row.bytes) } else { "—" }
+        if narrow {
+            out.push("  $name$space$amount\n")
+            if row.measured { out.push("    30d+ ${size(row.older)} · ${row.files} files\n") }
+        } else {
+            let graph = if bars { "${bar(ui, row.bytes, rows[0].bytes)}  " } else { "" }
+            out.push("  $name$space$graph${columns(row, wide)}\n")
+        }
+        if !wide && row.measured { out.push("    ${size(row.logical)} logical\n") }
+        out.push(ink(ui, "2", "    ~/${row.path}\n"))
+        if row.linked > 0 || row.duplicates > 0 {
+            out.push(ink(ui, "2", "    Hard links: ${size(row.linked)} counted here · aliases excluded: ${row.duplicates}\n"))
+        }
+        if !row.issue.is_empty() {
+            out.push(ink(ui, "33", "    Unavailable · ${row.issue}\n"))
+        } else if row.skipped > 0 || row.errors > 0 {
+            let status = if row.measured { "Partial" } else { "Unavailable" }
+            out.push(ink(ui, "33", "    $status · ${omissions(row)}\n"))
+        }
+    }
+    if partial { out.push(ink(ui, "33", "\n  Some locations could not be fully measured.\n")) }
+    if restricted { out.push("  Run purge-mac access for permission guidance. Do not use sudo.\n") }
+    out.push(ink(ui, "2", "\n  Shared blocks may limit recovery. Older files may still be in use.\n\n"))
+    move out
+}

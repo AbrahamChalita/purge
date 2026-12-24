@@ -1,0 +1,165 @@
+namespace purge
+
+test "review accepts aliases and strict bundle IDs only" {
+    for name in ["", "firefox/path", "org.*", "org.a'c", ".org.foo", "com..foo", "com.Apple.finder",
+                 "-com.vendor", "com.foo\u{1b}[2J", "com.foo/bar", "com.foo.."] {
+        assert target_for(name) is .None
+    }
+    let .Some(app) = target_for("com.google.chrome") else { assert false; return }
+    assert app.folder == "Google/Chrome"
+    assert target_for("io.vendor.example-app") is .Some(_)
+    assert related("com.google.Chrome.helper", app.id)
+    assert !related("com.google.ChromeFake", app.id)
+    assert shared_service("com.google.keystone.agent", app.id)
+    assert !shared_service("com.google.keystone.agent", "org.mozilla.firefox")
+}
+
+test "generic bundle checks do not match the Application Support or Caches parents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/Library/Caches/org.example.beta")?
+        std.sys.Fs.make_dir_all("/home/Library/Application Support/org.other")?
+        let app = Browser { id: "org.example", folder: "" }
+        let data = audit("/home", 0, app)
+        assert data.found == 0 && data.missing == 24
+        std.sys.Fs.make_dir_all("/home/Library/Application Support/org.example")?
+        let r = Review { id: "org.example" }
+        add_data(mut r, audit("/home", 0, app))
+        assert r.findings.len() == 1 && r.findings[0].kind == "Personal"
+        assert guidance(r).contains("Keep unmatched data")
+        assert review_status(r) == 3
+    }
+}
+
+test "Program overrides argv and only the executable is displayed" {
+    let text = "{\"Label\":\"org.test.job\",\"Program\":\"/bin/tool\",\"ProgramArguments\":[\"/wrong\",\"secret-token\"]}"
+    let .Some(job) = parse_job(text) else { assert false; return }
+    assert job.program == "/bin/tool"
+    provide { std.sys.MemFs } {
+        let r = Review { id: "" }
+        inspect_job(mut r, "/job.plist", job, .Some("31\t0\torg.test.job\n"), false, "", false)
+        assert r.findings[0].kind == "Missing"
+        let output = review_text(r, Screen {}, .None)
+        assert output.contains("loaded · running")
+        assert output.contains("Target missing")
+        assert !output.contains("secret-token") && !output.contains("/wrong")
+    }
+}
+
+test "relative, indirect, malformed and unsafe jobs remain unresolved" {
+    let .Some(job) = parse_job("{\"Label\":\"x\",\"ProgramArguments\":[\"/opt/bin/a b\",\"secret\"]}") else { assert false; return }
+    assert job.program == "/opt/bin/a b"
+    for text in [
+        "{\"Label\":\"x\",\"ProgramArguments\":[\"relative\"]}",
+        "{\"Label\":\"x\",\"BundleProgram\":\"Contents/MacOS/X\"}",
+        "{\"Label\":\"x\",\"Program\":\"/bin/run\",\"RootDirectory\":\"/tmp\"}",
+        "{\"Label\":\"x\",\"Program\":\"/a/../b\"}",
+        "{\"Label\":\"x\",\"Program\":\"/one\\ntwo\"}",
+    ] {
+        let .Some(item) = parse_job(text) else { assert false; return }
+        assert item.program.is_empty()
+    }
+    assert parse_job("{\"Label\":\"evil\\u001b[2J\"}") is .None
+    assert parse_job("not a plist") is .None
+    assert parse_job("{}") is .None
+}
+
+test "idle jobs, missing reports and system jobs never imply removal" {
+    let list: Option<str> = .Some("PID\tStatus\tLabel\n-\t0\torg.example.task\n12\t0\torg.example.tasks\n")
+    assert session_state(list, "org.example.task") == "loaded · idle"
+    assert session_state(list, "org.example.tasks") == "loaded · running"
+    assert session_state(list, "org.example") == "not listed in session"
+    assert session_state(.None, "org.example") == "session unknown"
+    provide { std.sys.MemFs } {
+        let r = Review { id: "com.google.Chrome" }
+        inspect_job(mut r, "/x.plist", Job { label: "com.google.GoogleUpdater.wake", program: "/missing" }, list, true, "", false)
+        assert r.findings[0].kind == "Shared"
+        assert r.findings[0].note.contains("system status unchecked")
+        inspect_job(mut r, "/y.plist", Job { label: "org.example", program: "/missing" }, list, false, "", false)
+        assert r.findings.len() == 1
+    }
+}
+
+test "launch job under a symlink fails closed even if its destination exists" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/other")?
+        std.sys.write_text("/home/other/worker", "untouched")?
+        std.sys.Fs.symlink("/home/other", "/home/bin")?
+        let r = Review { id: "org.vendor.App" }
+        inspect_job(mut r, "/agent.plist", Job { label: "different", program: "/home/bin/worker" },
+            .None, false, "org.vendor.App", false)
+        assert r.findings[0].kind == "Unknown"
+        assert review_status(r) == 1
+        assert std.sys.Fs.read_text("/home/other/worker")? == "untouched"
+    }
+}
+
+test "an agent with an unrelated label stays visible after its bundle goes away" {
+    provide { std.sys.MemFs } {
+        let old = Review { id: "org.example" }
+        finding(mut old, "Service", "/agent.plist", "inside matching bundle")
+        let prior = previous_jobs(old)
+        let after = Review { id: "org.example" }
+        inspect_job(mut after, "/agent.plist", Job { label: "unrelated", program: "/gone" },
+            .None, false, "", prior.contains("/agent.plist"))
+        assert after.findings[0].kind == "Missing"
+        assert has_finding(after, old.findings[0])
+        assert review_text(after, Screen {}, .Some(move old)).contains("Still present · Missing")
+    }
+}
+
+test "hidden app roots and Trash are scoped independently" {
+    assert app_root("/home/.tools/App Name.app/Contents/Helpers/Helper.app/Contents/MacOS/x") == .Some("/home/.tools/App Name.app")
+    assert app_root("foo.app/x") is .None
+    assert !candidate_path("/home", "/home/.Trash/Tool.app", false)
+    assert candidate_path("/home", "/home/.Trash/Tool.app", true)
+    assert !candidate_path("/home", "/home2/Tool.app", true)
+    assert !candidate_path("/home", "/home/../Tool.app", true)
+    assert !candidate_path("/home", "/home/\u{202e}Tool.app", true)
+    assert !candidate_path("/home", "/Volumes/Disk/Tool.app", true)
+}
+
+test "guidance pauses for a running app, duplicate copies or incomplete checks" {
+    let r = Review { id: "org.example.App" }
+    finding(mut r, "Bundle", "/Applications/A.app", "verified")
+    assert guidance(r).contains("use Finder")
+    finding(mut r, "Running", "/Applications/A.app", "process")
+    assert guidance(r).contains("Stop here") && !guidance(r).contains("use Finder")
+    finding(mut r, "Outside Applications", "/home/A.app", "second copy")
+    assert guidance(r).contains("Multiple copies")
+    r.gaps.push("unresolved")
+    assert guidance(r).contains("Pause")
+    assert review_status(r) == 1
+}
+
+test "comparison marks disappeared, persistent and new evidence without claiming deletion" {
+    let before = Review { id: "org.example" }
+    finding(mut before, "Review", "cache", "old")
+    finding(mut before, "Personal", "profile", "keep")
+    let after = Review { id: "org.example" }
+    finding(mut after, "Personal", "profile", "keep")
+    finding(mut after, "Settings", "prefs", "created")
+    after.gaps.push("permission denied")
+    let text = review_text(after, Screen {}, .Some(move before))
+    assert text.contains("No longer observed\n    cache")
+    assert text.contains("Still present · Personal  profile")
+    assert text.contains("New · Settings  prefs")
+    assert text.contains("Incomplete comparison") && !text.contains("\u{1b}")
+}
+
+test "macOS plist reader handles a renamed bundle and rejects a substituted link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-review")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let path = "$home/.Trash/Renamed.app"
+        std.sys.Fs.make_dir_all("$path/Contents")?
+        let xml = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.example.Fixture</string></dict></plist>"
+        std.sys.write_text("$path/Contents/Info.plist", xml)?
+        let r = Review { id: "org.example.Fixture", trash: true }
+        inspect_bundle(home, path, false, mut r)
+        assert r.findings.len() == 1 && r.findings[0].kind == "In Trash"
+        std.sys.Fs.symlink(path, "$home/alias.app")?
+        assert plist("$home/alias.app/Contents/Info.plist", true) is .None
+        assert std.sys.Fs.read_text("$path/Contents/Info.plist")? == xml
+    }
+}

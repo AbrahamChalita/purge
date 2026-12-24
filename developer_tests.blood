@@ -1,0 +1,141 @@
+namespace purge
+
+test "all catalog IDs including hyphenated developer keys resolve to the same target" {
+    let keys: Vec<str> = []
+    for key in DEV_KEYS { keys.push(key.clone()) }
+    for p in PRODUCTS {
+        let .Some(by_name) = product(p.name) else { assert false; return }
+        let .Some(by_id) = product(p.id) else { assert false; return }
+        assert by_name.alias == p.alias && by_id.alias == p.alias
+        assert valid_id(p.id) && p.team.len() == 10
+        for prefix in ["app", "local", "logs", "cache"] { keys.push("$prefix.${p.alias}") }
+    }
+    let seen: Set<str> = Set.new()
+    for key in keys {
+        let .Some(before) = cache_for(key) else { assert false; return }
+        let .Some(after) = operation_cache("1798086659027470000-$key") else { assert false; return }
+        assert after.key == key && before.parent == after.parent && before.leaf == after.leaf
+        assert seen.insert(original("/home", after))
+    }
+    for bad in ["node--gyp", "node-gyp-foo", "-bun", "app.notion-calendar", "app.Notion Calendar", "pnpm/../store"] {
+        assert operation_cache("1798086659027470000-$bad") is .None
+    }
+    assert operation_cache("1798086659027470000é-foo") is .None
+    assert product("Notion Calendar") is .Some(_)
+    assert product("Calendar") is .None
+    assert product("Finder") is .None
+}
+
+test "developer target rules reject package stores, incomplete names, personal files and unknown registries" {
+    assert bun_output("0123456789abcdef.pile")
+    assert bun_output(".0123456789abcdef-7..pile")
+    for bad in ["0.pile", ".0123456789abcdef-..pile", "0123456789abcdef.zip", "0123456789abcdeg.pile",
+                "0123456789abéé.pile", ".0123456789abcdef-x..pile"] { assert !bun_output(bad) }
+    assert !cache_entry("bun", "", "0123456789abcdef.pile", 0, true)
+    assert !cache_entry("pnpm", "", "store", 0, true)
+    assert !cache_entry("pnpm", "metadata", "private.registry", 1, true)
+    assert !cache_entry("pnpm", "metadata", ".jsonl", 2, false)
+    assert !cache_entry("pnpm", "metadata", "token.txt", 3, false)
+    assert !cache_entry("node-gyp", "", "personal", 0, true)
+    assert !cache_entry("node-gyp", "", "1.0.", 0, true)
+    assert !cache_entry("node-gyp", "1.0.0", "project.js", 3, false)
+    assert !cache_entry("node-gyp", "1.0.0", "project.h", 1, false)
+    assert busy("bun", "/usr/local/bin/bun")
+    assert busy("pnpm", "/usr/local/bin/node")
+    assert busy("node-gyp", "/usr/bin/clang++")
+    assert !busy("bun", "/usr/local/bin/bundle")
+    assert cleanup_hint("Library/Caches/ms-playwright").contains("Review only")
+    assert cleanup_hint("Library/Caches/pnpm/v11").contains("clean pnpm")
+}
+
+test "developer cache round trips leave sibling lockfiles, packages and tool config alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-developer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let root = "$home/Library/Caches"
+        let bun = "$root/bun/@t@"
+        let registry = "$root/pnpm/v11/metadata/registry.npmjs.org/@test"
+        let headers = "$root/node-gyp/26.1.0"
+        std.sys.Fs.make_dir_all(bun)?
+        std.sys.Fs.make_dir_all(registry)?
+        std.sys.Fs.make_dir_all("$headers/include/node/openssl")?
+        std.sys.write_text("$bun/0000000000000000.pile", "output")?
+        std.sys.write_text("$root/bun/.config", "keep")?
+        std.sys.write_text("$registry/lib.jsonl", "index")?
+        std.sys.write_text("$root/pnpm/lockfile-verified.jsonl", "keep")?
+        std.sys.write_text("$headers/include/node/openssl/abc.h", "header")?
+        assert recover_command(home, dev, "clean", "node-gyp", false) == 1
+        std.sys.write_text("$headers/installVersion", "11")?
+        std.sys.write_text("$root/pnpm/v11/notes.txt", "unrecognized")?
+        assert recover_command(home, dev, "clean", "pnpm", false) == 1
+        std.sys.Fs.rename("$root/pnpm/v11/notes.txt", "$root/pnpm/notes.txt")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        for key in ["bun", "pnpm", "node-gyp"] {
+            let .Some(item) = cache_for(key) else { assert false; return }
+            let path = original(home, item)
+            let inode = std.sys.Fs.lstat(path)?.inode
+            std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+            assert recover_command(home, dev, "clean", key, true) == 0
+            assert path_state(path, .Dir) is .Missing
+            let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+            for op in list.entries {
+                if !op.name.ends_with("-$key") { continue }
+                assert std.sys.Fs.lstat("$home/$VAULT/${op.name}/payload")?.inode == inode
+                std.sys.Stdio.CaptureControl.feed_text("undo ${op.name}\n")
+                assert recover_command(home, dev, "undo", op.name, true) == 0
+            }
+            assert std.sys.Fs.lstat(path)?.inode == inode
+        }
+        assert std.sys.Fs.read_text("$headers/include/node/openssl/abc.h")? == "header"
+        assert std.sys.Fs.read_text("$registry/lib.jsonl")? == "index"
+        assert std.sys.Fs.read_text("$bun/0000000000000000.pile")? == "output"
+        assert std.sys.Fs.read_text("$root/bun/.config")? == "keep"
+        assert std.sys.Fs.read_text("$root/pnpm/lockfile-verified.jsonl")? == "keep"
+        assert std.sys.Fs.read_text("$root/pnpm/notes.txt")? == "unrecognized"
+    }
+}
+
+test "developer scan has distinct roots and handles the extra read-only caches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-all-roots")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        for root in ROOTS {
+            std.sys.Fs.make_dir_all("$home/${root.1}")?
+            std.sys.write_text("$home/${root.1}/file", "x")?
+        }
+        let rows = scan(home, std.sys.Fs.lstat(home)?.dev, MONTH_NS)
+        assert rows.len() == ROOTS.len()
+        assert scan_status(rows) == 0
+        for row in rows { assert row.files == 1 && row.logical == 1 }
+        assert render(rows, Screen {}).contains("Playwright ")
+        assert scan_json(rows).contains("\"total_files\":14")
+        assert cache_for("playwright") is .None && cache_for("uv") is .None && cache_for("npx") is .None
+    }
+}
+
+test "display-name review supports installed apps without adding them to the write catalog" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-name")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let path = "$home/Applications/Purge Fixture.app"
+        std.sys.Fs.make_dir_all("$path/Contents")?
+        let xml = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.example.purgefixture</string></dict></plist>"
+        std.sys.write_text("$path/Contents/Info.plist", xml)?
+        for name in ["Purge Fixture", "Purge Fixture.app"] {
+            let .Some(app) = review_target(home, name) else { assert false; return }
+            assert app.id == "org.example.purgefixture" && app.folder == "Purge Fixture"
+            assert product(name) is .None && product(app.id) is .None
+        }
+        let .Some(bruno) = review_target(home, "com.usebruno.app") else { assert false; return }
+        assert bruno.folder == "Bruno"
+        for bad in ["../Purge Fixture", "Purge Fixture/*", "--help", " bad", "A\nB", "a\\b", ""] {
+            assert !review_name(bad)
+        }
+        std.sys.Fs.symlink(path, "$home/Applications/Purge Alias.app")?
+        assert review_target(home, "Purge Alias") is .None
+    }
+}

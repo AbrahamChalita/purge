@@ -1,0 +1,294 @@
+namespace purge
+
+priv layer TestTools(ok: bool): Tools {
+    fn idle(_key: str) -> bool { ok }
+    fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
+    fn sealed(_key: str, _path: str) -> bool { ok }
+}
+
+priv fn recovery_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Fs.resolve(path)?
+    let dir = "$home/Library/Caches/go-build"
+    std.sys.Fs.make_dir_all("$dir/00")?
+    std.sys.write_text("$dir/README", "placeholder")?
+    std.sys.write_text("$dir/00/${std.text.repeat("0", 64)}-d", "test cache")?
+    move home
+}
+
+priv fn stage_test(home: str, dev: u64) -> str
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError } {
+    std.sys.Stdio.CaptureControl.set_tty(true)
+    std.sys.Stdio.CaptureControl.feed_text("stage go\n")
+    assert recover_command(home, dev, "clean", "go", true) == 0
+    let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+    assert list.entries.len() == 1
+    list.entries[0].name.clone()
+}
+
+test "recovery commands reject paths, wildcards, other catalogs and ambiguous IDs" {
+    for value in ["*", "go/..", "GO", "pip/cache", ".npm", "xcode", "chrome", "homebrew", ""] {
+        assert cache_for(value) is .None
+    }
+    for value in ["../tmp", "123-go", "0000000000000000000-go/..", "0000000000000000000-go-a", "0000000000000000000-xcode"] {
+        assert operation_cache(value) is .None
+    }
+    assert operation_cache("1798086659027470000-go") is .Some(_)
+    assert !cache_entry("go", "", "personal", 0, true)
+    assert !cache_entry("npm", "tmp", "unfinished", 1, false)
+    assert !cache_entry("pip", "", "config", 0, false)
+    assert busy("go", "/usr/local/bin/go\n")
+    assert busy("pip", "/usr/bin/python3")
+    assert busy("npm", "/usr/local/bin/node")
+    assert !busy("go", "/Applications/Logo.app/Contents/MacOS/logo")
+}
+
+test "preview, noninteractive apply and wrong confirmation leave no journal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        assert recover_command(home, dev, "clean", "go", false) == 0
+        assert recover_command(home, dev, "clean", "go", true) == 1
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("yes\n")
+        assert recover_command(home, dev, "clean", "go", true) == 1
+        assert probe(home, dev, VAULT, .Dir) is .Missing
+        assert std.sys.Fs.read_text("$home/Library/Caches/go-build/README")? == "placeholder"
+    }
+}
+
+test "busy tool prevents a confirmed move" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(false), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-busy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage go\n")
+        assert recover_command(home, dev, "clean", "go", true) == 1
+        assert probe(home, dev, VAULT, .Dir) is .Missing
+    }
+}
+
+test "stage and undo preserve the exact inode and a durable history" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let path = "$home/Library/Caches/go-build"
+        let inode = std.sys.Fs.lstat(path)?.inode
+        let id = stage_test(home, dev)?
+        assert probe(home, dev, "Library/Caches/go-build", .Dir) is .Missing
+        assert std.sys.Fs.lstat("$home/$VAULT/$id/payload")?.inode == inode
+        assert recover_command(home, dev, "history", "", false) == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("Staged")
+        assert recover_command(home, dev, "undo", id, false) == 0
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert std.sys.Fs.lstat(path)?.inode == inode
+        assert std.sys.Fs.read_text("$path/README")? == "placeholder"
+        assert recover_command(home, dev, "history", "", false) == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("Restored")
+        assert recover_command(home, dev, "undo", id, false) == 1
+    }
+}
+
+test "trash move is recoverable until the user empties Trash" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-trash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let id = stage_test(home, dev)?
+        std.sys.Stdio.CaptureControl.feed_text("trash $id\n")
+        assert recover_command(home, dev, "trash", id, true) == 0
+        assert std.sys.Fs.read_text("$home/.Trash/Purge-$id/README")? == "placeholder"
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert std.sys.Fs.read_text("$home/Library/Caches/go-build/README")? == "placeholder"
+    }
+}
+
+test "undo never replaces a regenerated cache" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-occupied")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let id = stage_test(home, dev)?
+        let dir = "$home/Library/Caches/go-build"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/new", "keep")?
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 1
+        assert std.sys.Fs.read_text("$dir/new")? == "keep"
+        assert std.sys.Fs.read_text("$home/$VAULT/$id/payload/README")? == "placeholder"
+    }
+}
+
+test "changed payload or receipt prevents undo" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-change")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let id = stage_test(home, dev)?
+        let op = "$home/$VAULT/$id"
+        let original = std.sys.Fs.read_text("$op/receipt")?
+        std.sys.write_text("$op/receipt", "../malicious")?
+        assert recover_command(home, dev, "undo", id, false) == 1
+        std.sys.write_text("$op/receipt", original)?
+        assert recover_command(home, dev, "undo", id, false) == 0
+        std.sys.write_text("$op/payload/README", "changed")?
+        assert recover_command(home, dev, "undo", id, false) == 1
+        assert probe(home, dev, "Library/Caches/go-build", .Dir) is .Missing
+    }
+}
+
+test "hardlinks and symlinks block cleanup even inside known caches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-block-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let dir = "$home/Library/Caches/go-build"
+        std.sys.Fs.symlink("$dir/README", "$dir/trim.txt")?
+        assert recover_command(home, dev, "clean", "go", false) == 1
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/README"), std.path.OsPath.from_str("$home/outside"))?
+        assert recover_command(home, dev, "clean", "go", false) == 1
+        assert std.sys.Fs.read_text("$home/outside")? == "placeholder"
+    }
+}
+
+test "exclusive move refuses occupied destination and substituted symlink source" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-kernel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dir = open_root(home, "", std.sys.Fs.lstat(home)?.dev)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("$home/target")?
+        std.sys.Fs.symlink("$home/target", "$home/alias")?
+        let expected = std.sys.Fs.lstat("$home/Library")?
+        let occupied: Option<()> = try move_once(dir, "Library", dir, "target", expected)
+        let alias: Option<()> = try move_once(dir, "alias", dir, "second", expected)
+        assert occupied is .None
+        assert alias is .None
+        assert std.sys.Fs.lstat("$home/alias")?.kind == .Symlink
+        assert std.sys.Fs.read_text("$home/Library/Caches/go-build/README")? == "placeholder"
+    }
+}
+
+test "interrupted journal after rename still permits recovery from an intact receipt" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-interrupted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let id = stage_test(home, dev)?
+        let op = "$home/$VAULT/$id"
+        // Simulate losing the completion marker after the durable move.
+        std.sys.Fs.rename("$op/staged", "$op/lost-marker")?
+        assert recover_command(home, dev, "history", "", false) == 0
+        assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("Interrupted")
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert std.sys.Fs.read_text("$home/Library/Caches/go-build/README")? == "placeholder"
+    }
+}
+
+test "npm and pip move only the cache subtree and leave adjacent config intact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let npm = "$home/.npm/_cacache/index-v5/00/ab"
+        let pip = "$home/Library/Caches/pip/http-v2/a/b/c/d/e"
+        std.sys.Fs.make_dir_all(npm)?
+        std.sys.Fs.make_dir_all(pip)?
+        std.sys.write_text("$home/.npm/config", "keep")?
+        std.sys.write_text("$npm/${std.text.repeat("a", 60)}", "index")?
+        std.sys.write_text("$pip/${std.text.repeat("f", 56)}.body", "body")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        for key in ["npm", "pip"] {
+            std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+            assert recover_command(home, dev, "clean", key, true) == 0
+            let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+            for item in list.entries {
+                if !item.name.ends_with("-$key") { continue }
+                std.sys.Stdio.CaptureControl.feed_text("undo ${item.name}\n")
+                assert recover_command(home, dev, "undo", item.name, true) == 0
+            }
+        }
+        assert std.sys.Fs.read_text("$home/.npm/config")? == "keep"
+        assert std.sys.Fs.read_text("$npm/${std.text.repeat("a", 60)}")? == "index"
+        assert std.sys.Fs.read_text("$pip/${std.text.repeat("f", 56)}.body")? == "body"
+    }
+}
+
+test "a change below the root between preview and commit prevents the rename" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true) } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-reread")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(path)?.dev
+        let home = open_root(path, "", dev)?
+        defer std.os.DirFd.close_quiet(move home)
+        let user = account_for(home, dev)?
+        let .Some(cache) = cache_for("go") else { assert false; return }
+        let parent = cache_parent(home, cache, user)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let src = child_dir(parent, cache.leaf, user, false)?
+        defer std.os.DirFd.close_quiet(move src)
+        let plan = snapshot_cache(src, cache.key, user)?
+        let id = "1798086659027470000-go"
+        make_private(home, VAULT)?
+        let base = child_dir(home, VAULT, user, true)?
+        defer std.os.DirFd.close_quiet(move base)
+        make_private(base, id)?
+        let op = child_dir(base, id, user, true)?
+        defer std.os.DirFd.close_quiet(move op)
+        let route = Route { home: path.clone(), id: id.clone(), parent: std.sys.stat_ino(parent.borrow().fstat()?) }
+        write_record(op, receipt(id, route.parent, plan))?
+        let leaf = "$path/Library/Caches/go-build/00/${std.text.repeat("0", 64)}-d"
+        std.sys.write_text(leaf, "changed during review")?
+        let ok: Option<()> = try transfer(route, parent, cache.leaf, op, "payload", src, op, cache, user, plan)
+        assert ok is .None
+        assert std.sys.Fs.read_text(leaf)? == "changed during review"
+        assert node_at(op, "payload")? is .None
+    }
+}
+
+test "restoring to a displaced cache parent fails even when the descriptor is still valid" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-parent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(path)?.dev
+        let id = stage_test(path, dev)?
+        let home = open_root(path, "", dev)?
+        defer std.os.DirFd.close_quiet(move home)
+        let user = account_for(home, dev)?
+        let .Some(cache) = cache_for("go") else { assert false; return }
+        let parent = cache_parent(home, cache, user)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let op = open_root(path, "$VAULT/$id", dev)?
+        defer std.os.DirFd.close_quiet(move op)
+        let src = child_dir(op, "payload", user, false)?
+        defer std.os.DirFd.close_quiet(move src)
+        let plan = snapshot_cache(src, cache.key, user)?
+        let route = Route { home: path.clone(), id: id.clone(), parent: std.sys.stat_ino(parent.borrow().fstat()?) }
+        verify_route(route, op, "payload", parent, cache.leaf, op, cache, user, plan)?
+        std.sys.Fs.rename("$path/Library/Caches", "$path/displaced")?
+        std.sys.Fs.make_dir_all("$path/Library/Caches")?
+        let ok: Option<()> = try transfer(route, op, "payload", parent, cache.leaf, src, op, cache, user, plan)
+        assert ok is .None
+        assert node_at(parent, cache.leaf)? is .None
+        assert std.sys.Fs.read_text("$path/$VAULT/$id/payload/README")? == "placeholder"
+    }
+}

@@ -1,0 +1,186 @@
+namespace purge
+
+test "product aliases, fixed paths and pinned publisher are independent of user input" {
+    let .Some(p) = product("DEV.zed.Zed") else { assert false; return }
+    assert p.team == "MQ55VZLNZQ"
+    let .Some(app) = cache_for("app.zed") else { assert false; return }
+    assert original("/home", app) == "/Applications/Zed.app"
+    let .Some(local) = cache_for("local.zed") else { assert false; return }
+    assert original("/home", local) == "/home/Applications/Zed.app"
+    for bad in ["app.chrome", "app.zed/..", "local.Zed", "logs../foo", "cache.com.apple.finder", "logs.*", "user.zed", "app."] {
+        assert cache_for(bad) is .None
+    }
+    assert !candidate_path("/home", "/home/.purge-mac/123/payload.app", false)
+    assert !cache_entry("local.zed", "Contents", "LoginItems", 2, true)
+    assert !cache_entry("local.zed", "Contents", "Uninstaller.app", 2, true)
+    assert !cache_entry("app.bruno", "", "Personal", 0, true)
+}
+
+test "review blocks other copies, jobs, running processes and partial evidence" {
+    let r = Review { id: "md.obsidian" }
+    let path = "/Applications/Obsidian.app"
+    assert !removal_block(r, path).is_empty()
+    finding(mut r, "Bundle", path, "verified")
+    finding(mut r, "Personal", "~/Library/Application Support/obsidian", "keep")
+    assert removal_block(r, path).is_empty()
+    assert !removal_block(r, "").is_empty()
+    for kind in ["Running", "Service", "Shared", "Loaded", "Unknown", "Missing", "Outside Applications", "Bundle"] {
+        finding(mut r, kind, "/other", "block")
+        assert !removal_block(r, path).is_empty()
+        let _ = r.findings.pop()?
+    }
+    r.gaps.push("denied")
+    assert !removal_block(r, path).is_empty()
+}
+
+test "unsigned renamed app with the right bundle ID fails the real signature gate" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-unsigned")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let path = "$home/Applications/Zed.app"
+        std.sys.Fs.make_dir_all("$path/Contents")?
+        std.sys.write_text("$path/Contents/Info.plist", "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.zed.Zed</string></dict></plist>")?
+        let .Some(p) = product("zed") else { assert false; return }
+        assert plist("$path/Contents/Info.plist", true) == .Some("dev.zed.Zed")
+        assert !signed_product(path, p)
+    }
+}
+
+test "signed-app simulation stages only the selected directory and separately restores cache and logs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-product")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let bundle = "$home/Applications/Zed.app"
+        let profile = "$home/Library/Application Support/Zed"
+        let logs = "$home/Library/Logs/dev.zed.Zed"
+        let cache = "$home/Library/Caches/dev.zed.Zed"
+        for dir in ["$bundle/Contents/MacOS", profile.clone(), logs.clone(), cache.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.write_text("$bundle/Contents/MacOS/zed", "fixture")?
+        std.sys.write_text("$profile/private", "keep")?
+        std.sys.write_text("$logs/run.log", "record")?
+        std.sys.write_text("$cache/Cache.db", "cache")?
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        assert recover_command(home, dev, "clean", "logs.zed", false) == 1
+        let ops: Vec<str> = []
+        for key in ["local.zed", "logs.zed", "cache.zed"] {
+            std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+            assert recover_command(home, dev, "clean", key, true) == 0
+            let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+            for item in list.entries {
+                if item.name.ends_with("-$key") { ops.push(item.name.clone()) }
+            }
+            assert std.sys.Fs.read_text("$profile/private")? == "keep"
+        }
+        assert ops.len() == 3
+        assert probe(home, dev, "Applications/Zed.app", .Dir) is .Missing
+        assert std.sys.Fs.read_text("$home/$VAULT/${ops[0]}/payload.app/Contents/MacOS/zed")? == "fixture"
+        std.sys.Stdio.CaptureControl.feed_text("trash ${ops[0]}\n")
+        assert recover_command(home, dev, "trash", ops[0], true) == 0
+        assert std.sys.Fs.read_text("$home/.Trash/Purge-${ops[0]}.app/Contents/MacOS/zed")? == "fixture"
+        while !ops.is_empty() {
+            let id = ops.pop()?
+            std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+            assert recover_command(home, dev, "undo", id, true) == 0
+        }
+        assert std.sys.Fs.read_text("$profile/private")? == "keep"
+        assert std.sys.Fs.read_text("$bundle/Contents/MacOS/zed")? == "fixture"
+        assert std.sys.Fs.read_text("$cache/Cache.db")? == "cache"
+        assert std.sys.Fs.read_text("$logs/run.log")? == "record"
+    }
+}
+
+test "unexpected bundle symlink is never followed or staged" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-bundle-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dir = "$home/Applications/Bruno.app/Contents/Frameworks/X.framework"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/keep", "no")?
+        std.sys.Fs.symlink("../../../outside", "$dir/Resources")?
+        assert recover_command(home, std.sys.Fs.lstat(home)?.dev, "clean", "local.bruno", false) == 1
+        assert std.sys.Fs.read_text("$dir/keep")? == "no"
+    }
+}
+
+test "build artifact and log cleanup require known layouts and idle tools" {
+    assert busy("npm.logs", "/usr/bin/node")
+    assert busy("modules", "/usr/bin/xcodebuild")
+    assert busy("modules", "/usr/bin/swift-frontend")
+    assert npm_report("2026-12-23T22_15_57_640Z-debug-0.log")
+    assert npm_report("2026-12-23T22_13_49_195Z-eresolve-report.txt")
+    assert !npm_report("personal-debug-0.log")
+    assert !npm_report("2026-12-23T22_15_57_640Z-debug-secret.log")
+    assert !cache_entry("modules", "", "important.swift", 0, false)
+    assert !cache_entry("logs.zed", "", "credentials.json", 0, false)
+    assert !cache_entry("cache.zed", "", "History", 0, false)
+    assert !cache_entry("npm.logs", "", "notes.log", 0, false)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-artifacts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let derived = "$home/Library/Developer/Xcode/DerivedData"
+        let log = "$home/.npm/_logs"
+        std.sys.Fs.make_dir_all(log)?
+        std.sys.Fs.make_dir_all("$derived/ModuleCache.noindex/ABCDEF")?
+        std.sys.write_text("$derived/keep", "keep")?
+        std.sys.write_text("$derived/ModuleCache.noindex/ABCDEF/Test.pcm", "module")?
+        std.sys.write_text("$log/2026-12-23T22_15_57_640Z-debug-0.log", "npm")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        for key in ["modules", "npm.logs"] {
+            std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+            assert recover_command(home, dev, "clean", key, true) == 0
+            assert std.sys.Fs.read_text("$derived/keep")? == "keep"
+            let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+            for item in list.entries {
+                if !item.name.ends_with("-$key") { continue }
+                std.sys.Stdio.CaptureControl.feed_text("undo ${item.name}\n")
+                assert recover_command(home, dev, "undo", item.name, true) == 0
+            }
+        }
+        assert std.sys.Fs.read_text("$derived/ModuleCache.noindex/ABCDEF/Test.pcm")? == "module"
+        assert std.sys.Fs.read_text("$log/2026-12-23T22_15_57_640Z-debug-0.log")? == "npm"
+    }
+}
+
+test "permissions are visible in reports and distinct from an absent directory" {
+    assert denied(std.os.EPERM) && denied(std.os.EACCES) && !denied(std.os.ENOENT)
+    assert fs_reason(std.os.EACCES).contains("Privacy & Security")
+    assert fs_reason(std.os.EROFS).contains("Read-only")
+    let rows: Vec<Row> = [Row { path: "Library/Caches/pip", name: "pip", errors: 1, restricted: 1 }]
+    assert scan_status(rows) == 1
+    assert render(rows, Screen {}).contains("purge-mac access")
+    assert scan_json(rows).contains("\"access_denied\":1")
+}
+
+test "readable but unwritable destination fails the preflight" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-restricted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.create_dir_mode("$home/locked", 0o500)?
+        let dir = open_root(home, "locked", std.sys.Fs.lstat(home)?.dev)?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert (try writable(dir, "locked")) is .Err(_)
+    }
+}
+
+test "picker binds the displayed row to its ID and never accepts a path" {
+    provide { std.sys.Stdio.Capture } {
+        let options: Vec<str> = ["one", "two"]
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("2\n")
+        assert pick(options)? == "two"
+        for input in ["../other\n", "0\n", "3\n", "\n", "q\n", "1\n2\n"] {
+            std.sys.Stdio.CaptureControl.feed_text(input)
+            assert pick(options)? == ""
+        }
+    }
+}

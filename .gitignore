@@ -1,0 +1,12 @@
+/.toolchain/
+/.blood/
+/purge-mac
+/INTERNAL_STATE.md
+/.env
+/.env.*
+/dist/
+.DS_Store
+__pycache__/
+*.pyc
+*.o
+*.dSYM/

@@ -1,0 +1,50 @@
+namespace purge
+
+priv const ACCESS_HELP: str = "Check folder permissions and System Settings → Privacy & Security for the terminal app (Files & Folders, App Management or Full Disk Access as appropriate). Use Finder or the vendor uninstaller for administrator-only apps. Do not run Purge with sudo."
+
+priv fn denied(code: i32) -> bool { code == std.os.EPERM || code == std.os.EACCES }
+
+priv fn fs_reason(code: i32) -> str {
+    if denied(code) { return "Access denied by macOS. $ACCESS_HELP" }
+    if code == std.os.EROFS { return "Read-only volume" }
+    if code == std.os.ENOENT { return "Missing directory or recovery record" }
+    if code == std.os.EEXIST { return "Destination already exists" }
+    "Filesystem check or move failed"
+}
+
+// Advisory faccessat probe only. TCC, ACLs, flags or a concurrent change can
+// still prevent rename. The actual operation is always unprivileged.
+priv fn writable(dir: std.os.DirFd, label: str) needs { std.os.Libc } fails { Refusal } {
+    if !dir.access_bytes(".", 2 | std.os.X_OK) {
+        fail Refusal.Blocked("Cannot write to $label. $ACCESS_HELP")
+    }
+}
+
+priv fn access_report(home: str, dev: u64, trash: bool, ui: Screen) -> u8 needs { std.os.Libc, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let out = title(ui, "Folder permissions")
+    let partial = false
+    for rel in ["Applications", "/Applications", "Library/Caches", "Library/Logs", "Library/LaunchAgents",
+                "Library/Developer/Xcode/DerivedData", ".npm", ".cache", VAULT, ".Trash"] {
+        if rel == ".Trash" && !trash { continue }
+        let global = rel == "/Applications"
+        let label = if global { rel.clone() } else { "~/$rel" }
+        let status = try {
+            let dir = if global { open_root("/", rel, dev)? } else { open_root(home, rel, dev)? }
+            defer std.os.DirFd.close_quiet(move dir)
+            if !dir.access_bytes(".", 4 | std.os.X_OK) { partial = true; "read restricted" }
+            else if !dir.access_bytes(".", 2 | std.os.X_OK) { "read only" }
+            else { "read + write" }
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { "absent" }
+                else { partial = true; if denied(code) { "denied" } else { "unchecked ($code)" } }
+            },
+        }
+        out.push("  ${pad(status, 16)}   $label\n")
+    }
+    out.push("\n  Folder checks only. macOS can still block individual files and moves.\n  $ACCESS_HELP\n")
+    if !trash { out.push("  Trash excluded. Use access --trash to check it explicitly.\n") }
+    std.sys.Stdio.write_out(out)?
+    if partial { 1 } else { 0 }
+}

@@ -1,0 +1,59 @@
+namespace purge
+
+// Limit writes to disposable outputs. Package stores, browser binaries,
+// lockfiles outside the selected subtree and adjacent projects stay put.
+priv const DEV_KEYS: [str; 8] = ["go", "pip", "npm", "npm.logs", "modules", "bun", "pnpm", "node-gyp"]
+
+priv fn digits(value: str) -> bool {
+    if value.is_empty() || value.len() > 10 { return false }
+    for i in 0..value.len() { if !std.text.is_ascii_digit(value.byte(i)) { return false } }
+    true
+}
+
+priv fn bun_output(name: str) -> bool {
+    if !std.text.is_ascii(name) { return false }
+    if name.len() == 21 && name.ends_with(".pile") { return std.enc.is_lower_hex(name[0..16]) }
+    // Bun may leave a temporary .<hash>-<number>..pile after an interruption.
+    if name.len() < 25 || !name.starts_with(".") || !name.ends_with("..pile") || name.byte(17) != '-' { return false }
+    std.enc.is_lower_hex(name[1..17]) && digits(name[18..(name.len() - 6)])
+}
+
+priv fn package_token(value: str) -> bool {
+    if value.is_empty() || value.starts_with(".") { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn registry_entry(name: str, depth: u64, folder: bool) -> bool {
+    if depth == 0 { return folder && (name == "metadata" || name == "metadata-full") }
+    if depth == 1 { return folder && name == "registry.npmjs.org" }
+    if folder { return depth == 2 && name.starts_with("@") && package_token(name[1..name.len()]) }
+    (depth == 2 || depth == 3) && name.ends_with(".jsonl") && package_token(name[0..(name.len() - 6)])
+}
+
+priv fn header_entry(name: str, depth: u64, folder: bool) -> bool {
+    if depth == 0 {
+        let parts = name.split(".")
+        return folder && parts.len() == 3 && digits(parts[0]) && digits(parts[1]) && digits(parts[2])
+    }
+    if depth == 1 { return (folder && name == "include") || (!folder && name == "installVersion") }
+    if depth == 2 { return folder && name == "node" }
+    if folder {
+        if depth == 3 { return name == "libplatform" || name == "uv" || name == "openssl" || name == "cppgc" }
+        return depth <= 12 && package_token(name) && !name.contains(".")
+    }
+    package_token(name) && (name.ends_with(".h") || (depth == 3 && (name == "common.gypi" || name == "config.gypi")))
+}
+
+priv fn cleanup_hint(rel: str) -> str {
+    for key in DEV_KEYS {
+        if cache_for(key) is .Some(item) {
+            if rel == "${item.parent}/${item.leaf}" { return "Preview: purge-mac clean $key" }
+        }
+    }
+    if rel == "Library/Developer/Xcode/DerivedData" { return "Module cache only: purge-mac clean modules" }
+    "Review only · no move rule for this location"
+}

@@ -1,0 +1,161 @@
+namespace purge
+
+priv struct Browser {
+    id: str,
+    folder: str,
+}
+
+priv fn browser_for(name: str) -> Option<Browser> {
+    match name {
+        "chrome" => .Some(Browser { id: "com.google.Chrome", folder: "Google/Chrome" }),
+        "chromium" => .Some(Browser { id: "org.chromium.Chromium", folder: "Chromium" }),
+        "brave" => .Some(Browser { id: "com.brave.Browser", folder: "BraveSoftware/Brave-Browser" }),
+        "edge" => .Some(Browser { id: "com.microsoft.edgemac", folder: "Microsoft Edge" }),
+        "firefox" => .Some(Browser { id: "org.mozilla.firefox", folder: "Firefox" }),
+        "arc" => .Some(Browser { id: "company.thebrowser.Browser", folder: "Arc" }),
+        _ => .None,
+    }
+}
+
+priv struct Audit {
+    id: str,
+    found: u64 = 0,
+    missing: u64 = 0,
+    unknown: u64 = 0,
+    matches: str = "",
+    blocked: str = "",
+    paths: Vec<(str, str)> = [],
+}
+
+priv fn Audit.record(mut report: Audit, category: str, path: str, state: Presence) {
+    match state {
+        .Present => {
+            report.found += 1
+            report.paths.push((category.trim(), path.clone()))
+            report.matches.push("  $category  ~/$path\n")
+        },
+        .Missing => { report.missing += 1 },
+        .Skipped(reason) | .Error(reason) => {
+            report.unknown += 1
+            report.blocked.push("  $category  ~/$path\n    $reason\n")
+        },
+    }
+}
+
+priv fn audit_status(report: Audit) -> u8 {
+    if report.unknown > 0 { 1 } else if report.found > 0 { 3 } else { 0 }
+}
+
+priv fn audit_text(report: Audit, ui: Screen) -> str {
+    let out = title(ui, "App data audit")
+    out.push("  ${ink(ui, "1", report.id)}\n")
+    let matched = ink(ui, "36", "${report.found} matched")
+    let unchecked = ink(ui, if report.unknown > 0 { "33" } else { "2" }, "${report.unknown} unchecked")
+    out.push("  $matched · ${report.missing} absent · $unchecked\n\n")
+    if report.found == 0 && report.unknown == 0 {
+        out.push("  No matches in the checked locations.\n")
+    }
+    if report.found > 0 {
+        out.push(report.matches)
+        out.push(ink(ui, "33", "\n  Profiles may contain passwords and history.\n"))
+    }
+    if report.unknown > 0 {
+        out.push(ink(ui, "1;33", "\n  Unchecked\n"))
+        out.push(report.blocked)
+        out.push("  For permission issues, run purge-mac access. Avoid sudo.\n")
+    }
+    out.push(ink(ui, "2", "\n  Known paths only. Matches may still be in use.\n  Excludes Keychain, shared groups and cloud data.\n\n"))
+    move out
+}
+
+// Only match <bundle>.<UUID>.plist. A loose prefix would include sibling channels.
+priv fn host_pref(name: str, id: str) -> bool {
+    if name.len() != id.len() + 43 || !name.starts_with("$id.") || !name.ends_with(".plist") {
+        return false
+    }
+    for i in 0..36 {
+        let b = name.byte(id.len() + 1 + i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn by_host(home: str, dev: u64, id: str) -> Presence needs { std.sys.Fs } {
+    let dir = "Library/Preferences/ByHost"
+    let state = probe(home, dev, dir, .Dir)
+    if !(state is .Present) { return move state }
+    let listing = try { std.sys.Fs.list_lossless("$home/$dir")? } catch {
+        std.sys.IoError { kind, .. } => return .Error("$kind")
+    }
+    if !listing.invalid.is_empty() { return .Skipped("unreadable preference names") }
+    let found = false
+    for item in listing.entries {
+        if host_pref(item.name, id) {
+            let file = probe(home, dev, "$dir/${item.name}", .File)
+            if !(file is .Present) { return .Skipped("changed or unexpected preference file") }
+            found = true
+        }
+    }
+    if found { .Present } else { .Missing }
+}
+
+// Probe the roots only. Never enumerate a profile or read a preference or cookie.
+priv fn audit(home: str, dev: u64, app: Browser) -> Audit needs { std.sys.Fs } {
+    let report = Audit { id: app.id.clone() }
+    let id = app.id
+    let recent = "Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments"
+    let rules: [(str, str, std.sys.FileKind); 26] = [
+        ("Profile  ", "Application Support/${app.folder}", .Dir),
+        ("App data ", "Application Support/$id", .Dir),
+        ("App data ", "Containers/$id", .Dir),
+        ("App data ", "Application Scripts/$id", .Dir),
+        ("Web data ", "WebKit/$id", .Dir),
+        ("Web data ", "WebKit/com.apple.WebKit.WebContent/$id", .Dir),
+        ("Web data ", "HTTPStorages/$id", .Dir),
+        ("Cookies  ", "HTTPStorages/$id.binarycookies", .File),
+        ("Cookies  ", "Cookies/$id.binarycookies", .File),
+        ("Settings ", "Preferences/$id.plist", .File),
+        ("Settings ", "Preferences/$id", .Dir),
+        ("Settings ", "SyncedPreferences/$id.plist", .File),
+        ("State    ", "Saved Application State/$id.savedState", .Dir),
+        ("Recents  ", "$recent/$id.sfl2", .File),
+        ("Recents  ", "$recent/$id.sfl3", .File),
+        ("Recents  ", "$recent/$id.sfl4", .File),
+        ("Logs     ", "Logs/$id", .Dir),
+        ("Cache    ", "Caches/$id", .Dir),
+        ("Cache    ", "Caches/${app.folder}", .Dir),
+        ("Cache    ", "Caches/$id.ShipIt", .Dir),
+        ("App data ", "Autosave Information/$id", .Dir),
+        ("App data ", "Application Support/com.bugsnag.Bugsnag/$id", .Dir),
+        ("Cache    ", "Caches/com.plausiblelabs.crashreporter.data/$id", .Dir),
+        ("Cache    ", "Caches/com.crashlytics.data/$id", .Dir),
+        ("Logs     ", "Logs/${app.folder}", .Dir),
+        ("Web data ", "WebKit/com.apple.WebKit.Networking/$id", .Dir),
+    ]
+    for rule in rules {
+        // Generic bundle IDs have no trusted vendor-specific folder mapping.
+        if app.folder.is_empty() && rule.1.ends_with("/") { continue }
+        let path = "Library/${rule.1}"
+        report.record(rule.0, path, probe(home, dev, path, rule.2))
+    }
+    report.record("Settings ", "Library/Preferences/ByHost/$id.<UUID>.plist", by_host(home, dev, id))
+    move report
+}
+
+priv fn audit_paths_json(report: Audit) -> str {
+    let items = ""
+    for item in report.paths {
+        if !items.is_empty() { items.push(",") }
+        // Only validated reverse-DNS IDs and catalog strings enter the rules.
+        items.push("{\"path\":\"${item.1}\",\"category\":\"${item.0}\",\"action\":\"review\"}")
+    }
+    "[$items]"
+}
+
+priv fn audit_json(report: Audit) -> str {
+    "{\"id\":\"${report.id}\",\"matched\":${report.found},\"absent\":${report.missing},\"unchecked\":${report.unknown},\"paths\":${audit_paths_json(report)}}\n"
+}

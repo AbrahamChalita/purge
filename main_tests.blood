@@ -1,0 +1,153 @@
+namespace purge
+
+test "binary sizes cover zero, boundaries and large sparse files" {
+    assert size(0) == "0 B"
+    assert size(1023) == "1023 B"
+    assert size(1024) == "1.0 KiB"
+    assert size(1536) == "1.5 KiB"
+    assert size(1_048_576) == "1.0 MiB"
+    assert size(std.u64.MAX) == "15.9 EiB"
+}
+
+test "only configured roots are measured, largest first" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-roots")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$home/Library/Caches/pip/nested")?
+        std.sys.Fs.make_dir_all("$home/.npm/_cacache")?
+        std.sys.write_text("$home/Library/Caches/pip/nested/wheel", "12345")?
+        std.sys.write_text("$home/Library/Caches/pip/.hidden", "67")?
+        std.sys.write_text("$home/.npm/_cacache/blob", "abc")?
+        std.sys.write_text("$home/.npm/config", "private")?
+        std.sys.write_text("$home/Library/Caches/unknown", "unlisted")?
+        let rows = scan(home, std.sys.Fs.lstat(home)?.dev, MONTH_NS)
+        assert rows.len() == 2
+        assert rows[0].path == "Library/Caches/pip"
+        assert rows[0].files == 2
+        assert rows[0].logical == 7
+        assert rows[1].logical == 3
+        assert rows[0].bytes >= rows[1].bytes
+        assert std.sys.Fs.read_text("$home/.npm/_cacache/blob")? == "abc"
+    }
+}
+
+test "age is inclusive at exactly thirty days and ignores future dates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-age")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.make_dir_all("$home/.npm/_cacache")?
+        let path = "$home/.npm/_cacache/test"
+        std.sys.write_text(path, std.text.repeat("data", 1024))?
+        let time = std.sys.Fs.lstat(path)?.modified.ns
+        let rows = scan(home, dev, time + MONTH_NS)
+        assert rows[0].older > 0
+        assert rows[0].older == rows[0].bytes
+        assert scan(home, dev, time + MONTH_NS - 1)[0].older == 0
+        assert scan(home, dev, time - 1)[0].older == 0
+    }
+}
+
+test "skip links both above and inside a cache" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$home/.npm/_cacache")?
+        std.sys.Fs.make_dir_all("$home/elsewhere/Caches/pip")?
+        std.sys.write_text("$home/elsewhere/Caches/pip/wheel", "outside")?
+        std.sys.Fs.symlink("$home/elsewhere", "$home/Library")?
+        std.sys.Fs.symlink("$home/elsewhere", "$home/.npm/_cacache/link")?
+        let rows = scan(home, std.sys.Fs.lstat(home)?.dev, MONTH_NS)
+        for row in rows {
+            assert row.bytes == 0
+            assert row.skipped == 1
+            assert row.measured == (row.path == ".npm/_cacache")
+        }
+        // Nine Library roots are behind the symlink plus the real npm cache.
+        assert rows.len() == 10
+        assert home_device("$home/Library/Caches") is .None
+    }
+}
+
+test "an unreadable directory is distinct from an empty listing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-empty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$home/.npm/_cacache")?
+        std.sys.Fs.make_dir_all("$home/Library/Caches")?
+        std.sys.write_text("$home/Library/Caches/pip", "not a directory")?
+        let rows = scan(home, std.sys.Fs.lstat(home)?.dev, MONTH_NS)
+        assert rows.len() == 2
+        assert rows[0].measured && rows[0].files == 0 && rows[0].errors == 0
+        assert !rows[1].measured && rows[1].skipped == 1
+    }
+}
+
+test "reject ambiguous homes and accept an empty real directory" {
+    provide { std.sys.MemFs, QuietProgress } {
+        std.sys.Fs.make_dir_all("/home/person")?
+        assert home_device("") is .None
+        assert home_device("/") is .None
+        assert home_device("home/person") is .None
+        assert home_device("/home/../home") is .None
+        assert home_device("/home/person") is .Some(_)
+    }
+}
+
+test "links across workers and roots are billed once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-shared")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let pip = "$home/Library/Caches/pip"
+        std.sys.Fs.make_dir_all("$pip/a")?
+        std.sys.Fs.make_dir_all("$pip/b")?
+        std.sys.Fs.make_dir_all("$home/.npm/_cacache")?
+        std.sys.write_text("$pip/a/one", std.text.repeat("a", 4096))?
+        let original = std.path.OsPath.from_str("$pip/a/one")
+        std.sys.Fs.link_os(original, std.path.OsPath.from_str("$pip/b/two"))?
+        std.sys.Fs.link_os(original, std.path.OsPath.from_str("$home/.npm/_cacache/three"))?
+        let rows = scan(home, std.sys.Fs.lstat(home)?.dev, MONTH_NS)
+        assert rows.len() == 2
+        assert rows[0].logical == 4096 && rows[0].files == 2
+        assert rows[0].linked == rows[0].bytes && rows[0].linked > 0
+        assert rows[1].logical == 0 && rows[1].bytes == 0
+        assert rows[0].duplicates == 1 && rows[1].duplicates == 1
+    }
+}
+
+test "sparse file allocation and skipped symlinks agree with the fallback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-sparse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let path = "$home/.npm/_cacache"
+        std.sys.Fs.make_dir_all("$path/nested")?
+        std.sys.write_text("$path/sparse", "x")?
+        let file = std.os.open("$path/sparse", std.os.O_WRONLY, 0)?
+        defer std.os.close_quiet(move file)
+        std.os.ftruncate(mut file, 67_108_864)?
+        std.sys.Fs.symlink("$path/sparse", "$path/link")?
+        let rows = scan(home, dev, MONTH_NS)
+        assert rows.len() == 1
+        assert rows[0].files == 1 && rows[0].logical == 67_108_864
+        assert rows[0].bytes == std.sys.stat_blocks(file.fstat()?).to_u64() * 512
+        assert rows[0].symlinks == 1 && rows[0].skipped == 1
+        assert scan_status(rows) == 1
+
+        let dir = open_root(home, ".npm/_cacache", dev)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let part = Part {}
+        let scratch = std.bytes.Bytes.new()
+        let children: Vec<str> = []
+        list_fallback(dir, Policy { dev, cutoff: 0 }, mut scratch, mut children, mut part)?
+        assert children.len() == 1 && children[0] == "nested"
+        assert part.errors == 0 && part.files == 1 && part.symlinks == 1
+        assert part.disk == rows[0].bytes && part.logical == rows[0].logical
+    }
+}

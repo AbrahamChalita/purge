@@ -1,0 +1,95 @@
+namespace purge
+
+test "progress appears before traversal, updates with counts, then clears" {
+    let ui = Screen { live: true }
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, LiveProgress(ui) } {
+        Progress.start(0)
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("Scanning Xcode  1/${ROOTS.len()}")
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 100_000_000 })
+        Progress.visit(500, 1536)
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("500 files · 1.5 KiB")
+        Progress.finish(Row { path: "", files: 520, bytes: 2048 })
+        Progress.start(1)
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("Homebrew  2/${ROOTS.len()}  ·  520 files · 2.0 KiB")
+        clear_status(ui)
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.ends_with("\r\u{1b}[2K")
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+    }
+}
+
+test "a noninteractive scan emits no progress codes" {
+    let ui = Screen {}
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, LiveProgress(ui) } {
+        Progress.start(3)
+        Progress.visit(1000, 1024)
+        clear_status(ui)
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+    }
+}
+
+test "results adapt to terminal width and preserve totals" {
+    let rows: Vec<Row> = [
+        Row { name: "npm", path: ".npm/_cacache", measured: true, files: 24, bytes: 4096, logical: 8192, older: 1024 },
+        Row { name: "Yarn", path: "Library/Caches/Yarn", skipped: 1 },
+    ]
+    let plain = render(rows, Screen {})
+    assert !plain.contains("\u{1b}")
+    assert plain.contains("4.0 KiB on disk")
+    assert plain.contains("8.0 KiB logical")
+    assert plain.contains("1.0 KiB unchanged for 30+ days")
+    assert plain.contains("Unavailable")
+    assert plain.contains("~/.npm/_cacache")
+    assert plain.contains("━━━━")
+    let small = render(rows, Screen { cols: 40 })
+    assert !small.contains("━━━━")
+    assert small.contains("30d+ 1.0 KiB")
+    assert render(rows, Screen { color: true }).contains("\u{1b}[")
+}
+
+test "interactive progress reconciles linked bytes and orders completed rows" {
+    provide { BoardProgress } {
+        Progress.start(2)
+        Progress.visit(1, 0)
+        assert Board.snapshot().files == 1
+        Progress.finish(Row { path: "pip", files: 1, measured: true, bytes: 512, linked: 512 })
+        Progress.start(3)
+        Progress.visit(5, 1024)
+        assert Board.snapshot().disk == 1536
+        Progress.finish(Row { path: "go", files: 5, measured: true, bytes: 1024 })
+        assert !Board.snapshot().done
+        Board.complete()
+        let data = Board.snapshot()
+        assert data.done && data.files == 6 && data.rows[0].path == "go"
+        Board.stop()
+        assert Progress.stopped()
+    }
+}
+
+test "browse accepts split arrow input, toggles details, resizes and exits" {
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Mono }, 80, 24)
+    let data = Snapshot { done: true, rows: [
+        Row { name: "Go", path: "Library/Caches/go-build", measured: true, bytes: 1024 },
+        Row { name: "pip", path: "Library/Caches/pip", measured: true },
+    ] }
+    let cursor = Cursor {}
+    paint(mut screen, data, cursor, 1)
+    assert terminal.cell_text(screen.grid, 1, 5) == "›"
+    assert screen.present(1) > 0
+    screen.keys_from_start()
+    assert screen.read_event_at("\u{1b}[", 100) is .None
+    screen.keys_from_start()
+    let event = screen.read_event_at("B\r", 200)
+    assert navigate(mut cursor, event, data) is .Stay
+    assert cursor.at == 1
+    let enter = screen.read_event_at("", 200)
+    let _ = navigate(mut cursor, enter, data)
+    assert cursor.detail
+    screen.fit(34, 12)
+    paint(mut screen, data, cursor, 2)
+    assert terminal.cell_text(screen.grid, 1, 4) == "p"
+    assert screen.present(2) > 0
+    screen.keys_from_start()
+    assert navigate(mut cursor, screen.read_event_at("rq", 300), data) is .Rescan
+    assert navigate(mut cursor, screen.read_event_at("", 300), data) is .Quit
+}

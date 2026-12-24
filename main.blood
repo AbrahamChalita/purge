@@ -1,0 +1,259 @@
+namespace purge
+
+priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  clean [KEY]              Choose a cache, logs or build files to stage.\n  remove [APP]             List installed options or stage a supported app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  doctor                   Inspect services and unusual app paths.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move. All moves require typed confirmation.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
+priv const MONTH_NS: i64 = 2_592_000_000_000_000
+
+priv struct Row {
+    path: str,
+    name: str = "",
+    measured: bool = false,
+    // One charge per inode across the entire scan. files counts directory entries.
+    bytes: u64 = 0,
+    logical: u64 = 0,
+    duplicates: u64 = 0,
+    linked: u64 = 0,
+    older: u64 = 0,
+    files: u64 = 0,
+    skipped: u64 = 0,
+    symlinks: u64 = 0,
+    errors: u64 = 0,
+    restricted: u64 = 0,
+    issue: str = "",
+}
+
+// Validate each component: lstat alone only checks the final component.
+priv fn home_device(home: str) -> Option<u64> needs { std.sys.Fs } {
+    if !home.starts_with("/") || home == "/" { return .None }
+    let prefix: str = ""
+    let dev: u64 = 0
+    for part in home.split("/") {
+        if part == "" {
+            if prefix != "" { return .None }
+            continue
+        }
+        if part == "." || part == ".." { return .None }
+        prefix.push("/$part")
+        let st = try { std.sys.Fs.lstat(prefix)? } catch { std.sys.IoError { .. } => return .None }
+        if st.kind != .Dir { return .None }
+        dev = st.dev
+    }
+    if prefix != home { return .None }
+    .Some(dev)
+}
+
+priv enum Presence {
+    Missing,
+    Present,
+    Skipped { reason: str },
+    Error { reason: str },
+}
+
+// Only callers with a fixed relative path may probe. Never interpolate raw CLI input.
+priv fn probe(home: str, dev: u64, relative: str, expected: std.sys.FileKind) -> Presence needs { std.sys.Fs } {
+    let dir = home.clone()
+    let parts = relative.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part == "" || part == "." || part == ".." { return .Skipped("invalid component") }
+        dir.push("/$part")
+        let st = try { std.sys.Fs.lstat(dir)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound { return .Missing }
+                return .Error(kind.message())
+            }
+        }
+        if st.dev != dev { return .Skipped("different volume") }
+        if st.kind == .Symlink { return .Skipped("symbolic link") }
+        let want = if i + 1 == parts.len() { expected } else { std.sys.FileKind.Dir }
+        if st.kind != want { return .Skipped("unexpected file type") }
+    }
+    .Present
+}
+
+priv fn inspect(home: str, dev: u64, relative: str, cutoff: i64, mut seen: Set<u64>) -> Option<Row>
+    needs { std.sys.Fs, Progress, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let row = Row { path: relative.clone() }
+    match probe(home, dev, relative, .Dir) {
+        .Missing => return .None,
+        .Skipped(reason) => {
+            row.skipped += 1
+            row.issue = reason.clone()
+        },
+        .Error(reason) => {
+            row.errors += 1
+            if reason == "Permission denied" { row.restricted += 1 }
+            row.issue = reason.clone()
+        },
+        .Present => {
+            try { measure(home, relative, dev, cutoff, mut row, mut seen)? } catch {
+                std.os.Errno { code } => {
+                    row.errors += 1
+                    if denied(code) { row.restricted += 1; row.issue = "Access denied · run purge-mac access" }
+                    else { row.issue = "directory read failed (errno $code)" }
+                }
+            }
+        },
+    }
+    .Some(move row)
+}
+
+priv const ROOTS: [(str, str); 14] = [
+    ("Xcode", "Library/Developer/Xcode/DerivedData"),
+    ("Homebrew", "Library/Caches/Homebrew"),
+    ("pip", "Library/Caches/pip"),
+    ("Go", "Library/Caches/go-build"),
+    ("Yarn", "Library/Caches/Yarn"),
+    ("npm", ".npm/_cacache"),
+    ("npm logs", ".npm/_logs"),
+    ("Bun", "Library/Caches/bun/@t@"),
+    ("pnpm", "Library/Caches/pnpm/v11"),
+    ("node-gyp", "Library/Caches/node-gyp"),
+    ("uv", ".cache/uv"),
+    ("npx", ".npm/_npx"),
+    ("Playwright", "Library/Caches/ms-playwright"),
+    ("Puppeteer", ".cache/puppeteer"),
+]
+
+priv fn scan(home: str, dev: u64, now: i64) -> Vec<Row>
+    needs { std.sys.Fs, Progress, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let rows: Vec<Row> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..ROOTS.len() {
+        if Progress.stopped() { break }
+        let root = ROOTS[i]
+        Progress.start(i)
+        if inspect(home, dev, root.1, now - MONTH_NS, mut seen) is .Some(row) {
+            row.name = root.0.clone()
+            Progress.finish(row)
+            rows.push(move row)
+        }
+    }
+    sort_rows(mut rows)
+    move rows
+}
+
+priv fn sort_rows(mut rows: Vec<Row>) {
+    rows.sort_by { a, b => b.bytes.cmp(a.bytes).then(a.path.cmp(b.path)) }
+}
+
+priv fn size(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    let units: [str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let divisor: u64 = 1024
+    for unit in units {
+        if n / divisor < 1024 {
+            let tenth = (n % divisor) * 10 / divisor
+            return "${n / divisor}.$tenth $unit"
+        }
+        divisor *= 1024
+    }
+    "$n B"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Tty, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Env.arg(0) ?? (if console() && std.sys.Env.var("TERM") != .Some("dumb") { "menu" } else { "--help" })
+    let arg = std.sys.Env.arg(1)
+    if (cmd == "--help" || cmd == "-h") && arg is .None {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
+    }
+    let interactive = arg == .Some("-i") || arg == .Some("--interactive")
+    let review = cmd == "verify" || cmd == "uninstall"
+    let target = target_for(arg ?? "")
+    let extra = std.sys.Env.arg(2)
+    let trash = extra == .Some("--trash")
+    let json = arg == .Some("--json")
+    let change = cmd == "clean" || cmd == "undo" || cmd == "trash" || cmd == "remove"
+    let apply = extra == .Some("--apply")
+    let valid = (cmd == "scan" && (arg is .None || interactive || json)) || (cmd == "audit" && target is .Some(_)) ||
+        (cmd == "orphans" && (arg is .None || json)) ||
+        (review && review_name(arg ?? "")) || ((cmd == "doctor" || cmd == "history") && arg is .None) ||
+        (cmd == "menu" && arg is .None && console()) || (cmd == "access" && (arg is .None || arg == .Some("--trash"))) ||
+        (change && arg is .None) || (cmd == "remove" && product(arg ?? "") is .Some(_)) ||
+        (cmd == "clean" && !bundle_key(arg ?? "") && cache_for(arg ?? "") is .Some(_)) ||
+        ((cmd == "undo" || cmd == "trash") && operation_cache(arg ?? "") is .Some(_))
+    if !valid || std.sys.Env.arg(3) is .Some(_) || (extra is .Some(_) && !(review && trash) && !(change && apply) &&
+        !(cmd == "audit" && extra == .Some("--json"))) {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    let ui = terminal()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !printable(home) {
+        std.sys.Stdio.eprintln("Unsafe display characters in HOME.")
+        return 2
+    }
+    let .Some(dev) = home_device(home) else {
+        std.sys.Stdio.eprintln("Expected HOME to be an absolute, accessible directory without symlinks.")
+        return 2
+    }
+    if cmd == "menu" {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui), terminal.HostSys, std.os.ExitCleanup, QuietProgress,
+                         walk.DarwinBulkSys, std.tasks.PoolTasks } { menu(home, dev, ui)? }
+    }
+    if cmd == "access" { return provide { std.os.Libc } { access_report(home, dev, arg == .Some("--trash"), ui)? } }
+    if cmd == "orphans" { return orphans(home, dev, ui, json, false)? }
+    if change || cmd == "history" {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+            actions(home, dev, cmd, arg ?? "", apply, ui)?
+        }
+    }
+    if review {
+        let .Some(selected) = review_target(home, arg ?? "") else {
+            std.sys.Stdio.eprintln("Cannot identify one installed third-party app by that name. Use its bundle ID.")
+            return 2
+        }
+        return guided(home, dev, .Some(move selected), trash, ui, cmd == "uninstall")?
+    }
+    if cmd == "doctor" { return guided(home, dev, .None, false, ui, false)? }
+    if target is .Some(app) {
+        if extra == .Some("--json") {
+            let data = audit(home, dev, app)
+            std.sys.Stdio.write_out(audit_json(data))?
+            return audit_status(data)
+        }
+        show_status(ui, "Checking ${app.id}…")
+        let report = audit(home, dev, app)
+        clear_status(ui)
+        std.sys.Stdio.write_out(audit_text(report, ui))?
+        return audit_status(report)
+    }
+    if interactive && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Env.var("TERM") != .Some("dumb") {
+        return provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+            browse(home, dev, ui.color)
+        }
+    }
+    let rows = provide { LiveProgress(if json { Screen {} } else { ui }), std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        scan(home, dev, std.sys.Clock.wall().ns)
+    }
+    if json { std.sys.Stdio.write_out(scan_json(rows))? }
+    else {
+        clear_status(ui)
+        std.sys.Stdio.write_out(render(rows, ui))?
+    }
+    scan_status(rows)
+}
+
+priv fn scan_json(rows: Vec<Row>) -> str {
+    let disk: u64 = 0
+    let logical: u64 = 0
+    let files: u64 = 0
+    let items = ""
+    for row in rows {
+        disk = disk.saturating_add(row.bytes)
+        logical = logical.saturating_add(row.logical)
+        files += row.files
+        if !items.is_empty() { items.push(",") }
+        // Names come only from ROOTS, never from the filesystem.
+        items.push("{\"name\":\"${row.name}\",\"measured\":${row.measured},\"allocated_bytes\":${row.bytes},\"logical_bytes\":${row.logical},\"files\":${row.files},\"skipped\":${row.skipped},\"errors\":${row.errors},\"access_denied\":${row.restricted}}")
+    }
+    let status = if scan_status(rows) == 0 { "complete" } else { "partial" }
+    "{\"scan_status\":\"$status\",\"total_files\":$files,\"allocated_bytes\":$disk,\"logical_bytes\":$logical,\"caches\":[$items]}\n"
+}
+
+priv fn scan_status(rows: Vec<Row>) -> u8 {
+    for row in rows {
+        if row.errors > 0 || row.skipped > 0 { return 1 }
+    }
+    0
+}

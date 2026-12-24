@@ -1,0 +1,190 @@
+namespace purge
+
+// Display names are for manual reviews only. Never turn a discovered ID,
+// filename or folder into a new write target.
+priv fn review_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 200 || !printable(value) || value.trim() != value { return false }
+    !value.starts_with(".") && !value.starts_with("-") && !value.contains("/") &&
+        !value.contains(":") && !value.contains("*") && !value.contains("?") && !value.contains("\\")
+}
+
+priv fn review_target(home: str, value: str) -> Option<Browser> needs { std.sys.Fs, std.sys.Process } {
+    if !review_name(value) { return .None }
+    let filename = value.ends_with(".app")
+    if !filename && target_for(value) is .Some(p) { return .Some(move p) }
+    let stem = if filename { value[0..(value.len() - 4)].clone() } else { value.clone() }
+    if !review_name(stem) { return .None }
+    if filename && stem.contains(".") && valid_id(value) { return target_for(value) }
+    let id = ""
+    for parent in ["$home/Applications", "/Applications"] {
+        let path = "$parent/$stem.app"
+        match path_state(path, .Dir) {
+            .Missing => continue,
+            .Present => {},
+            _ => return .None,
+        }
+        let .Some(found) = plist("$path/Contents/Info.plist", true) else { return .None }
+        if !valid_id(found) || (!id.is_empty() && id != found) { return .None }
+        id = move found
+    }
+    if id.is_empty() {
+        // Reverse DNS identifiers can legitimately end in ".app".
+        return target_for(value)
+    }
+    let .Some(app) = target_for(id) else { return .None }
+    if app.folder.is_empty() && !std.text.eq_ignore_ascii_case(stem, id) { app.folder = move stem }
+    .Some(move app)
+}
+
+priv fn bundle_dir(dir: str, mut r: Review, mut paths: std.BTreeSet<str>) needs { std.sys.Fs } {
+    let names = entries(dir, mut r)
+    for name in names {
+        if std.text.ascii_lower_str(name).ends_with(".app") { let _ = paths.insert("$dir/$name") }
+    }
+}
+
+priv fn candidate_path(home: str, path: str, trash: bool) -> bool {
+    if !canonical_path(path) || !std.text.ascii_lower_str(path).ends_with(".app") { return false }
+    if path.starts_with("$home/$VAULT/") { return false }
+    if path.starts_with("$home/.Trash/") { return trash }
+    path.starts_with("$home/") || path.starts_with("/Applications/")
+}
+
+priv fn installed(home: str, mut r: Review, mut paths: std.BTreeSet<str>) needs { std.sys.Fs, std.sys.Process } {
+    bundle_dir("/Applications", mut r, mut paths)
+    bundle_dir("$home/Applications", mut r, mut paths)
+    if r.trash { bundle_dir("$home/.Trash", mut r, mut paths) }
+    // The query value has passed valid_id. Spotlight is only a source of
+    // candidates; stale index hits never establish that a bundle is present.
+    let query = "kMDItemCFBundleIdentifier == '${r.id}'c"
+    let .Some(index) = capture("/usr/bin/mdfind", ["-0", query]) else {
+        r.gaps.push("Spotlight query failed")
+        return
+    }
+    for path in index.split("\u{0}") {
+        if path.is_empty() || !std.text.ascii_lower_str(path).ends_with(".app") { continue }
+        if path.starts_with("$home/.Trash/") && !r.trash { continue }
+        if path.starts_with("$home/$VAULT/") { continue }
+        if !candidate_path(home, path, r.trash) {
+            r.gaps.push("Spotlight returned a bundle outside the checked scope")
+            continue
+        }
+        let _ = paths.insert(path.clone())
+    }
+}
+
+priv fn system_safari(path: str) -> bool needs { std.sys.Fs } {
+    if path != "/Applications/Safari.app" { return false }
+    if (try std.sys.Fs.read_link(path)) is .Ok(link) {
+        return link == "../System/Cryptexes/App/System/Applications/Safari.app"
+    }
+    false
+}
+
+priv fn inspect_bundle(home: str, path: str, running: bool, mut r: Review) needs { std.sys.Fs, std.sys.Process } {
+    let trash = path.starts_with("$home/.Trash/")
+    let standard = path.starts_with("/Applications/") || path.starts_with("$home/Applications/")
+    if r.id.is_empty() && standard { return }
+    if path_state(path, .Dir) is .Missing {
+        if running { r.gaps.push("Process references an absent bundle: $path") }
+        return
+    }
+    // macOS exposes Safari here through a Cryptex symlink. Exclude only
+    // this specific system link, without opening the target.
+    if system_safari(path) { return }
+    let .Some(id) = plist("$path/Contents/Info.plist", true) else {
+        r.gaps.push("Bundle ID unavailable: $path")
+        return
+    }
+    if !r.id.is_empty() && !std.text.eq_ignore_ascii_case(id, r.id) { return }
+    if !valid_id(id) { return }
+    let kind = if trash { "In Trash" } else if !standard { "Outside Applications" } else { "Bundle" }
+    let signature = if !r.id.is_empty() && !trash {
+        let requirement = "identifier \"$id\" and anchor apple generic"
+        if capture("/usr/bin/codesign", ["--verify", "-R=$requirement", path.clone()]) is .Some(_) {
+            "Apple-anchored signature and ID verified"
+        } else {
+            r.gaps.push("Signature unverified: $path")
+            "declared ID only · keep protected"
+        }
+    } else { "declared ID only" }
+    finding(mut r, kind, path, "$id · $signature")
+    if running { finding(mut r, "Running", path, "Process inside this bundle · quit before uninstalling") }
+}
+
+priv fn shared_paths(home: str, dev: u64, mut r: Review) needs { std.sys.Fs } {
+    if !related(r.id, "com.google") && !r.id.is_empty() { return }
+    for rel in ["Library/Application Support/Google/GoogleUpdater", "Library/Google/GoogleSoftwareUpdate"] {
+        for base in [home.clone(), ""] {
+            let path = "$base/$rel"
+            let state = if base.is_empty() { path_state(path, .Dir) } else { probe(home, dev, rel, .Dir) }
+            match state {
+                .Present => finding(mut r, "Shared", path, "Google updater · other apps may depend on it"),
+                .Missing => {},
+                .Error(reason) | .Skipped(reason) => r.gaps.push("$path · $reason"),
+            }
+        }
+    }
+}
+
+priv fn investigate(home: str, dev: u64, target: Option<Browser>, trash: bool, ui: Screen, prior: Set<str>) -> Review
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let r = Review { id: "", trash }
+    let paths: std.BTreeSet<str> = std.BTreeSet.new()
+    let running: Set<str> = Set.new()
+    if target is .Some(app) {
+        r.id = app.id.clone()
+        show_status(ui, "Checking ${app.id} · data and copies…")
+        let data = audit(home, dev, app)
+        add_data(mut r, data)
+        installed(home, mut r, mut paths)
+    }
+    show_status(ui, "Checking launch agents and daemons…")
+    services(home, mut r, mut paths, prior)
+    shared_paths(home, dev, mut r)
+    if capture("/bin/ps", ["-axww", "-o", "comm="]) is .Some(processes) {
+        for process in processes.lines() {
+            if app_root(process) is .Some(path) {
+                if (path.starts_with("$home/$VAULT/") || path.starts_with("$home/.Trash/")) &&
+                    !r.id.is_empty() && plist("$path/Contents/Info.plist", true) == .Some(r.id.clone()) {
+                    finding(mut r, "Running", path, "Quit the app running from recovery storage")
+                }
+                if !candidate_path(home, path, trash) { continue }
+                let _ = paths.insert(path.clone())
+                let _ = running.insert(path.clone())
+            }
+        }
+    } else { r.gaps.push("Running processes unavailable") }
+    let all = paths.to_vec_cloned()
+    for i in 0..all.len() {
+        if i >= 512 { r.gaps.push("Application scan limit reached"); break }
+        show_status(ui, "Checking app identities  ${i + 1}/${all.len()}")
+        inspect_bundle(home, all[i], running.contains(all[i]), mut r)
+    }
+    clear_status(ui)
+    move r
+}
+
+priv fn guided(home: str, dev: u64, target: Option<Browser>, trash: bool, ui: Screen, guide: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let first = investigate(home, dev, target, trash, ui, Set.new())
+    std.sys.Stdio.write_out(review_text(first, ui, .None))?
+    if !guide { return review_status(first) }
+    std.sys.Stdio.write_out(guidance(first))?
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.write_out("  Preview only. Run purge-mac verify ${first.id} after uninstalling.\n")?
+        return review_status(first)
+    }
+    std.sys.Stdio.write_out("\n  Press Enter to verify again, or type q and Enter to leave: ")?
+    let input = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in_max(mut input, 1024)? != 1 || input.view_of()[0] != '\n' {
+        return review_status(first)
+    }
+    if home_device(home) != .Some(dev) {
+        std.sys.Stdio.eprintln("Home changed. Verification stopped.")
+        return 1
+    }
+    let after = investigate(home, dev, target, trash, ui, previous_jobs(first))
+    std.sys.Stdio.write_out(review_text(after, ui, .Some(move first)))?
+    review_status(after)
+}

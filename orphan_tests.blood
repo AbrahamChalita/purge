@@ -1,0 +1,89 @@
+namespace purge
+
+test "automatic discovery excludes system, shared, credential and helper identifiers" {
+    for id in ["com.apple.finder", "group.org.vendor", "ABCD123456.org.vendor", "net.app",
+               "org.vendor.helper", "org.vendor.App.Agent", "com.1password.1password", "org.vendor.Keychain",
+               "org.webkit.Playwright", "io.app.*", "com.vendor.app/../../private", "com.test.abc'c"] {
+        assert !seed_id(id)
+    }
+    assert seed_id("io.purgebench.Starlight")
+    assert seed_id("dev.vendor.My-App")
+}
+
+test "scan discovers IDs from metadata, keeps profile contents private and reports unsafe links" {
+    provide { std.sys.MemFs } {
+        let library = "/home/Library"
+        std.sys.Fs.make_dir_all("$library/Preferences")?
+        std.sys.write_text("$library/Preferences/io.vendor.FromPrefs.plist", "private")?
+        std.sys.Fs.make_dir_all("$library/Caches/io.vendor.FromCache.ShipIt")?
+        std.sys.Fs.make_dir_all("$library/Saved Application State/io.vendor.FromState.savedState")?
+        std.sys.Fs.make_dir_all("$library/Application Support/Firefox")?
+        std.sys.write_text("$library/Application Support/Firefox/private", "keep")?
+        std.sys.Fs.make_dir_all("$library/Group Containers/io.vendor.SharedGroup")?
+        std.sys.Fs.symlink("$library/Preferences", "$library/Caches/io.vendor.Linked")?
+        let sources = Review { id: "" }
+        let ids = orphan_seeds("/home", 0, mut sources)
+        assert ids.contains("io.vendor.FromPrefs") && ids.contains("io.vendor.FromCache")
+        assert ids.contains("io.vendor.FromState") && !ids.contains("io.vendor.FromState.savedState")
+        assert !ids.contains("io.vendor.FromCache.ShipIt") && !ids.contains("io.vendor.Linked")
+        assert !ids.contains("io.vendor.SharedGroup") && !sources.gaps.is_empty()
+        assert ids.contains("org.mozilla.firefox")
+        let .Some(app) = target_for("org.mozilla.firefox") else { assert false; return }
+        let report = audit("/home", 0, app)
+        assert corroborated(report, true) && !corroborated(report, false)
+        assert !audit_json(report).contains("private")
+        assert std.sys.Fs.read_text("$library/Application Support/Firefox/private")? == "keep"
+    }
+}
+
+test "discovery requires separate Library locations and withholds incomplete checks" {
+    provide { std.sys.MemFs } {
+        let app = Browser { id: "org.example.Editor", folder: "" }
+        std.sys.Fs.make_dir_all("/home/Library/HTTPStorages/org.example.Editor")?
+        std.sys.write_text("/home/Library/HTTPStorages/org.example.Editor.binarycookies", "private")?
+        assert !corroborated(audit("/home", 0, app), false)
+        std.sys.Fs.make_dir_all("/home/Library/Caches/org.example.Editor")?
+        assert corroborated(audit("/home", 0, app), false)
+        std.sys.Fs.symlink("/home/Library/Caches", "/home/Library/Logs")?
+        let data = audit("/home", 0, app)
+        assert !corroborated(data, true) && !corroborated(data, false)
+    }
+}
+
+test "active sessions, alternate bundle IDs and updater labels protect related data" {
+    let owners = Owners {}
+    session_owners("PID\tStatus\tLabel\n-\t0\torg.active.worker\n23\t0\tapplication.io.vendor.Editor.22.12\n", mut owners.ids)
+    owners.ids.push("com.example.updater")
+    owners.ids.push("com.suite.reader.BackgroundService")
+    let _ = owners.names.insert("renamed")
+    assert owner_match("org.active.worker", owners)
+    assert owner_match("io.vendor.EDITOR", owners)
+    assert owner_match("com.example.product", owners)
+    assert owner_match("com.suite.reader.widget", owners)
+    assert owner_match("net.company.Renamed", owners)
+    assert !owner_match("io.vendor.EditorBeta", owners)
+    assert !owner_match("com.example2.product", owners)
+}
+
+test "Spotlight failures and stale hits cannot become orphan candidates" {
+    let scan = OrphanScan {}
+    assert orphan_status(scan) == 0
+    classify_index(mut scan, Audit { id: "org.test.Present" }, .Some("/Volumes/Disk/P.app\u{0}"))
+    assert scan.held == 1 && scan.candidates.is_empty()
+    let data = provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/Library/Caches/org.test.Gone")?
+        std.sys.Fs.make_dir_all("/home/Library/Logs/org.test.Gone")?
+        audit("/home", 0, Browser { id: "org.test.Gone", folder: "" })
+    }
+    classify_index(mut scan, move data, .Some(""))
+    assert orphan_status(scan) == 3 && scan.candidates.len() == 1
+    classify_index(mut scan, Audit { id: "org.test.Timeout" }, .None)
+    assert orphan_status(scan) == 1 && scan.unchecked == 1 && scan.candidates.len() == 1
+    let json = orphan_json(scan)
+    assert (try std.json.Value.parse(json)) is .Ok(_)
+    assert json.contains("\"read_only\":true") && json.contains("\"action\":\"review\"")
+    assert !json.contains("Present") && !json.contains("Timeout")
+    assert orphan_text(scan, Screen {}, true).contains("1. org.test.Gone")
+    assert !orphan_text(scan, Screen {}, true).contains("Library/Caches")
+    assert orphan_text(scan, Screen {}, false).contains("Library/Caches")
+}

@@ -1,0 +1,264 @@
+namespace purge
+
+priv const CHUNK: u64 = 128 * 1024
+
+@derive(Copy)
+priv struct FileSize {
+    inode: u64,
+    disk: u64,
+    logical: u64,
+    modified: i64,
+}
+
+// Ordinary files need no retained object. Resolve just the multi-link records
+// on the calling thread, in fixed cache order, without a lock on each file.
+priv struct Part {
+    files: u64 = 0,
+    disk: u64 = 0,
+    logical: u64 = 0,
+    older: u64 = 0,
+    errors: u64 = 0,
+    restricted: u64 = 0,
+    skipped: u64 = 0,
+    symlinks: u64 = 0,
+    links: Vec<FileSize> = [],
+}
+
+priv fn account(mut part: Part, file: FileSize, links: u64, cutoff: i64) {
+    part.files += 1
+    if links > 1 {
+        if file.inode == 0 { part.errors += 1 }
+        else { part.links.push(file) }
+        return
+    }
+    if file.disk > std.u64.MAX - part.disk || file.logical > std.u64.MAX - part.logical {
+        part.errors += 1
+        return
+    }
+    part.disk += file.disk
+    part.logical += file.logical
+    if file.modified <= cutoff { part.older += file.disk }
+}
+
+priv fn merge(mut row: Row, part: Part, cutoff: i64, mut seen: Set<u64>) {
+    row.files += part.files
+    row.errors += part.errors
+    row.restricted += part.restricted
+    row.skipped += part.skipped
+    row.symlinks += part.symlinks
+    if part.disk > std.u64.MAX - row.bytes || part.logical > std.u64.MAX - row.logical {
+        row.errors += 1
+        return
+    }
+    row.bytes += part.disk
+    row.logical += part.logical
+    row.older += part.older
+    for file in part.links {
+        // Every accepted file is on the home device, so inode alone is unique here.
+        if !seen.insert(file.inode) {
+            row.duplicates += 1
+            continue
+        }
+        if file.disk > std.u64.MAX - row.bytes || file.logical > std.u64.MAX - row.logical {
+            row.errors += 1
+            continue
+        }
+        row.bytes += file.disk
+        row.logical += file.logical
+        row.linked += file.disk
+        if file.modified <= cutoff { row.older += file.disk }
+    }
+}
+
+@derive(Copy)
+priv struct Policy { dev: u64, cutoff: i64 }
+
+priv fn child_name(raw: [u8], mut children: Vec<str>, mut part: Part) {
+    let name = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => {
+            part.skipped += 1
+            return
+        }
+    }
+    if name == "." || name == ".." || name.is_empty() || name.contains("/") {
+        part.skipped += 1
+        return
+    }
+    children.push(move name)
+}
+
+// Used on unsupported volumes and for incomplete kernel records. The lookup
+// is relative to the directory we actually opened, without following links.
+priv fn stat_entry(dir: std.os.DirFd, name: [u8], policy: Policy, mut children: Vec<str>, mut part: Part)
+    needs { std.os.Libc } {
+    if !std.bytes.is_valid_utf8(name) {
+        part.skipped += 1
+        return
+    }
+    let st = try { dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => {
+            if denied(code) { part.restricted += 1 }
+            part.errors += 1
+            return
+        }
+    }
+    let meta = std.sys.stat_meta(st)
+    if meta.dev != policy.dev { part.skipped += 1 }
+    else if meta.kind == .Dir { child_name(name, mut children, mut part) }
+    else if meta.kind == .File {
+        let blocks = std.sys.stat_blocks(st)
+        if blocks < 0 || blocks.to_u64() > std.u64.MAX / 512 {
+            part.errors += 1
+            return
+        }
+        account(mut part, FileSize {
+            inode: meta.inode, disk: blocks.to_u64() * 512, logical: meta.len, modified: meta.modified.ns,
+        }, std.sys.stat_nlink(st), policy.cutoff)
+    } else {
+        if meta.kind == .Symlink { part.symlinks += 1 }
+        part.skipped += 1
+    }
+}
+
+priv fn decode(dir: std.os.DirFd, raw: [u8], count: u64, policy: Policy, mut children: Vec<str>, mut part: Part)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    for _i in 0..count {
+        match walk.bulk_decode_rec(raw, at, policy.dev) {
+            .Truncated => fail std.os.Errno { code: std.os.EINVAL },
+            .DotSkip { rec_end } => at = rec_end,
+            .Malformed { rec_end } => {
+                at = rec_end
+                part.errors += 1
+            },
+            .Entry { rec_end, noff, raw_len, entry_err, has_objtype, objtype, has_fileid,
+                     ret_file, ret_cmn, dev, ino, nlink, dsize, asize, mtime_ns, mnt_status, .. } => {
+                at = rec_end
+                let name = raw[noff..(noff + raw_len)]
+                let kind = walk.darwin_objtype_kind(objtype)
+                let required = walk.DARWIN_FILE_ATTRS_REQUIRED
+                if entry_err != 0 || !has_objtype || objtype == 0 || (kind == .File &&
+                    (!has_fileid || (ret_file & required) != required || (ret_cmn & walk.DARWIN_ATTR_CMN_MODTIME) == 0)) {
+                    stat_entry(dir, name, policy, mut children, mut part)
+                } else if dev != policy.dev || mnt_status != 0 || !std.bytes.is_valid_utf8(name) {
+                    part.skipped += 1
+                } else if kind == .Dir {
+                    child_name(name, mut children, mut part)
+                } else if kind == .File {
+                    account(mut part, FileSize { inode: ino, disk: dsize, logical: asize, modified: mtime_ns },
+                        nlink.to_u64(), policy.cutoff)
+                } else {
+                    if kind == .Symlink { part.symlinks += 1 }
+                    part.skipped += 1
+                }
+            },
+        }
+    }
+}
+
+priv fn list_fallback(dir: std.os.DirFd, policy: Policy, mut buffer: std.bytes.Bytes,
+                      mut children: Vec<str>, mut part: Part)
+    needs { std.os.Libc, Progress } fails { std.os.Errno } {
+    let cursor = std.os.DirCursor.new()
+    while !Progress.stopped() && cursor.read_chunk(dir, mut buffer, CHUNK)? {
+        let files = part.files
+        let disk = part.disk
+        while cursor.next_in_chunk(buffer)? is .Some(item) {
+            let name = buffer.view_range(item.name_off, item.name_off + item.name_len)
+            stat_entry(dir, name, policy, mut children, mut part)
+        }
+        Progress.visit(part.files - files, part.disk - disk)
+    }
+}
+
+priv fn list_children(dir: std.os.DirFd, policy: Policy, mut buffer: std.bytes.Bytes, mut part: Part) -> Vec<str>
+    needs { std.os.Libc, walk.DarwinBulkSys, Progress } fails { std.os.Errno } {
+    let children: Vec<str> = []
+    match walk.bulk_try_first_chunk(dir, .Metadata, mut buffer, CHUNK)? {
+        .Count(first) => {
+            let count = first
+            while count > 0 && !Progress.stopped() {
+                let files = part.files
+                let disk = part.disk
+                decode(dir, buffer.view_of(), count.to_u64(), policy, mut children, mut part)?
+                Progress.visit(part.files - files, part.disk - disk)
+                count = walk.bulk_read_dir_chunk(dir, .Metadata, mut buffer, CHUNK)?
+            }
+        },
+        .Unsupported => list_fallback(dir, policy, mut buffer, mut children, mut part)?,
+    }
+    move children
+}
+
+priv fn descend(parent: std.os.BorrowedDirFd, name: str, depth: u64, policy: Policy,
+                mut buffer: std.bytes.Bytes, mut part: Part)
+    needs { std.os.Libc, walk.DarwinBulkSys, Progress } {
+    if depth >= 64 {
+        part.skipped += 1
+        return
+    }
+    try {
+        let dir = parent.open_dir_at_nofollow(name)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if std.sys.stat_dev(dir.borrow().fstat()?) != policy.dev {
+            part.skipped += 1
+            return
+        }
+        let children = list_children(dir, policy, mut buffer, mut part)?
+        for child in children {
+            if Progress.stopped() { break }
+            descend(dir.borrow_dir(), child, depth + 1, policy, mut buffer, mut part)
+        }
+    } catch { std.os.Errno { code } => {
+        part.errors += 1
+        if denied(code) { part.restricted += 1 }
+    } }
+}
+
+// Pin every component from / so a symlink swap between probing and scanning
+// cannot reroute a later open through a different parent.
+priv fn open_root(home: str, relative: str, dev: u64) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow("/")?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    for path in [home.clone(), relative.clone()] {
+        for part in path.split("/") {
+            if part == "" { continue }
+            if part == "." || part == ".." { fail std.os.Errno { code: std.os.EINVAL } }
+            let child = dir.open_dir_at_nofollow(part)?
+            std.os.DirFd.close_quiet(move dir)
+            dir = move child
+            if path == relative && std.sys.stat_dev(dir.borrow().fstat()?) != dev {
+                fail std.os.Errno { code: std.os.EXDEV }
+            }
+        }
+    }
+    move dir
+}
+
+priv fn measure(home: str, relative: str, dev: u64, cutoff: i64, mut row: Row, mut seen: Set<u64>)
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, Progress } fails { std.os.Errno } {
+    let dir = open_root(home, relative, dev)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let policy = Policy { dev, cutoff }
+    let part = Part {}
+    let buffer = std.bytes.Bytes.new()
+    let children = list_children(dir, policy, mut buffer, mut part)?
+    row.measured = true
+    merge(mut row, part, cutoff, mut seen)
+    if children.is_empty() { return }
+    let parent = dir.borrow_dir()
+    let workers = std.num.min(4u64, std.num.min(children.len(), std.tasks.Tasks.width()))
+    let next = std.sync.Atomic.new(0u64)
+    let results = std.tasks.run_workers<Part>(workers) { _index =>
+        let local = Part {}
+        let scratch = std.bytes.Bytes.new()
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= children.len() || Progress.stopped() { break }
+            descend(parent, children[i], 1, policy, mut scratch, mut local)
+        }
+        move local
+    }
+    for result in results { merge(mut row, result, cutoff, mut seen) }
+}

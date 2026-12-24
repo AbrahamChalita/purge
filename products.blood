@@ -1,0 +1,145 @@
+namespace purge
+
+// Fixed product keys also determine the restore path. Never take a path,
+// Team ID or signing requirement from a receipt or a command-line argument.
+priv struct Product {
+    alias: str,
+    name: str,
+    id: str,
+    team: str,
+}
+
+priv const PRODUCTS: [Product; 10] = [
+    Product { alias: "zed", name: "Zed", id: "dev.zed.Zed", team: "MQ55VZLNZQ" },
+    Product { alias: "bruno", name: "Bruno", id: "com.usebruno.app", team: "W7LPPWA48L" },
+    Product { alias: "obsidian", name: "Obsidian", id: "md.obsidian", team: "6JSW4SJWN9" },
+    Product { alias: "firefox", name: "Firefox", id: "org.mozilla.firefox", team: "43AQ936H96" },
+    Product { alias: "notion", name: "Notion", id: "notion.id", team: "LBQJ96FQ8D" },
+    Product { alias: "notioncalendar", name: "Notion Calendar", id: "com.cron.electron", team: "LBQJ96FQ8D" },
+    Product { alias: "warp", name: "Warp", id: "dev.warp.Warp-Stable", team: "2BBY89MBSN" },
+    Product { alias: "claude", name: "Claude", id: "com.anthropic.claudefordesktop", team: "Q6L2SF6YDW" },
+    Product { alias: "darkline", name: "Darkline", id: "anomaly.darkline", team: "5NZ4Q7NXJ4" },
+    Product { alias: "id4", name: "ID4", id: "com.newomp4.id4", team: "PSP36WA598" },
+]
+
+priv fn product(name: str) -> Option<Product> {
+    for p in PRODUCTS {
+        if std.text.eq_ignore_ascii_case(name, p.alias) || std.text.eq_ignore_ascii_case(name, p.id) ||
+            std.text.eq_ignore_ascii_case(name, p.name) {
+            return .Some(Product { alias: p.alias.clone(), name: p.name.clone(), id: p.id.clone(), team: p.team.clone() })
+        }
+    }
+    .None
+}
+
+priv fn product_key(key: str) -> Option<Product> {
+    let parts = key.split(".")
+    if parts.len() != 2 { return .None }
+    let .Some(p) = product(parts[1]) else { return .None }
+    if p.alias != parts[1] { return .None }
+    .Some(move p)
+}
+
+priv fn bundle_key(key: str) -> bool { key.starts_with("app.") || key.starts_with("local.") }
+
+priv fn product_target(key: str) -> Option<Cache> {
+    let .Some(p) = product_key(key) else { return .None }
+    if bundle_key(key) {
+        let parent = if key.starts_with("app.") { "/Applications" } else { "Applications" }
+        return .Some(Cache { key: key.clone(), parent, leaf: "${p.name}.app" })
+    }
+    if !key.starts_with("logs.") && !key.starts_with("cache.") { return .None }
+    let parent = if key.starts_with("logs.") { "Library/Logs" } else { "Library/Caches" }
+    .Some(Cache { key: key.clone(), parent, leaf: p.id.clone() })
+}
+
+priv fn original(root: str, item: Cache) -> str {
+    if item.parent == "/Applications" { return "/Applications/${item.leaf}" }
+    "$root/${item.parent}/${item.leaf}"
+}
+
+priv fn payload(key: str) -> str { if bundle_key(key) { "payload.app" } else { "payload" } }
+priv fn trash_leaf(id: str, key: str) -> str { if bundle_key(key) { "Purge-$id.app" } else { "Purge-$id" } }
+
+priv fn signed_product(path: str, p: Product) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if plist("$path/Contents/Info.plist", true) != .Some(p.id.clone()) { return false }
+    let rule = "identifier \"${p.id}\" and anchor apple generic and certificate leaf[subject.OU] = \"${p.team}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    capture("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R=$rule", path.clone()]) is .Some(_)
+}
+
+priv fn removal_block(r: Review, expected: str) -> str {
+    if !r.gaps.is_empty() { return "Incomplete discovery. Run verify and resolve the warnings first." }
+    let matches: u64 = 0
+    for item in r.findings {
+        if item.kind == "Running" { return "Quit the app and its helpers first." }
+        if item.kind == "Loaded" || job_kind(item.kind) { return "Related or shared service found. Use the vendor's removal instructions." }
+        if item.kind == "Outside Applications" || item.kind == "Bundle" {
+            if item.path != expected { return "Another installed copy was found. Keep its data." }
+            matches += 1
+        }
+    }
+    if !expected.is_empty() && matches != 1 { return "Expected exactly one application at the selected path." }
+    ""
+}
+
+priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, staging: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(p) = product_key(key) else { return "" }
+    if key.starts_with("app.") {
+        let .Some(login) = capture("/usr/bin/id", ["-un"]) else { return "Login unavailable." }
+        if home != "/Users/${login.trim()}" { return "Global app moves require your standard login home." }
+    }
+    let bundle = bundle_key(key)
+    if bundle && !signed_product(path, p) { return "Developer ID, Team ID or sealed bundle verification failed." }
+    let r = investigate(home, dev, target_for(p.id), false, ui, Set.new())
+    let block = removal_block(r, if staging && bundle { path.clone() } else { "" })
+    if !block.is_empty() { return block }
+    // A process launched from the recovery folder must also block the move.
+    let .Some(ps) = capture("/bin/ps", ["-axww", "-o", "comm="]) else { return "Cannot check active applications." }
+    if ps.trim().is_empty() || ps.contains("$path/") || ps.contains("/${p.name}.app/") {
+        return "Possible active application. Quit it before continuing."
+    }
+    ""
+}
+
+priv fn npm_report(name: str) -> bool {
+    if name.len() < 26 || !std.text.is_ascii(name) { return false }
+    let pattern = "0000-00-00T00_00_00_000Z-"
+    for i in 0..pattern.len() {
+        if pattern.byte(i) == '0' {
+            if !std.text.is_ascii_digit(name.byte(i)) { return false }
+        } else if pattern.byte(i) != name.byte(i) { return false }
+    }
+    let tail = name[pattern.len()..name.len()]
+    if tail == "eresolve-report.txt" { return true }
+    if !tail.starts_with("debug-") || !tail.ends_with(".log") || tail.len() <= 10 { return false }
+    for i in 6..(tail.len() - 4) { if !std.text.is_ascii_digit(tail.byte(i)) { return false } }
+    true
+}
+
+priv fn extra_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
+    if key == "npm.logs" { return depth == 0 && !folder && npm_report(name) }
+    if key == "modules" {
+        if folder {
+            if depth != 0 || name.len() < 6 || name.len() > 24 { return false }
+            for i in 0..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) { return false } }
+            return true
+        }
+        return depth <= 1 && (name == "modules.timestamp" || name == "modules.idx" ||
+            name.ends_with(".pcm") || name.ends_with(".swiftmodule") || name.ends_with(".pcm.timestamp"))
+    }
+    if key.starts_with("logs.") { return depth == 0 && !folder && (name.ends_with(".log") || name.ends_with(".log.gz")) }
+    if key.starts_with("cache.") {
+        if depth == 0 {
+            if folder { return name == "fsCachedData" }
+            return name == "Cache.db" || name == "Cache.db-shm" || name == "Cache.db-wal"
+        }
+        return !folder && depth == 1 && section == "fsCachedData" && host_pref("x.$name.plist", "x")
+    }
+    if !bundle_key(key) { return false }
+    if depth == 0 { return folder && name == "Contents" }
+    let lower = std.text.ascii_lower_str(name)
+    !lower.contains("uninstall") && lower != "loginitems" && lower != "launchagents" &&
+        lower != "launchdaemons" && lower != "launchservices" && lower != "privilegedhelpertools" &&
+        lower != "systemextensions" && !lower.ends_with(".kext") && !lower.ends_with(".systemextension")
+}
