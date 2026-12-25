@@ -1,0 +1,203 @@
+namespace purge
+
+priv fn key_of(rel: str, folder: bool) -> str { if item_for(rel, folder) is .Some(item) { item.key.clone() } else { "" } }
+
+test "chosen items stay inside home and away from settings, apps and media libraries" {
+    let .Some(item) = cache_for(key_of("Movies/My Trip é.mov", false)) else { assert false; return }
+    assert original("/Users/me", item) == "/Users/me/Movies/My Trip é.mov" && file_item(item.key)
+    let .Some(top) = cache_for(key_of("old project", true)) else { assert false; return }
+    assert original("/Users/me", top) == "/Users/me/old project" && !file_item(top.key)
+    for rel in ["", ".ssh", "a/.git", "Library", "library/Caches/x", "Documents", "downloads", "Applications/A.app", "Downloads/A.app",
+                "Pictures/Photos Library.photoslibrary", "Pictures/P.photoslibrary/originals/1.jpg", "../x", "a//b", "a/../b",
+                "x/payload", "Purge-1", std.text.repeat("a", ITEM_PATH_MAX + 1)] {
+        assert !item_block(rel).is_empty() && item_for(rel, true) is .None
+        assert cache_for("item.d.${std.enc.base64_str(std.bytes.of_str(rel), .UrlNoPad)}") is .None
+    }
+    for bad in ["item.", "item.d", "item.x.YQ", "item.d.YQ==", "item.d.YR", "item.d.YQ.z"] { assert cache_for(bad) is .None }
+    assert trash_leaf("1798086659027470000-${key_of(std.text.repeat("a", ITEM_PATH_MAX), true)}", "item.d.").len() <= 255
+    assert item_reason("/Users/me", "/Volumes/Disk/a").contains("home folder") && item_reason("/Users/me", "/Users/me2/a").contains("home folder")
+    assert item_reason("/Users/me", "/Users/me/Movies/a.mov").is_empty()
+    assert outermost(["/h/a", "/h/a/b", "/h/ab", "/h/c/d"]) == ["/h/a", "/h/ab", "/h/c/d"]
+}
+
+test "number lists accept ranges and all, and one bad part cancels everything" {
+    assert chosen("1 3-4", 5) == .Some([0u64, 2, 3])
+    assert chosen("2,2,1", 5) == .Some([0u64, 1])
+    assert chosen("all", 3) == .Some([0u64, 1, 2])
+    for bad in ["0", "6", "1 x", "3-1", "1-9", "-1", "1-", "1-2-3", "../a", "ALL", "99999999999"] { assert chosen(bad, 5) is .None }
+}
+
+test "a mixed selection moves together and each item restores exactly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-items")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.make_dir_all("$home/Movies")?
+        std.sys.Fs.make_dir_all("$home/old/.git/objects")?
+        std.sys.Fs.make_dir_all("$home/empty")?
+        std.sys.write_text("$home/Movies/a.mov", "film")?
+        std.sys.write_text("$home/Movies/keep.mov", "keep")?
+        std.sys.write_text("$home/old/notes", "work")?
+        assert capture("/bin/chmod", ["666", "$home/Movies/a.mov"]) is .Some(_)
+        std.sys.Fs.symlink("/nowhere", "$home/old/link")?
+        let ino = std.sys.Fs.lstat("$home/Movies/a.mov")?.inode
+        let keys: Vec<str> = [key_of("Movies/a.mov", false), key_of("old", true), key_of("empty", true), key_of("missing", true)]
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage 2 items\n")
+        assert recover_batch(home, dev, "clean", keys)? == 1
+        assert probe(home, dev, VAULT, .Dir) is .Missing
+        std.sys.Stdio.CaptureControl.feed_text("stage 3 items\n")
+        assert recover_batch(home, dev, "clean", keys)? == 0
+        assert probe(home, dev, "Movies/a.mov", .File) is .Missing && probe(home, dev, "old", .Dir) is .Missing && probe(home, dev, "empty", .Dir) is .Missing
+        assert std.sys.Fs.read_text("$home/Movies/keep.mov")? == "keep"
+        let ids: Vec<str> = []
+        for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries { ids.push(entry.name.clone()) }
+        assert ids.len() == 3
+        std.sys.Stdio.CaptureControl.feed_text("undo 3 items\n")
+        assert recover_batch(home, dev, "undo", ids)? == 0
+        let back = std.sys.Fs.lstat("$home/Movies/a.mov")?
+        assert back.inode == ino && (back.mode & 0o777) == 0o666 && std.sys.Fs.read_text("$home/Movies/a.mov")? == "film"
+        assert std.sys.Fs.read_link("$home/old/link")? == "/nowhere" && probe(home, dev, "old/.git/objects", .Dir) is .Present
+        assert probe(home, dev, "empty", .Dir) is .Present
+    }
+}
+
+test "an approval covers only the contents that were reviewed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-approved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.write_text("$home/a.txt", "one")?
+        let key = key_of("a.txt", false)
+        let review = Gate { apply: false, quiet: true }
+        assert recover_item(home, dev, "clean", key, true, mut review) == 0 && review.digest.len() == 64
+        std.sys.write_text("$home/a.txt", "two!")?
+        let gate = Gate { apply: true, quiet: true, approved: review.digest.clone() }
+        assert recover_item(home, dev, "clean", key, true, mut gate) == 1 && gate.reason.contains("Changed after review")
+        assert std.sys.Fs.read_text("$home/a.txt")? == "two!" && probe(home, dev, VAULT, .Dir) is .Missing
+        // Files linked elsewhere, links and a key of the wrong type are refused.
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$home/a.txt"), std.path.OsPath.from_str("$home/b.txt"))?
+        std.sys.Fs.symlink("a.txt", "$home/c.txt")?
+        for (rel, folder) in [("a.txt", false), ("c.txt", false), ("a.txt", true)] {
+            assert recover_command(home, dev, "clean", key_of(rel, folder), false) == 1
+        }
+    }
+}
+
+test "developer caches need their exact layout and keep signed-in Playwright profiles" {
+    for name in ["chromium-1243", "chromium_headless_shell-1260", "webkit-2405", ".links"] { assert dev_entry("playwright", "", name, 0, true) }
+    for name in ["mcp-chrome-1234567", "mcp-chrome", "chromium", "daemon", "chromium-"] { assert !dev_entry("playwright", "", name, 0, true) }
+    assert dev_entry("npx", "", "01332fa06f631f5c", 0, true) && !dev_entry("npx", "", "projects", 0, true)
+    assert dev_entry("cargo.sources", "", "index.crates.io-1949cf8c6b5b557f", 0, true) && !dev_entry("cargo.sources", "", "my-crate", 0, true)
+    assert dev_entry("xcode.devices", "", "iPhone18,1 27.3 (24C5049f)", 0, true) && !dev_entry("xcode.devices", "", "Notes", 0, true)
+    assert dev_entry("xcode.derived", "", "My-App-abcdefghijklmnopqrstuvwxyzab", 0, true) && dev_entry("xcode.derived", "", "ModuleCache.noindex", 0, true)
+    for name in ["My-App", "App-ABCDEFGHIJKLMNOPQRSTUVWXYZAB", "Archives"] { assert !dev_entry("xcode.derived", "", name, 0, true) }
+    assert dev_entry("uv", "sdists-v9", ".git", 1, false) && dev_entry("xcode.derived", "A", ".git", 4, true) && !dev_entry("playwright", "A", ".git", 1, false)
+    assert dev_entry("yarn", "", "v6", 0, true) && !dev_entry("yarn", "", "vendor", 0, true)
+    assert dev_entry("golangci", "0a", "0a${std.text.repeat("0", 62)}-d", 1, false) && !dev_entry("golangci", "0b", "0a${std.text.repeat("0", 62)}-d", 1, false)
+    for cache in DEV_CACHES {
+        assert cache_for(cache.key) is .Some(_) && !dev_entry(cache.key, "x", ".git", 2, true)
+        let open = cache.key == "homebrew" || cache.key == "uv" || cache.key == "bun.packages" || cache.key == "gradle"
+        assert dev_entry(cache.key, "", "Personal", 0, true) == open
+        assert operation_cache("1798086659027470000-${cache.key}") is .Some(_)
+    }
+    assert busy("golangci", "/opt/homebrew/bin/golangci-lint") && busy("npx", "/usr/local/bin/node") && !busy("npx", "/usr/bin/nodeinfo")
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-dev-caches")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.make_dir_all("$home/Library/Caches/ms-playwright/chromium-1/App.app")?
+        std.sys.write_text("$home/Library/Caches/ms-playwright/chromium-1/App.app/x", "browser")?
+        std.sys.Fs.symlink("x", "$home/Library/Caches/ms-playwright/chromium-1/App.app/y")?
+        assert recover_command(home, dev, "clean", "playwright", false) == 0
+        std.sys.Fs.make_dir_all("$home/Library/Caches/ms-playwright/mcp-chrome-9f/Default")?
+        assert recover_command(home, dev, "clean", "playwright", false) == 1
+        std.sys.Fs.make_dir_all("$home/.cache/uv/archive-v0")?
+        std.sys.write_text("$home/.cache/uv/archive-v0/x", "wheel")?
+        assert recover_command(home, dev, "clean", "uv", false) == 1
+        std.sys.write_text("$home/.cache/uv/CACHEDIR.TAG", "tag")?
+        std.sys.write_text("$home/.cache/uv/a.lock", "")?
+        assert capture("/bin/chmod", ["666", "$home/.cache/uv/a.lock"]) is .Some(_)
+        assert recover_command(home, dev, "clean", "uv", false) == 0
+        assert capture("/bin/chmod", ["666", "$home/.cache/uv/archive-v0/x"]) is .Some(_)
+        assert recover_command(home, dev, "clean", "uv", false) == 1
+    }
+}
+
+test "browser keys name only cache folders and accept only cache files" {
+    let .Some(item) = web_item(0, 0, "Profile 12", "Code Cache") else { assert false; return }
+    assert original("/h", item) == "/h/Library/Caches/Google/Chrome/Profile 12/Code Cache"
+    assert cache_for(item.key) is .Some(_) && operation_cache("1798086659027470000-${item.key}") is .Some(_)
+    for (profile, leaf) in [("Default", "Cookies"), ("Default", "Service Worker"), ("Default", "IndexedDB"), ("../x", "Cache"), ("Profile x", "Cache"), ("", "History"), ("Default", "")] {
+        assert web_item(0, 1, profile, leaf) is .None
+        let code = std.enc.base64_str(std.bytes.of_str("$profile/$leaf"), .UrlNoPad)
+        assert cache_for("web.chrome.1.$code") is .None
+    }
+    for bad in ["web.chrome", "web.safari.0.L0NhY2hl", "web.chrome.2.L0NhY2hl", "web.chrome.0.Q2FjaGU", "web.firefox.0.L2NhY2hlMg"] { assert cache_for(bad) is .None }
+    let key = item.key.clone()
+    assert web_entry(key, "", "js", 0, true) && !web_entry(key, "", "Default", 0, true) && !web_entry(key, "js", "deeper", 1, true)
+    for name in ["0003609e9e2a741e_0", "0003609e9e2a741e_s", "index", "the-real-index", "data_1", "f_00a1b2"] { assert web_entry(key, "js", name, 1, false) }
+    for name in ["Cookies", "Login Data", "History", "data_9", "0003609e9e2a741e", "notes.txt", "f_00a1bz"] { assert !web_entry(key, "js", name, 1, false) }
+    let .Some(fox) = web_item(WEB_BROWSERS.len() - 1, 0, "ab12cd34.default-release", "cache2") else { assert false; return }
+    assert web_entry(fox.key, "", "entries", 0, true) && web_entry(fox.key, "entries", std.text.repeat("A", 40), 1, false)
+    assert !web_entry(fox.key, "", "cookies.sqlite", 0, false)
+}
+
+test "an open browser blocks its caches from either of its folders" {
+    let .Some(item) = web_item(8, 0, "Default", "Cache") else { assert false; return }
+    let path = original("/h", item)
+    assert check_web("/h", item.key, path, true, .Some("p1\ncHelium\nf9\nn/h/Library/Application Support/net.imput.helium/Default/History\n")).contains("Helium is running")
+    assert check_web("/h", item.key, path, true, .Some("p1\ncother\nf9\nn/h/Library/Caches/net.imput.helium2/x\n")).is_empty()
+    assert check_web("/h", item.key, path, true, .None).contains("Cannot check")
+    assert check_web("/h", item.key, "/h/other", true, .Some("")).contains("Unexpected")
+    assert check_web("/h", item.key, "/h/$VAULT/1798086659027470000-${item.key}/payload", false, .None).is_empty()
+}
+
+test "browser discovery finds profiles and never lists personal data" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live,
+              QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-browsers")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        for rel in ["Caches/Google/Chrome/Default/Cache/Cache_Data", "Caches/Google/Chrome/Profile 1/Code Cache/js",
+                    "Application Support/Google/Chrome/Default/GPUCache", "Application Support/Google/Chrome/Default/IndexedDB", "Caches/Google/Chrome/Backup/Cache"] {
+            std.sys.Fs.make_dir_all("$home/Library/$rel")?
+            std.sys.write_text("$home/Library/$rel/index", "data")?
+        }
+        std.sys.write_text("$home/Library/Application Support/Google/Chrome/Default/Cookies", "secret")?
+        let groups = web_groups(home, dev, Screen {}, .Some(""))
+        assert groups.len() == 1 && groups[0].keys.len() == 3 && groups[0].profiles == 2 && groups[0].reason.is_empty() && web_status(groups) == 0
+        let json = web_json(groups)
+        assert json.contains("\"browser\":\"Chrome\"")
+        let _ = std.json.Value.parse(json)?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage 3 items\n")
+        assert recover_batch(home, dev, "clean", groups[0].keys)? == 0
+        assert probe(home, dev, "Library/Caches/Google/Chrome/Default/Cache", .Dir) is .Missing
+        assert std.sys.Fs.read_text("$home/Library/Application Support/Google/Chrome/Default/Cookies")? == "secret"
+        assert probe(home, dev, "Library/Application Support/Google/Chrome/Default/IndexedDB/index", .File) is .Present
+    }
+}
+
+test "bundle links may not leave the app" {
+    for (link, depth) in [("A", 3u64), ("../MacOS/tool", 2), ("Versions/Current/X", 3), ("../../Frameworks/x", 3)] { assert link_stays(link, depth) }
+    for (link, depth) in [("/etc", 3u64), ("../x", 1), ("../../x", 2), ("a/../../../x", 2), ("", 3)] { assert !link_stays(link, depth) }
+}
+
+test "marks follow the space bar and keep only outer folders" {
+    let data = Snapshot { done: true, rows: [Row { path: "/h/old", name: "old", folder: true, bytes: 5 }, Row { path: "", name: "Links", measured: true }] }
+    let view = View {}
+    assert step(mut view, press(' '), data) is .Mark(path) && path == "/h/old"
+    assert step(mut view, press('d'), data) is .Stage
+    let _ = step(mut view, press('j'), data)
+    assert step(mut view, press(' '), data) is .Stay
+    let marks: Map<str, Mark> = Map.new()
+    marks.insert("/h/old", Mark { folder: true })
+    marks.insert("/h/old/a.txt", Mark {})
+    marks.insert("/h/b.txt", Mark {})
+    assert marked_keys("/h", marks) == [key_of("b.txt", false), key_of("old", true)]
+}

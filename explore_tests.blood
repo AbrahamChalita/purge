@@ -156,11 +156,11 @@ test "hostile names cannot break the terminal or JSON" {
     assert field.as_str() == .Some(name)
     assert !level_text("/x", "/home", data, Screen {}).contains("\u{1b}")
     let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Mono }, 80, 24)
-    paint_level(mut screen, "/x", "/home", data, View {}, "", 1)
+    paint_level(mut screen, "/x", "/home", data, View {}, Map.new(), "", 1)
     assert terminal.cell_text(screen.grid, 1, 5) == "›" && screen.present(1) > 0
     for dims in [(28u16, 10u16), (20u16, 5u16), (200u16, 60u16)] {
         screen.fit(dims.0, dims.1)
-        paint_level(mut screen, "/x", "/home", data, View { typing: true, filter: "zz" }, "note", 2)
+        paint_level(mut screen, "/x", "/home", data, View { typing: true, filter: "zz" }, Map.new(), "note", 2)
         assert screen.present(2) > 0
     }
 }

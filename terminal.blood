@@ -33,6 +33,9 @@ priv fn title(ui: Screen, section: str) -> str {
     "\n  $brand  /  $caption$gap$note\n\n"
 }
 
+// For lists that can lead to a move.
+priv fn heading(ui: Screen, section: str) -> str { "\n  ${ink(ui, "1;91", "◆ Purge")}  /  ${ink(ui, "1", section)}\n\n" }
+
 // Replace one line without taking over the terminal or hiding its cursor.
 priv fn show_status(ui: Screen, text: str) needs { std.sys.Stdio } {
     if !ui.live { return }

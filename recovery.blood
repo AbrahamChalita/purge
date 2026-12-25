@@ -101,6 +101,7 @@ priv fn busy(key: str, processes: str) -> bool {
         if key == "node-gyp" && (name == "make" || name == "ninja" || name.starts_with("clang")) { return true }
         if key == "modules" && (name.starts_with("xcode") || name.starts_with("swift") ||
             name.starts_with("clang") || name.contains("sourcekit") || name == "xcbuildservice") { return true }
+        if dev_busy(key, name) { return true }
         if key == "pip" && (name.starts_with("pip") || name.starts_with("python")) { return true }
     }
     false
@@ -135,6 +136,32 @@ priv fn require_idle(key: str) needs { Tools } fails { Refusal } {
     if !Tools.idle(key) { fail Refusal.Blocked("Possible active $key tools or process check unavailable. Review again.") }
 }
 
+// One review and its approval. A batch reviews every item quietly, asks once,
+// then passes each digest back: a folder that changed in between is refused.
+priv struct Gate {
+    apply: bool,
+    quiet: bool = false,
+    approved: str = "",
+    digest: str = "",
+    bytes: u64 = 0,
+    reason: str = "",
+}
+
+priv fn say(gate: Gate, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !gate.quiet { std.sys.Stdio.write_out(text)? }
+}
+
+priv fn allow(phrase: str, mut gate: Gate, plan: Plan) -> bool needs { std.sys.Stdio } fails { Refusal, std.sys.IoError } {
+    gate.digest = plan.digest.clone()
+    gate.bytes = plan.allocated
+    if !gate.approved.is_empty() {
+        if gate.approved != plan.digest { fail Refusal.Blocked("Changed after review. Start over.") }
+        return true
+    }
+    if gate.quiet { return false }
+    confirm(phrase, gate.apply)?
+}
+
 priv fn confirm(phrase: str, apply: bool) -> bool needs { std.sys.Stdio } fails { Refusal, std.sys.IoError } {
     if !apply {
         std.sys.Stdio.write_out("  Preview only. Add --apply for a new review and confirmation.\n\n")?
@@ -151,8 +178,13 @@ priv fn confirm(phrase: str, apply: bool) -> bool needs { std.sys.Stdio } fails 
 
 priv fn verify_location(parent: std.os.DirFd, name: str, dir: std.os.DirFd, user: Account)
     needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    verify_item(parent, name, dir, "", user)?
+}
+
+priv fn verify_item(parent: std.os.DirFd, name: str, dir: std.os.DirFd, key: str, user: Account)
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
     let actual = parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
-    check_node(actual, user, .Dir)?
+    check_root(actual, user, key)?
     if std.sys.stat_ino(actual) != std.sys.stat_ino(dir.borrow().fstat()?) { fail Refusal.Blocked("Parent or cache replaced.") }
 }
 
@@ -234,7 +266,7 @@ priv fn verify_route(route: Route, src: std.os.DirFd, name: str, dst: std.os.Dir
 
 priv fn recheck(src: std.os.DirFd, name: str, cache: Cache, user: Account, plan: Plan)
     needs { std.os.Libc } fails { std.os.Errno, Refusal } {
-    let fresh = child_dir(src, name, user, false)?
+    let fresh = open_item(src, name, cache.key, user)?
     defer std.os.DirFd.close_quiet(move fresh)
     let now = snapshot_cache(fresh, cache.key, user)?
     if now.digest != plan.digest || now.changed != plan.changed || now.inode != plan.inode {
@@ -261,28 +293,28 @@ priv fn transfer(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirFd, 
         fail Refusal.Blocked("Pinned source changed.")
     }
     move_once(src, name, dst, dest, pinned_stat)?
-    verify_location(dst, dest, pinned, user)?
+    verify_item(dst, dest, pinned, cache.key, user)?
     dst.sync()?
     src.sync()?
-    let arrived = child_dir(dst, dest, user, false)?
+    let arrived = open_item(dst, dest, cache.key, user)?
     defer std.os.DirFd.close_quiet(move arrived)
     if snapshot_cache(arrived, cache.key, user)?.digest != plan.digest || node_at(src, name)? is .Some(_) {
         fail Refusal.Blocked("The move occurred but verification failed. Inspect both locations.")
     }
     verify_route(route, src, name, dst, dest, op, cache, user, plan)?
-    verify_location(dst, dest, pinned, user)?
+    verify_item(dst, dest, pinned, cache.key, user)?
     if bundle_key(cache.key) && !Tools.sealed(cache.key, endpoint_path(route, cache, dest)) {
         fail Refusal.Blocked("Moved bundle signature could not be verified.")
     }
 }
 
 priv fn review_move(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, op: std.os.DirFd,
-                    user: Account, plan: Plan, cache: Cache, marker: str)
+                    user: Account, plan: Plan, cache: Cache, marker: str, gate: Gate)
     needs { MoveSys, std.os.Libc, Tools, std.sys.Stdio } fails { Refusal, std.os.Errno, std.sys.IoError } {
-    let pin = child_dir(src, name, user, false)?
+    let pin = open_item(src, name, cache.key, user)?
     defer std.os.DirFd.close_quiet(move pin)
     require_idle(cache.key)?
-    std.sys.Stdio.write_out("  Rechecking the tree and verifying the move…\n")?
+    say(gate, "  Rechecking the tree and verifying the move…\n")?
     try {
         transfer(route, src, name, dst, dest, pin, op, cache, user, plan)?
         make_private(op, marker)?
@@ -292,13 +324,13 @@ priv fn review_move(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirF
     }
 }
 
-priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account, cache: Cache, apply: bool)
+priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account, cache: Cache, mut gate: Gate)
     needs { std.os.Libc, MoveSys, Tools, std.sys.Stdio, std.sys.Clock } fails { Refusal, std.os.Errno, std.sys.IoError } {
     let id = "${std.sys.Clock.wall().ns}-${cache.key}"
     if operation_cache(id) is .None { fail Refusal.Blocked("Invalid operation time.") }
     let label = original("~", cache)
     let leaf = payload(cache.key)
-    std.sys.Stdio.write_out("\n  ◆ Purge  /  Stage ${key_label(cache.key)}\n\n  Inspecting $label…\n")?
+    say(gate, "\n  ◆ Purge  /  Stage ${key_label(cache.key)}\n\n  Inspecting $label…\n")?
     writable(parent, cache.parent)?
     if node_at(home, VAULT)? is .None { writable(home, "your home directory")? }
     else {
@@ -306,7 +338,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
         defer std.os.DirFd.close_quiet(move vault)
         writable(vault, VAULT)?
     }
-    let source = child_dir(parent, cache.leaf, user, false)?
+    let source = open_item(parent, cache.leaf, cache.key, user)?
     defer std.os.DirFd.close_quiet(move source)
     let plan = snapshot_cache(source, cache.key, user)?
     let age = std.sys.Clock.wall().ns - plan.newest
@@ -319,17 +351,20 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     if !block.is_empty() { fail Refusal.Blocked(block) }
     let warning = if bundle_key(cache.key) { "Moves only the signed app. Keep personal data, settings and services. Prefer a vendor uninstaller if available." }
         else if project_key(cache.key) { project_note(cache.key) }
+        else if item_key(cache.key) { item_note(cache.key) }
+        else if web_key(cache.key) { "Moves one cache folder. Sign-ins, history and site data stay in place." }
+        else if dev_index(cache.key) is .Some(i) { DEV_CACHES[i].note.clone() }
         else if orphan_key(cache.key) { "Last change: ${if age / DAY_NS == 1 { "1 day" } else { "${age / DAY_NS} days" }} ago. Moves only this folder. Profiles, settings and other data stay in place." }
         else if cache.parent == "Library/Logs" || cache.key == "npm.logs" { "Moves the entire log folder. Keep any logs needed for troubleshooting." }
         else { "Moves the entire cache. Builds may take longer or need downloads." }
-    std.sys.Stdio.write_out("  → ~/$VAULT/$id/$leaf\n  ${plan.files} files · ${size(plan.allocated)} allocated\n\n  $warning\n  Staging frees no space. Close tools using this directory first.\n")?
+    say(gate, "  → ~/$VAULT/$id/$leaf\n  ${plan.files} files · ${size(plan.allocated)} allocated\n\n  $warning\n  Staging frees no space. Close tools using this directory first.\n")?
     if bundle_key(cache.key) && product_key(cache.key) is .Some(p) {
-        std.sys.Stdio.write_out("  Verified ${p.id} · Developer ID team ${p.team}\n")?
+        say(gate, "  Verified ${p.id} · Developer ID team ${p.team}\n")?
     } else if generic_key(cache.key) && Tools.identity(original(path, cache)) is .Some(identity) {
-        std.sys.Stdio.write_out("  Verified ${identity.id} · Developer ID team ${identity.team}\n")?
+        say(gate, "  Verified ${identity.id} · Developer ID team ${identity.team}\n")?
     }
-    if apply { require_idle(cache.key)? }
-    if !confirm("stage ${key_label(cache.key)}", apply)? { return }
+    if gate.apply || gate.quiet { require_idle(cache.key)? }
+    if !allow("stage ${key_label(cache.key)}", mut gate, plan)? { return }
     require_idle(cache.key)?
     let current = cache_parent(home, cache, user)?
     defer std.os.DirFd.close_quiet(move current)
@@ -345,13 +380,13 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     if read_record(op, user)? != record { fail Refusal.Blocked("Could not verify recovery record.") }
     verify_location(home, VAULT, base, user)?
     verify_location(base, id, op, user)?
-    verify_location(parent, cache.leaf, source, user)?
+    verify_item(parent, cache.leaf, source, cache.key, user)?
     let route = Route { home: path.clone(), id: id.clone(), parent: parent_ino }
-    review_move(route, parent, cache.leaf, op, leaf, op, user, plan, cache, "staged")?
-    std.sys.Stdio.write_out("  Staged and verified. ID: $id\n  Run purge-mac undo to restore or purge-mac trash after testing.\n\n")?
+    review_move(route, parent, cache.leaf, op, leaf, op, user, plan, cache, "staged", gate)?
+    say(gate, "  Staged and verified. ID: $id\n  Run purge-mac undo to restore or purge-mac trash after testing.\n\n")?
 }
 
-priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account, cache: Cache, id: str, undo: bool, apply: bool, picked: bool)
+priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account, cache: Cache, id: str, undo: bool, mut gate: Gate, picked: bool)
     needs { std.os.Libc, MoveSys, Tools, std.sys.Stdio } fails { Refusal, std.os.Errno, std.sys.IoError } {
     let base = child_dir(home, VAULT, user, true)?
     defer std.os.DirFd.close_quiet(move base)
@@ -373,12 +408,12 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     defer std.os.DirFd.close_quiet(move dst)
     let name = if staged { leaf.clone() } else { trash_name.clone() }
     let dest = if undo { cache.leaf.clone() } else { trash_name.clone() }
-    std.sys.Stdio.write_out("\n  ◆ Purge  /  $action $id\n\n  $from\n  → $to\n")?
+    say(gate, "\n  ◆ Purge  /  $action $id\n\n  $from\n  → $to\n")?
     writable(src, from)?
     writable(dst, to)?
     writable(op, "the recovery journal")?
     if node_at(dst, dest)? is .Some(_) { fail Refusal.Blocked("Destination occupied. Nothing will be replaced.") }
-    let source = child_dir(src, name, user, false)?
+    let source = open_item(src, name, cache.key, user)?
     defer std.os.DirFd.close_quiet(move source)
     let plan = snapshot_cache(source, cache.key, user)?
     let parent_ino = std.sys.stat_ino(parent.borrow().fstat()?)
@@ -386,9 +421,9 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     let route = Route { home: path.clone(), id: id.clone(), parent: parent_ino }
     let block = Tools.authorize(cache.key, endpoint_path(route, cache, name), false)
     if !block.is_empty() { fail Refusal.Blocked(block) }
-    std.sys.Stdio.write_out("  ${plan.files} files · ${size(plan.allocated)} allocated\n")?
-    if !undo { std.sys.Stdio.write_out("  Emptying Trash, including automatic emptying, ends recovery.\n")? }
-    if !confirm(if picked || project_key(cache.key) { "$action ${key_label(cache.key)}" } else { "$action $id" }, apply)? { return }
+    say(gate, "  ${plan.files} files · ${size(plan.allocated)} allocated\n")?
+    if !undo { say(gate, "  Emptying Trash, including automatic emptying, ends recovery.\n")? }
+    if !allow(if picked || project_key(cache.key) { "$action ${key_label(cache.key)}" } else { "$action $id" }, mut gate, plan)? { return }
     verify_location(home, VAULT, base, user)?
     verify_location(base, id, op, user)?
     if staged { verify_location(base, id, src, user)? } else { verify_location(home, ".Trash", src, user)? }
@@ -403,12 +438,75 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
         if node_at(op, "sending")? is .None { make_private(op, "sending")? }
     }
     if read_record(op, user)? != record { fail Refusal.Blocked("Receipt changed during review.") }
-    verify_location(src, name, source, user)?
-    review_move(route, src, name, dst, dest, op, user, plan, cache, if undo { "restored" } else { "trashed" })?
-    std.sys.Stdio.write_out("  Verified: $to\n\n")?
+    verify_item(src, name, source, cache.key, user)?
+    review_move(route, src, name, dst, dest, op, user, plan, cache, if undo { "restored" } else { "trashed" }, gate)?
+    say(gate, "  Verified: $to\n\n")?
 }
 
 priv fn recover_command(path: str, dev: u64, cmd: str, arg: str, apply: bool) -> u8
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } {
+    let gate = Gate { apply }
+    recover_item(path, dev, cmd, arg, false, mut gate)
+}
+
+priv fn batch_label(key: str, cmd: str) -> str {
+    let item = if cmd == "clean" { cache_for(key) } else { operation_cache(key) }
+    let .Some(cache) = item else { return key.clone() }
+    original("~", cache)
+}
+
+// Review everything, ask once, then move only what was reviewed.
+priv fn recover_batch(path: str, dev: u64, cmd: str, keys: Vec<str>) -> u8
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if keys.is_empty() { return 0 }
+    if keys.len() == 1 && !item_key(keys[0]) && !web_key(keys[0]) {
+        let gate = Gate { apply: true }
+        return recover_item(path, dev, cmd, keys[0], cmd != "clean", mut gate)
+    }
+    let verb = if cmd == "clean" { "stage" } else { cmd.clone() }
+    let ready: Vec<(str, str)> = []
+    let total: u64 = 0
+    std.sys.Stdio.write_out("\n  ◆ Purge  /  Review ${keys.len()} item${if keys.len() == 1 { "" } else { "s" }} to $verb\n\n")?
+    for key in keys {
+        let gate = Gate { apply: false, quiet: true }
+        if recover_item(path, dev, cmd, key, true, mut gate) == 0 && !gate.digest.is_empty() {
+            total = total.saturating_add(gate.bytes)
+            std.sys.Stdio.write_out("  ✓ ${pad(size(gate.bytes), 10)}  ${batch_label(key, cmd)}\n")?
+            ready.push((key.clone(), gate.digest.clone()))
+        } else { std.sys.Stdio.write_out("  · Kept        ${batch_label(key, cmd)}\n               ${gate.reason}\n")? }
+    }
+    if ready.is_empty() { std.sys.Stdio.write_out("\n  Nothing can be moved.\n\n")?; return 1 }
+    let count = "${ready.len()} item${if ready.len() == 1 { "" } else { "s" }}"
+    std.sys.Stdio.write_out("\n  ${size(total)} in $count.\n")?
+    if cmd == "clean" {
+        let note = if item_key(ready[0].0) { item_note(ready[0].0) } else { "Each folder gets its own recovery record." }
+        std.sys.Stdio.write_out("  $note\n  Staging frees no space. Undo restores it. Trash, then emptying Trash, frees it.\n")?
+    } else if cmd == "trash" { std.sys.Stdio.write_out("  Emptying Trash, including automatic emptying, ends recovery.\n")? }
+    try { let _ = confirm("$verb $count", true)? } catch {
+        Refusal.Blocked(reason) => { std.sys.Stdio.eprintln("  Stopped: $reason"); return 1 },
+        _ => ?,
+    }
+    for i in 0..ready.len() {
+        let gate = Gate { apply: true, quiet: true, approved: ready[i].1.clone() }
+        // Stop at the first problem: it can mean that something else is changing these files.
+        if recover_item(path, dev, cmd, ready[i].0, true, mut gate) != 0 {
+            std.sys.Stdio.eprintln("  Stopped at ${batch_label(ready[i].0, cmd)}: ${gate.reason}")
+            std.sys.Stdio.write_out("  $i of ${ready.len()} moved. Run purge-mac history to review.\n\n")?
+            return 1
+        }
+    }
+    let done = if cmd == "clean" { "Staged and verified $count. Undo with purge-mac undo." }
+        else if cmd == "undo" { "Restored and verified $count." } else { "Moved $count to Trash and verified." }
+    std.sys.Stdio.write_out("  $done\n\n")?
+    0
+}
+
+priv fn stop(text: str, mut gate: Gate) needs { std.sys.Stdio } {
+    gate.reason = text.clone()
+    if !gate.quiet { std.sys.Stdio.eprintln("  $text") }
+}
+
+priv fn recover_item(path: str, dev: u64, cmd: str, arg: str, picked: bool, mut gate: Gate) -> u8
     needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } {
     try {
         let home = open_root(path, "", dev)?
@@ -418,23 +516,20 @@ priv fn recover_command(path: str, dev: u64, cmd: str, arg: str, apply: bool) ->
             std.sys.Stdio.write_out(history(home, user)?)?
             return 0
         }
-        let picked = arg.is_empty() && (cmd == "undo" || cmd == "trash")
-        let choice = if picked { pick_record(home, user, cmd)? } else { arg.clone() }
-        if picked && choice.is_empty() { return 0 }
-        let selected = if cmd == "clean" { cache_for(choice) } else { operation_cache(choice) }
+        let selected = if cmd == "clean" { cache_for(arg) } else { operation_cache(arg) }
         let .Some(cache) = selected else { return 2 }
         let parent = cache_parent(home, cache, user)?
         defer std.os.DirFd.close_quiet(move parent)
-        if cmd == "clean" { stage(path, home, parent, user, cache, apply)? }
-        else { recover(path, home, parent, user, cache, choice, cmd == "undo", apply, picked)? }
+        if cmd == "clean" { stage(path, home, parent, user, cache, mut gate)? }
+        else { recover(path, home, parent, user, cache, arg, cmd == "undo", mut gate, picked)? }
         0u8
     } catch {
-        Refusal.Blocked(reason) => { std.sys.Stdio.eprintln("  Stopped: $reason"); 1u8 },
+        Refusal.Blocked(reason) => { stop(if gate.quiet { reason.clone() } else { "Stopped: $reason" }, mut gate); 1u8 },
         std.os.Errno { code } => {
             let explanation = fs_reason(code)
-            std.sys.Stdio.eprintln("  $explanation (errno $code). Inspect both paths and purge-mac history before retrying.")
+            stop("$explanation (errno $code). Inspect both paths and purge-mac history before retrying.", mut gate)
             1u8
         },
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("  Terminal error. Check purge-mac history."); 1u8 },
+        std.sys.IoError { .. } => { stop("Terminal error. Check purge-mac history.", mut gate); 1u8 },
     }
 }

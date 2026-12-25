@@ -30,7 +30,7 @@ priv fn stage_test(home: str, dev: u64) -> str
 }
 
 test "recovery commands reject paths, wildcards, other catalogs and ambiguous IDs" {
-    for value in ["*", "go/..", "GO", "pip/cache", ".npm", "xcode", "chrome", "homebrew", ""] {
+    for value in ["*", "go/..", "GO", "pip/cache", ".npm", "xcode", "chrome", "brew", "web", "item", ""] {
         assert cache_for(value) is .None
     }
     for value in ["../tmp", "123-go", "0000000000000000000-go/..", "0000000000000000000-go-a", "0000000000000000000-xcode"] {

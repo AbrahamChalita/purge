@@ -11,6 +11,9 @@ priv fn cache_for(key: str) -> Option<Cache> {
     if generic_key(key) { return generic_cache_for(key) }
     if orphan_key(key) { return orphan_cache(key) }
     if project_key(key) { return project_cache(key) }
+    if item_key(key) { return item_cache(key) }
+    if web_key(key) { return web_cache(key) }
+    if dev_index(key) is .Some(_) { return dev_cache(key) }
     match key {
         "go" => .Some(Cache { key: "go", parent: "Library/Caches", leaf: "go-build" }),
         "npm" => .Some(Cache { key: "npm", parent: ".npm", leaf: "_cacache" }),
@@ -46,7 +49,7 @@ priv fn move_once(src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, ex
             // Compare the final entry to the pinned directory immediately before
             // rename; the caller verifies the inode again after the syscall.
             let entry = std.sys.stat_meta(src.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
-            if entry.kind != .Dir || entry != expected { fail Refusal.Blocked("Move source changed.") }
+            if (entry.kind != .Dir && entry.kind != .File) || entry != expected { fail Refusal.Blocked("Move source changed.") }
             let _ = MoveSys.rename_exclusive(src.raw_fd(), a, dst.raw_fd(), b, std.os.RENAME_EXCL | 0x10u32 | 0x20u32)?
         } catch { std.Malformed { .. } => fail Refusal.Blocked("Invalid move name."), _ => ? }
     }
@@ -56,11 +59,13 @@ priv fn move_once(src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, ex
 priv struct Account { uid: u32, dev: u64, home: u64 }
 
 priv fn check_node(st: std.sys.CStat, user: Account, kind: std.sys.FileKind) fails { Refusal } {
-    check_entry(st, user, kind, false)?
+    check_entry(st, user, kind, false, false)?
 }
 
-// shared defers the hard link check to the end of the tree.
-priv fn check_entry(st: std.sys.CStat, user: Account, kind: std.sys.FileKind, shared: bool) fails { Refusal } {
+// shared defers the hard link check to the end of the tree. loose accepts
+// group or world write bits on files the person picked: they move into a
+// private folder, so the bits stop mattering.
+priv fn check_entry(st: std.sys.CStat, user: Account, kind: std.sys.FileKind, shared: bool, loose: bool) fails { Refusal } {
     let m = std.sys.stat_meta(st)
     if std.sys.stat_uid(st) != user.uid {
         fail Refusal.Blocked("An entry belongs to another account. Use Finder or the vendor uninstaller for admin-owned apps. Do not use sudo.")
@@ -68,7 +73,7 @@ priv fn check_entry(st: std.sys.CStat, user: Account, kind: std.sys.FileKind, sh
     if m.kind != kind || m.dev != user.dev || m.inode == 0 {
         fail Refusal.Blocked("Unexpected volume, link or file type.")
     }
-    if (m.mode & 0o022) != 0 || (m.mode & 0o6000) != 0 {
+    if (!loose && (m.mode & 0o022) != 0) || (m.mode & 0o6000) != 0 {
         fail Refusal.Blocked("Group/world writable or privileged entry.")
     }
     if kind == .File && !shared && std.sys.stat_nlink(st) != 1 { fail Refusal.Blocked("Hard-linked file.") }
@@ -94,6 +99,24 @@ priv fn child_dir(dir: std.os.DirFd, name: str, user: Account, private_dir: bool
     move child
 }
 
+// Open and check the selected item itself. A file needs a descriptor too, so
+// that later steps can compare it with what they find at each path.
+priv fn open_item(dir: std.os.DirFd, name: str, key: str, user: Account) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    if !item_key(key) { return child_dir(dir, name, user, false)? }
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") { fail Refusal.Blocked("Invalid component.") }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let item = if file_item(key) { std.os.DirFd.from_raw(std.os.into_raw(dir.open_at_bytes(name, flags, 0)?)) }
+        else { dir.open_dir_at_nofollow(name)? }
+    errdefer std.os.DirFd.close_quiet(move item)
+    check_root(item.borrow().fstat()?, user, key)?
+    move item
+}
+
+priv fn check_root(st: std.sys.CStat, user: Account, key: str) fails { Refusal } {
+    check_entry(st, user, if file_item(key) { .File } else { .Dir }, false, item_key(key))?
+}
+
 priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.DirFd
     needs { std.os.Libc } fails { std.os.Errno, Refusal } {
     if cache.parent == "/Applications" && (cache.key.starts_with("app.") || cache.key.starts_with(GENERIC_GLOBAL)) {
@@ -105,7 +128,8 @@ priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.
         }
         return move apps
     }
-    if project_key(cache.key) {
+    if walked_key(cache.key) {
+        if cache.parent.is_empty() { return home.open_dir_at_nofollow(".")? }
         let parts = cache.parent.split("/")
         let dir = child_dir(home, parts[0], user, false)?
         errdefer std.os.DirFd.close_quiet(move dir)
@@ -170,6 +194,10 @@ priv fn names_in(dir: std.os.DirFd, mut buffer: std.bytes.Bytes) -> Vec<str>
 
 priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
     if orphan_key(key) { return orphan_entry(name, folder) }
+    // The person chose this item, so its contents need no known layout.
+    if item_key(key) { return true }
+    if web_key(key) { return web_entry(key, section, name, depth, folder) }
+    if dev_index(key) is .Some(_) { return dev_entry(key, section, name, depth, folder) }
     // A repository inside generated files can hold work that exists nowhere else.
     if project_key(key) { return std.text.ascii_lower_str(name) != ".git" }
     if key == "bun" { return depth == 0 && !folder && bun_output(name) }
@@ -210,6 +238,17 @@ priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool)
         std.text.is_ascii(name) && std.enc.is_lower_hex(name[0..56])
 }
 
+// A relative link inside a sealed bundle may not climb above Contents.
+priv fn link_stays(link: str, depth: u64) -> bool {
+    if link.is_empty() || link.starts_with("/") || !printable(link) { return false }
+    let level = depth
+    for part in link.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { if level <= 1 { return false }; level -= 1 } else { level += 1 }
+    }
+    true
+}
+
 priv struct TreeCheck {
     files: u64 = 0,
     allocated: u64 = 0,
@@ -228,6 +267,9 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
     if key == "node-gyp" && depth == 1 && (!names.contains("installVersion") || !names.contains("include")) {
         fail Refusal.Blocked("Missing node-gyp installation marker or include directory.")
     }
+    if depth == 0 && dev_index(key) is .Some(i) && !DEV_CACHES[i].marker.is_empty() && !names.contains(DEV_CACHES[i].marker) {
+        fail Refusal.Blocked("Missing ${DEV_CACHES[i].marker}. Not recognized as a cache.")
+    }
     let executable = key == "go" && section != "fuzz" && depth == 2
     if executable && names.len() != 1 { fail Refusal.Blocked("Unexpected Go executable directory.") }
     for name in names {
@@ -236,15 +278,15 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
         let folder = m.kind == .Dir
         // Signed frameworks use relative aliases. Never descend through one.
         // --strict additionally checks the target is sealed within the bundle.
-        if bundle_key(key) && depth >= 3 && m.kind == .Symlink && m.dev == user.dev &&
+        if bundle_key(key) && depth >= 1 && m.kind == .Symlink && m.dev == user.dev &&
             std.sys.stat_uid(st) == user.uid && std.sys.stat_nlink(st) == 1 {
             let buf: [u8; 1024] = [0u8; 1024]
             let n = std.os.readlinkat(dir, name, mut buf)?
             let link = try { std.text.from_utf8_slice(buf[0..n])? } catch {
                 std.Malformed { .. } => fail Refusal.Blocked("Malformed framework link."),
             }
-            if n >= 1024 || !canonical_path("/$link") ||
-                !((name == "Current" && link == "A") || link == "Versions/Current/$name") {
+            let framework = depth >= 3 && canonical_path("/$link") && ((name == "Current" && link == "A") || link == "Versions/Current/$name")
+            if n >= 1024 || !(framework || (generic_key(key) && link_stays(link, depth))) {
                 fail Refusal.Blocked("Unexpected framework link.")
             }
             tree.hash.update("link:$depth:${name.len()}:$name:${m.inode}:${m.changed.ns}:$link;")
@@ -252,7 +294,7 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
         }
         // Package managers link commands and workspaces. The links move with the
         // folder and are never followed, so their targets are not checked.
-        if project_key(key) && m.kind == .Symlink && m.dev == user.dev && std.sys.stat_uid(st) == user.uid &&
+        if linked_tree(key) && m.kind == .Symlink && m.dev == user.dev && std.sys.stat_uid(st) == user.uid &&
             std.sys.stat_nlink(st) == 1 {
             if !cache_entry(key, section, name, depth, false) { fail Refusal.Blocked("Contains a linked repository. Kept in place.") }
             let buf: [u8; 1024] = [0u8; 1024]
@@ -263,15 +305,18 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
             tree.hash.update("link:$depth:${name.len()}:$name:${m.inode}:${m.changed.ns}:$target;")
             continue
         }
-        let shared = project_key(key) && !folder
-        check_entry(st, user, if folder { .Dir } else { .File }, shared)?
+        let shared = linked_tree(key) && !folder
+        // uv creates its lock files writable by everyone.
+        let loose = item_key(key) || (key == "uv" && !folder && name.ends_with(".lock"))
+        check_entry(st, user, if folder { .Dir } else { .File }, shared, loose)?
         if !cache_entry(key, section, name, depth, folder) || (executable && (m.mode & 0o100) == 0) {
             fail Refusal.Blocked("Unrecognized or protected ${key_label(key)} entry: $name. Kept in place.")
         }
         tree.hash.update("$depth:${name.len()}:$name:${m.inode}:${m.mode}:${m.len}:${m.modified.ns}:${m.changed.ns};")
         if m.modified.ns > tree.newest { tree.newest = m.modified.ns }
         if folder {
-            let child = child_dir(dir, name, user, false)?
+            // The entry passed check_entry above. This confirms it is still the same one.
+            let child = if item_key(key) { dir.open_dir_at_nofollow(name)? } else { child_dir(dir, name, user, false)? }
             defer std.os.DirFd.close_quiet(move child)
             if std.sys.stat_meta(child.borrow().fstat()?) != m { fail Refusal.Blocked("Directory replaced during review.") }
             if depth == 0 { fingerprint(child, user, key, name, depth + 1, mut tree)? }
@@ -304,13 +349,17 @@ priv struct Plan {
 priv fn snapshot_cache(dir: std.os.DirFd, key: str, user: Account) -> Plan
     needs { std.os.Libc } fails { Refusal, std.os.Errno } {
     let st = dir.borrow().fstat()?
-    check_node(st, user, .Dir)?
+    check_root(st, user, key)?
     let m = std.sys.stat_meta(st)
     let tree = TreeCheck { newest: m.modified.ns }
     // Renaming changes the root ctime, but not its descendants' metadata.
     tree.hash.update("$key:${user.uid}:${user.dev}:${user.home}:${m.inode}:${m.mode}:${m.modified.ns};")
-    fingerprint(dir, user, key, "", 0, mut tree)?
-    if tree.files == 0 { fail Refusal.Blocked("Directory is empty.") }
+    if file_item(key) {
+        tree.hash.update("${m.len};")
+        tree.files = 1
+        tree.allocated = std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512
+    } else { fingerprint(dir, user, key, "", 0, mut tree)? }
+    if tree.files == 0 && !item_key(key) { fail Refusal.Blocked("Directory is empty.") }
     // A link outside the tree would let another program change the payload.
     for inode in tree.links.keys_view() {
         let seen = tree.links.lookup(inode) ?? (1u64, 0u64)

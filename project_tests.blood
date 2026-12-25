@@ -25,7 +25,7 @@ test "project keys decode only to supported folders inside home" {
     for path in ["/Users/me/node_modules", "/Users/me/code/node_modules/x/node_modules", "/Users/me/Library/a/node_modules",
                  "/Users/me/library/a/node_modules", "/Users/me/.vscode/x/node_modules", "/Users/me/A.app/x/node_modules",
                  "/Users/me/a/../b/node_modules", "/Users/me//a/node_modules", "/Users/me2/a/node_modules", "/tmp/a/target",
-                 "/Users/me/a/dist", "/Users/me/a/Target", "/Users/me/a/.git", "/Users/me/a/.venv"] {
+                 "/Users/me/a/dist", "/Users/me/a/Target", "/Users/me/a/.git", "/Users/me/a/venv"] {
         assert project_key_for("/Users/me", path) is .None
     }
     // Hand-made keys go through the same rules.
@@ -77,6 +77,7 @@ test "open files and working directories mark a project as in use, idle shells d
     assert project_user("p1\nceditor\nf12\nn/h/app/src/main.js\n", dir, "/h/app").is_empty()
     assert project_user("p1\ncesbuild\nftxt\nn/h/app/node_modules/esbuild/bin\n", dir, "/h/app") == "esbuild"
     assert project_user("p1\ncnode\nfcwd\nn/h/app2\nf3\nn/h/app/node_modules2/x\n", dir, "/h/app").is_empty()
+    assert project_user("p1\ncNotificationCenter\nf9\nn/h/app/node_modules/x\n", dir, "/h/app").is_empty()
     // Only the visible prefix of a non-ASCII path is comparable, so match broadly.
     assert project_user("p1\ncnode\nfcwd\nn/h/Caf\\xc3\\xa9\n", "/h/Café/target", "/h/Café") == "node"
     let .Some(key) = project_key_for("/h", "/h/app/node_modules") else { assert false; return }

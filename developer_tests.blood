@@ -44,7 +44,8 @@ test "developer target rules reject package stores, incomplete names, personal f
     assert busy("pnpm", "/usr/local/bin/node")
     assert busy("node-gyp", "/usr/bin/clang++")
     assert !busy("bun", "/usr/local/bin/bundle")
-    assert cleanup_hint("Library/Caches/ms-playwright").contains("Review only")
+    assert cleanup_hint("Library/Caches/ms-playwright").contains("clean playwright")
+    assert cleanup_hint("Library/Caches/com.apple.Safari").contains("Review only")
     assert cleanup_hint("Library/Caches/pnpm/v11").contains("clean pnpm")
 }
 
@@ -97,7 +98,7 @@ test "developer cache round trips leave sibling lockfiles, packages and tool con
     }
 }
 
-test "developer scan has distinct roots and handles the extra read-only caches" {
+test "developer scan has distinct roots and measures each one once" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purge-all-roots")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -111,8 +112,7 @@ test "developer scan has distinct roots and handles the extra read-only caches" 
         assert scan_status(rows) == 0
         for row in rows { assert row.files == 1 && row.logical == 1 }
         assert render(rows, Screen {}).contains("Playwright ")
-        assert scan_json(rows).contains("\"total_files\":14")
-        assert cache_for("playwright") is .None && cache_for("uv") is .None && cache_for("npx") is .None
+        assert scan_json(rows).contains("\"total_files\":${ROOTS.len()}")
     }
 }
 

@@ -13,7 +13,7 @@ priv struct ProjectKind {
 priv const PROJECT_KEY: str = "project."
 // Keeps the operation ID with Trash's prefix inside a 255-byte file name.
 priv const PROJECT_PATH_MAX: u64 = 156
-priv const PROJECT_KINDS: [ProjectKind; 7] = [
+priv const PROJECT_KINDS: [ProjectKind; 10] = [
     ProjectKind { alias: "node", leaf: "node_modules", manifest: "package.json", rebuild: "Reinstall with your package manager. This can need a download." },
     ProjectKind { alias: "cargo", leaf: "target", manifest: "Cargo.toml", rebuild: "The next cargo build starts from scratch. Built programs move too." },
     ProjectKind { alias: "next", leaf: ".next", manifest: "package.json", rebuild: "The next build or dev server recreates it." },
@@ -21,7 +21,11 @@ priv const PROJECT_KINDS: [ProjectKind; 7] = [
     ProjectKind { alias: "svelte", leaf: ".svelte-kit", manifest: "package.json", rebuild: "The next build or dev server recreates it." },
     ProjectKind { alias: "turbo", leaf: ".turbo", manifest: "package.json", rebuild: "The next turbo run rebuilds its cache." },
     ProjectKind { alias: "parcel", leaf: ".parcel-cache", manifest: "package.json", rebuild: "The next build recreates it." },
+    ProjectKind { alias: "angular", leaf: ".angular", manifest: "angular.json", rebuild: "The next build recreates it." },
+    ProjectKind { alias: "docusaurus", leaf: ".docusaurus", manifest: "package.json", rebuild: "The next build recreates it." },
+    ProjectKind { alias: "venv", leaf: ".venv", manifest: "pyproject.toml", rebuild: "Recreate it with uv, Poetry or PDM. This can need a download." },
 ]
+priv const PYTHON_LOCKS: [str; 3] = ["uv.lock", "poetry.lock", "pdm.lock"]
 priv const LOCKFILES: [str; 6] = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]
 
 priv fn project_key(key: str) -> bool { key.starts_with(PROJECT_KEY) }
@@ -88,6 +92,8 @@ priv fn project_from_path(home: str, value: str) -> Option<str> needs { std.sys.
 
 // Shown and typed in place of the encoded key.
 priv fn key_label(key: str) -> str {
+    if item_cache(key) is .Some(item) { return item.leaf.clone() }
+    if web_index(key) is .Some(i) && web_cache(key) is .Some(item) { return "${WEB_BROWSERS[i].name} ${item.leaf}" }
     if !project_key(key) { return key.clone() }
     let .Some(item) = project_cache(key) else { return key.clone() }
     let parts = item.parent.split("/")
@@ -108,6 +114,11 @@ priv fn project_evidence(home: str, dev: u64, item: Cache) -> str needs { std.sy
     if !(probe(home, dev, "${item.parent}/${rule.manifest}", .File) is .Present) { return "No ${rule.manifest} beside it" }
     if rule.alias == "cargo" && !(probe(home, dev, "${item.parent}/target/CACHEDIR.TAG", .File) is .Present) {
         return "Not marked as a Cargo build folder"
+    }
+    if rule.alias == "venv" {
+        if !(probe(home, dev, "${item.parent}/.venv/pyvenv.cfg", .File) is .Present) { return "Not a Python environment" }
+        for name in PYTHON_LOCKS { if probe(home, dev, "${item.parent}/$name", .File) is .Present { return "" } }
+        return "No Python lockfile · a reinstall could pick other versions"
     }
     if rule.alias != "node" { return "" }
     // Workspaces keep one lockfile above their packages.
@@ -150,6 +161,8 @@ priv fn project_user(open: str, folder: str, project: str) -> str {
             let path = row[1..row.len()]
             let shell = false
             for name in ["zsh", "-zsh", "bash", "-bash", "sh", "fish", "login", "tmux", "purge-mac"] { if command == name { shell = true } }
+            // Notification Center reads text from any app that has sent a notification.
+            if command == "NotificationCenter" { continue }
             if below(path, folder) || (descriptor == "cwd" && !shell && below(path, project)) {
                 return if command.is_empty() || !printable(command) { "A program" } else { command.clone() }
             }
@@ -312,7 +325,7 @@ priv fn projects(home: str, dev: u64, start: str, ui: Screen, json: bool) -> u8
         let blocked = ""
         let small: u64 = 0
         let total: u64 = 0
-        std.sys.Stdio.write_out("${title(ui, "Rebuildable project folders")}")?
+        std.sys.Stdio.write_out(heading(ui, "Rebuildable project folders"))?
         for p in list {
             if done.contains(p.item.key) { continue }
             if p.row.bytes < PROJECT_SMALL { small += 1; continue }
@@ -334,10 +347,10 @@ priv fn projects(home: str, dev: u64, start: str, ui: Screen, json: bool) -> u8
             return projects_status(found)
         }
         if options.is_empty() { return projects_status(found) }
-        let key = pick(options)?
-        if key.is_empty() { return projects_status(found) }
+        let keys = pick_many(options)?
+        if keys.is_empty() { return projects_status(found) }
         // A refusal can mean the project is now in use, so scan again before another choice.
-        if recover_command(home, dev, "clean", key, true) != 0 { return 1 }
-        let _ = done.insert(move key)
+        if recover_batch(home, dev, "clean", keys)? != 0 { return 1 }
+        for key in keys { let _ = done.insert(key.clone()) }
     }
 }

@@ -270,27 +270,27 @@ test "generic publisher helpers require Developer ID and reject malformed metada
     assert rule.contains("leaf[subject.OU] = \"W7LPPWA48L\"")
     assert developer_rule("com.apple.finder", "W7LPPWA48L") is .None
     assert developer_rule("com.example.App", "bad") is .None
-    // Generic eligibility is restricted to plain app layouts.
+    // Sealed helpers move with the app. Code that registers with macOS blocks it.
     let .Some(key) = generic_key_for(true, "Fixture") else { assert false; return }
-    assert !cache_entry(key, "Contents", "Helpers", 2, true)
-    assert !cache_entry(key, "Contents", "Embedded.app", 4, true)
-    assert !cache_entry(key, "Contents", "Updates.bundle", 3, false)
+    assert cache_entry(key, "Contents", "Helpers", 2, true)
+    assert cache_entry(key, "Contents", "Embedded.app", 4, true)
+    assert !cache_entry(key, "Contents", "LoginItems", 2, true)
+    assert !cache_entry(key, "Contents", "Net.systemextension", 3, true)
     assert !cache_entry(key, "Contents", "Uninstall Tool", 3, false)
-    assert !cache_entry(key, "Contents", "XPCServices", 3, true)
+    assert cache_entry(key, "Contents", "XPCServices", 3, true)
     assert !cache_entry(key, "Contents", "LaunchAgents", 3, true)
-    assert !cache_entry(key, "Contents", "Tool.appex", 3, true)
+    assert cache_entry(key, "Contents", "Tool.appex", 3, true)
+    assert !cache_entry(key, "Contents", "Driver.kext", 3, true)
     assert cache_entry(key, "Contents", "Resources", 2, true)
     assert cache_entry(key, "Contents", "Info.plist", 2, false)
-    assert generic_name_blocked("Uninstall Helper", false)
-    assert generic_name_blocked("LoginItems", false)
-    assert generic_name_blocked("Library", true)
-    assert !generic_name_blocked("Library", false)
-    assert !generic_name_blocked("Resources", true)
-    assert generic_name_blocked("Helper.APP", true)
+    for name in ["Uninstall Helper", "LoginItems", "launchagents", "PrivilegedHelperTools", "net.SystemExtension", "Tool.prefPane"] {
+        assert generic_name_blocked(name)
+    }
+    for name in ["Library", "Resources", "Helper.app", "Sync.xpc", "Share.appex", "PlugIns"] { assert !generic_name_blocked(name) }
     assert cache_entry(key, "Contents", "Frameworks", 1, true)
     assert cache_entry(key, "Contents", "Test.framework", 2, true)
     assert cache_entry(key, "Contents", "Versions", 3, true)
-    assert !cache_entry(key, "Contents", "Plug-ins", 2, true)
+    assert cache_entry(key, "Contents", "Plug-ins", 2, true)
     let .Some(fallback) = generic_target("com.example.fixture", "Fixture App") else { assert false; return }
     assert fallback.folder == "Fixture App"
     let .Some(mapped) = generic_target("com.google.Chrome", "Fixture App") else { assert false; return }
@@ -366,17 +366,17 @@ test "simulated generic app stages, trashes and restores only its bundle" {
     }
 }
 
-test "generic layout rejects embedded bundles and helper folders before moving" {
+test "generic layout rejects anything that registers with macOS before moving" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("purge-generic-layout")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = std.sys.Fs.resolve(tmp.path())?
         let dev = std.sys.Fs.lstat(home)?.dev
-        for (name, rel) in [("Embedded", "Contents/Resources/Helper.app/Contents/Info.plist"),
-                            ("Helpers", "Contents/Helpers/tool"),
-                            ("PluginFixture", "Contents/Resources/Tool.plugin/data"),
+        for (name, rel) in [("LoginFixture", "Contents/Library/LoginItems/Helper.app/Contents/Info.plist"),
+                            ("ToolFixture", "Contents/Library/LaunchServices/com.example.tool"),
+                            ("DriverFixture", "Contents/Resources/Driver.kext/data"),
                             ("LaunchFixture", "Contents/Resources/LaunchAgents/job.plist"),
-                            ("XPCFixture", "Contents/XPCServices/com.example.xpc/tool"),
+                            ("ExtensionFixture", "Contents/Library/SystemExtensions/a.systemextension/tool"),
                             ("DeepFixture", "Contents/Resources/Data/Uninstall Helper/tool"),
                             ("RootFixture", "Other/file")] {
             let bundle = "$home/Applications/$name.app"

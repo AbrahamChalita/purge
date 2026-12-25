@@ -24,7 +24,9 @@ has() { case $out in *"$1"*) ;; *) echo "$out" >&2; fail "output lacks: $1" ;; e
 valid_json() { printf '%s' "$out" | plutil -convert json -o /dev/null -- - || fail "invalid JSON"; }
 
 app=$HOME/code/app
-mkdir -p "$app/node_modules/left/lib" "$app/src" "$HOME/Library/Caches/pip" "$HOME/Library/Logs"
+mkdir -p "$app/node_modules/left/lib" "$app/src" "$HOME/Library/Caches/pip" "$HOME/Library/Logs" \
+    "$HOME/Library/Caches/Google/Chrome/Default/Cache/Cache_Data"
+echo 'page' > "$HOME/Library/Caches/Google/Chrome/Default/Cache/Cache_Data/index"
 echo '{}' > "$app/package.json"
 echo '{}' > "$app/package-lock.json"
 echo 'source' > "$app/src/main.js"
@@ -45,6 +47,7 @@ run 0 --help; has "--version"
 run 0; has "Usage: purge-mac"
 run 0 scan --json; has "\"name\":\"pip\",\"measured\":true"; valid_json
 run 0 explore "$HOME" --json; valid_json
+run 0 browsers --json; has '"browser":"Chrome"'; valid_json
 run 0 projects --json; has '"path":"code/app/node_modules"'; has '"eligible":true'; valid_json
 run 0 clean "$app/node_modules"; has "Preview only"
 run 0 history
