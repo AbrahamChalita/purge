@@ -148,7 +148,7 @@ priv fn clean_choices(home: str, dev: u64, interactive: bool, ui: Screen) -> Vec
     pick_many(options)?
 }
 
-priv fn product_status(home: str, p: Product, ps: str) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn product_list_status(home: str, p: Product, ps: str) -> str needs { std.sys.Fs } {
     let local = "$home/Applications/${p.name}.app"
     let global = "/Applications/${p.name}.app"
     let a = path_state(local, .Dir)
@@ -159,6 +159,14 @@ priv fn product_status(home: str, p: Product, ps: str) -> str needs { std.sys.Fs
     let path = if a is .Present { local.clone() } else { global.clone() }
     if ps.trim().is_empty() { return "Process check unavailable" }
     if ps.contains("$path/") { return "Running · quit first" }
+    ""
+}
+
+priv fn product_status(home: str, p: Product, ps: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let reason = product_list_status(home, p, ps)
+    if !reason.is_empty() { return reason }
+    let local = "$home/Applications/${p.name}.app"
+    let path = if path_state(local, .Dir) is .Present { local } else { "/Applications/${p.name}.app" }
     if !signed_product(path, p) { return "Publisher or signature unverified" }
     ""
 }
@@ -196,12 +204,34 @@ priv fn generic_picker_reason(home: str, path: str, declared: str, declared_ids:
     ""
 }
 
-priv fn admin_owned(path: str) -> bool needs { std.sys.Process } {
-    (capture("/usr/bin/stat", ["-f", "%u", path.clone()]) ?? "").trim() == "0"
+priv fn admin_owned(path: str) -> bool needs { std.os.Libc } {
+    let dir_fd = try { std.os.DirFd.open_dir_nofollow(path)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let st = try { dir_fd.borrow().fstat()? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    std.sys.stat_uid(st) == 0
+}
+
+priv fn batch_mdls_field(field: str, paths: Vec<str>, null_marker: str) -> Map<str, str>
+    needs { std.sys.Process } {
+    let out: Map<str, str> = Map.new()
+    if paths.is_empty() { return move out }
+    let args: Vec<str> = ["-nullMarker", null_marker.clone(), "-raw", "-name", field.clone()]
+    for p in paths { args.push(p.clone()) }
+    let .Some(raw) = capture_raw("/usr/bin/mdls", args) else { return move out }
+    let .Some(fields) = parse_nul_fields(raw) else { return move out }
+    if fields.len() != paths.len() { return move out }
+    for i in 0..paths.len() {
+        out.insert(paths[i].clone(), fields[i].trim())
+    }
+    move out
 }
 
 priv fn pick_product(home: str, interactive: bool, ui: Screen) -> str
-    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let options: Vec<str> = []
     let blocked = ""
     let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
@@ -495,27 +525,37 @@ priv fn app_bytes(home: str, dev: u64, app_path: str) -> u64
 priv fn collect_product_items(home: str, dev: u64, ui: Screen) -> (Vec<TuiItem>, bool)
     needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, Progress, walk.DarwinBulkSys, std.tasks.Tasks } {
     let items: Vec<TuiItem> = []
+    let listing = Review { id: "" }
+    let paths = app_paths(home, mut listing)
+    if !listing.gaps.is_empty() {
+        return (move items, false)
+    }
+    show_status(ui, "Scanning apps…")
     let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
+    let mdls_sizes = batch_mdls_field("kMDItemPhysicalSize", paths, "0")
+    let mdls_ids = batch_mdls_field("kMDItemCFBundleIdentifier", paths, "")
     for p in PRODUCTS {
-        show_status(ui, "Checking ${p.name}…")
-        let reason = product_status(home, p, ps)
+        let reason = product_list_status(home, p, ps)
         if reason == "absent" { continue }
         let local = path_state("$home/Applications/${p.name}.app", .Dir) is .Present
         let key = if local { "local.${p.alias}" } else { "app.${p.alias}" }
         let app_path = if local { "$home/Applications/${p.name}.app" } else { "/Applications/${p.name}.app" }
-        let sz = if reason.is_empty() { app_bytes(home, dev, app_path) } else { 0 }
+        let sz: u64 = 0
+        if reason.is_empty() {
+            sz = if mdls_sizes.lookup(app_path) is .Some(raw_sz) { std.text.parse_u64(raw_sz) ?? 0 } else { 0 }
+            if sz == 0 { sz = app_bytes(home, dev, app_path) }
+        }
         let badge = if reason.is_empty() && admin_owned(app_path) { "password" } else { "" }
         items.push(TuiItem { key, name: p.name.clone(), bytes: sz, detail: p.id.clone(), badge, blocked: reason })
     }
-    let listing = Review { id: "" }
-    let paths = app_paths(home, mut listing)
-    if !listing.gaps.is_empty() {
-        clear_status(ui)
-        return (move items, false)
-    }
     let declared_ids: Vec<str> = []
     for i in 0..paths.len() {
-        declared_ids.push(plist("${paths[i]}/Contents/Info.plist", true) ?? "")
+        let id = if mdls_ids.lookup(paths[i]) is .Some(found) && !found.is_empty() && valid_id(found) {
+            found.clone()
+        } else {
+            plist("${paths[i]}/Contents/Info.plist", true) ?? ""
+        }
+        declared_ids.push(move id)
     }
     for i in 0..paths.len() {
         let path = paths[i].clone()
@@ -541,15 +581,14 @@ priv fn collect_product_items(home: str, dev: u64, ui: Screen) -> (Vec<TuiItem>,
             items.push(TuiItem { key: "", name: cache.leaf.clone(), blocked: "Installs background items · guided removal only" })
             continue
         }
-        show_status(ui, "Checking ${cache.leaf}…")
-        let identity = declared_identity(path)
-        let .Some(identity) = identity else {
-            items.push(TuiItem { key: "", name: cache.leaf.clone(), blocked: "No publisher signature or unsupported layout" })
+        if !app_layout_ok(path) {
+            items.push(TuiItem { key: "", name: cache.leaf.clone(), blocked: "Unsupported layout or blocked helper" })
             continue
         }
-        let sz = app_bytes(home, dev, path)
+        let sz = if mdls_sizes.lookup(path) is .Some(raw_sz) { std.text.parse_u64(raw_sz) ?? 0 } else { 0 }
+        if sz == 0 { sz = app_bytes(home, dev, path) }
         let badge = if admin_owned(path) { "password" } else { "" }
-        items.push(TuiItem { key: cache.key.clone(), name: cache.leaf.clone(), bytes: sz, detail: identity.id.clone(), badge })
+        items.push(TuiItem { key: cache.key.clone(), name: cache.leaf.clone(), bytes: sz, detail: declared_ids[i].clone(), badge })
     }
     clear_status(ui)
     (move items, true)
@@ -586,7 +625,13 @@ priv fn remove_interactive(home: str, dev: u64, ui: Screen) -> u8
         let .Some(cache) = cache_for(key) else { continue }
         let app_path = original(home, cache)
         show_status(ui, "Verifying ${cache.leaf}…")
-        let selected: Option<Browser> = if product_key(key) is .Some(p) { target_for(p.id) } else {
+        let selected: Option<Browser> = if product_key(key) is .Some(p) {
+            if !signed_product(app_path, p) {
+                lines.push(("warn", "· Kept        ${cache.leaf} — publisher signature unverified"))
+                continue
+            }
+            target_for(p.id)
+        } else {
             let .Some(identity) = generic_identity(app_path) else {
                 lines.push(("warn", "· Kept        ${cache.leaf} — signature or layout unverified"))
                 continue
@@ -1104,7 +1149,13 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
         let .Some(cache) = cache_for(key) else { continue }
         let app_path = original(home, cache)
         show_status(ui, "Verifying ${cache.leaf}…")
-        let selected: Option<Browser> = if product_key(key) is .Some(p) { target_for(p.id) } else {
+        let selected: Option<Browser> = if product_key(key) is .Some(p) {
+            if !signed_product(app_path, p) {
+                lines.push(("warn", "· Kept        ${cache.leaf} — publisher signature unverified"))
+                continue
+            }
+            target_for(p.id)
+        } else {
             let .Some(identity) = generic_identity(app_path) else {
                 lines.push(("warn", "· Kept        ${cache.leaf} — signature or layout unverified"))
                 continue
@@ -1146,7 +1197,13 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
         })
     }
     clear_status(ui)
-    if ready.is_empty() { return "! Nothing could be staged · check app status" }
+    if ready.is_empty() {
+        if !lines.is_empty() {
+            let _ = tui_confirm("Review · nothing eligible", lines, "Unsigned apps or apps with background items need guided removal: purge-mac uninstall \"App Name\".", "back", ui.color)
+            return ""
+        }
+        return "! Nothing could be staged · check app status"
+    }
     if needs_admin {
         let reason = Tools.admin_ready(true)
         if !reason.is_empty() { return "! $reason" }
@@ -1186,31 +1243,55 @@ priv fn uninstall_unified(home: str, dev: u64, ui: Screen) -> str
     for it in app_items {
         items.push(TuiItem { key: it.key.clone(), name: it.name.clone(), bytes: it.bytes, detail: it.detail.clone(), badge: it.badge.clone(), blocked: it.blocked.clone(), group: "Apps" })
     }
-    show_status(ui, "Scanning leftovers…")
-    let scan_o = find_orphans(home, dev, Screen {}, "")
-    for data in scan_o.candidates {
-        let keys = orphan_keys(data)
-        if keys.is_empty() {
-            items.push(TuiItem { key: "", name: data.id.clone(), detail: "${data.found} paths", blocked: "Personal data only · kept in place", group: "Leftovers" })
+    let tabs: Vec<str> = ["Apps", "Leftovers", "Services"]
+    let unloaded: Set<str> = Set.new()
+    let _ = unloaded.insert("Leftovers")
+    let _ = unloaded.insert("Services")
+    let cur_tab: u64 = 0
+    let cur_sel: Set<str> = Set.new()
+    let picked: Vec<str> = []
+    loop {
+        let res = tui_multi_select_tabbed_lazy(
+            "Uninstall", "Signatures verified after selection · Tab for Leftovers & Services",
+            items, tabs, false, "", "", cur_tab, cur_sel, unloaded, ui.color
+        )
+        cur_tab = res.2
+        cur_sel = res.3
+        if res.4 {
+            let tab_name = tabs[cur_tab]
+            let _ = unloaded.remove(tab_name)
+            if tab_name == "Leftovers" {
+                show_status(ui, "Scanning leftovers…")
+                let scan_o = find_orphans(home, dev, Screen {}, "")
+                for data in scan_o.candidates {
+                    let keys = orphan_keys(data)
+                    if keys.is_empty() {
+                        items.push(TuiItem { key: "", name: data.id.clone(), detail: "${data.found} paths", blocked: "Personal data only · kept in place", group: "Leftovers" })
+                        continue
+                    }
+                    for key in keys {
+                        let .Some(c) = cache_for(key) else { continue }
+                        let reason = folder_block(home, dev, c)
+                        let seen: Set<u64> = Set.new()
+                        let sz = if inspect(home, dev, "${c.parent}/${c.leaf}", std.sys.Clock.wall().ns - MONTH_NS, mut seen) is .Some(r) { r.bytes } else { 0 }
+                        items.push(TuiItem { key: key.clone(), name: data.id.clone(), bytes: sz, detail: original("~", c), blocked: reason, group: "Leftovers" })
+                    }
+                }
+                clear_status(ui)
+            } else if tab_name == "Services" {
+                show_status(ui, "Scanning background services…")
+                let sgaps: Vec<str> = []
+                for e in discover_services(home, mut sgaps) {
+                    let badge = if e.missing { "missing target" } else if e.admin { "password" } else { "" }
+                    items.push(TuiItem { key: e.key.clone(), name: e.label.clone(), detail: "${e.scope} · ${e.state}", badge, blocked: e.reason.clone(), group: "Services" })
+                }
+                clear_status(ui)
+            }
             continue
         }
-        for key in keys {
-            let .Some(c) = cache_for(key) else { continue }
-            let reason = folder_block(home, dev, c)
-            let seen: Set<u64> = Set.new()
-            let sz = if inspect(home, dev, "${c.parent}/${c.leaf}", std.sys.Clock.wall().ns - MONTH_NS, mut seen) is .Some(r) { r.bytes } else { 0 }
-            items.push(TuiItem { key: key.clone(), name: data.id.clone(), bytes: sz, detail: original("~", c), blocked: reason, group: "Leftovers" })
-        }
+        picked = res.0
+        break
     }
-    show_status(ui, "Scanning background services…")
-    let sgaps: Vec<str> = []
-    for e in discover_services(home, mut sgaps) {
-        let badge = if e.missing { "missing target" } else if e.admin { "password" } else { "" }
-        items.push(TuiItem { key: e.key.clone(), name: e.label.clone(), detail: "${e.scope} · ${e.state}", badge, blocked: e.reason.clone(), group: "Services" })
-    }
-    clear_status(ui)
-    let tabs: Vec<str> = ["Apps", "Leftovers", "Services"]
-    let picked = tui_multi_select_tabbed("Uninstall", items, tabs, false, "", ui.color).0
     if picked.is_empty() { return "" }
     let app_keys: Vec<str> = []
     let other_keys: Vec<str> = []
@@ -1219,8 +1300,10 @@ priv fn uninstall_unified(home: str, dev: u64, ui: Screen) -> str
     }
     let msg = ""
     if !other_keys.is_empty() {
-        let oc = recover_batch_tui(home, dev, "clean", other_keys, ui)?
-        msg = if oc == 0 { "✓ Staged ${other_keys.len()} item${if other_keys.len() == 1 { "" } else { "s" }} · Press R to undo" } else { "! Some items stayed in place" }
+        let oc = recover_batch_tui_result(home, dev, "clean", other_keys, ui)?
+        msg = if oc == 0 { "✓ Staged ${other_keys.len()} item${if other_keys.len() == 1 { "" } else { "s" }} · Press R to undo" }
+            else if oc == 2 { "" }
+            else { "! Some items stayed in place" }
     }
     if !app_keys.is_empty() {
         msg = remove_verified_keys(home, dev, app_keys, ui)

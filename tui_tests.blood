@@ -152,3 +152,40 @@ test "tui_quick_step and tui_tab_needs_load handle actions, toggles and lazy tab
     assert !tui_tab_needs_load(tabs, 3, unloaded)
     assert !tui_tab_needs_load(tabs, 9, unloaded)
 }
+
+test "parse_nul_fields splits mdls NUL output accurately" {
+    assert parse_nul_fields([]) == .Some([])
+    assert parse_nul_fields([97u8]) == .Some(["a"])
+    assert parse_nul_fields([97u8, 0u8, 98u8]) == .Some(["a", "b"])
+    assert parse_nul_fields([97u8, 0u8, 0u8, 98u8]) == .Some(["a", "", "b"])
+    assert parse_nul_fields([0xffu8]) is .None
+}
+
+test "app_layout_ok and admin_owned check bundle structure without subprocesses" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let good = "$root/Good.app"
+        std.sys.Fs.make_dir_all("$good/Contents/MacOS")?
+        std.sys.write_text("$good/Contents/Info.plist", "plist")?
+        assert app_layout_ok(good)
+        assert !admin_owned(good)
+
+        let no_plist = "$root/NoPlist.app"
+        std.sys.Fs.make_dir_all("$no_plist/Contents/MacOS")?
+        assert !app_layout_ok(no_plist)
+
+        let extra_root = "$root/Extra.app"
+        std.sys.Fs.make_dir_all("$extra_root/Contents/MacOS")?
+        std.sys.write_text("$extra_root/Contents/Info.plist", "plist")?
+        std.sys.write_text("$extra_root/README", "nope")?
+        assert !app_layout_ok(extra_root)
+
+        let blocked = "$root/Blocked.app"
+        std.sys.Fs.make_dir_all("$blocked/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("$blocked/Contents/LoginItems")?
+        std.sys.write_text("$blocked/Contents/Info.plist", "plist")?
+        assert !app_layout_ok(blocked)
+    }
+}

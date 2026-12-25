@@ -195,6 +195,24 @@ priv fn registers_services(path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+// Fast in-process layout check matching declared_identity's structure rules.
+// Used for listing only; generic_identity runs full verification on selection.
+priv fn app_layout_ok(path: str) -> bool needs { std.sys.Fs } {
+    if !(path_state(path, .Dir) is .Present) { return false }
+    let root = try { std.sys.Fs.list_lossless(path)? } catch { std.sys.IoError { .. } => return false }
+    if !root.invalid.is_empty() || root.entries.len() != 1 || root.entries[0].name != "Contents" ||
+        root.entries[0].kind != .Dir { return false }
+    let contents = "$path/Contents"
+    let direct = try { std.sys.Fs.list_lossless(contents)? } catch { std.sys.IoError { .. } => return false }
+    if !direct.invalid.is_empty() { return false }
+    for entry in direct.entries {
+        if (entry.kind != .Dir && entry.kind != .File) || !printable(entry.name) ||
+            generic_name_blocked(entry.name) { return false }
+    }
+    if !(path_state("$contents/Info.plist", .File) is .Present) { return false }
+    path_state("$contents/MacOS", .Dir) is .Present
+}
+
 // Layout and declared publisher only. Lists use this; it proves nothing until
 // generic_identity verifies the seal.
 priv fn declared_identity(path: str) -> Option<AppIdentity> needs { std.sys.Fs, std.sys.Process } {

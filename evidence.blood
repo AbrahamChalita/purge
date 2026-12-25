@@ -104,6 +104,31 @@ priv fn capture_max(program: str, args: Vec<str>, limit: u64) -> Option<str> nee
     .Some(move text)
 }
 
+priv fn capture_raw(program: str, args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 3_000_000_000
+    let result = try { std.sys.run_bytes(cmd, 2_097_152)? } catch { std.sys.IoError { .. } => return .None }
+    if result.timed_out || result.truncated || !(result.status is .Code(0)) { return .None }
+    .Some(result.stdout)
+}
+
+priv fn parse_nul_fields(raw: Vec<u8>) -> Option<Vec<str>> {
+    if raw.is_empty() { return .Some([]) }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            let text = try { std.text.from_utf8_slice(raw[start..i])? } catch { std.Malformed { .. } => return .None }
+            out.push(move text)
+            start = i + 1
+        }
+    }
+    let tail = try { std.text.from_utf8_slice(raw[start..raw.len()])? } catch { std.Malformed { .. } => return .None }
+    out.push(move tail)
+    .Some(move out)
+}
+
 priv fn capture_stderr(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for arg in args { std.sys.arg(mut cmd, arg) }
