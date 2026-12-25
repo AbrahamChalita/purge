@@ -1,0 +1,180 @@
+namespace purge
+
+test "disk full, I/O error, cross-volume and busy errnos map to clear explanations" {
+    let cases: [(i32, str); 4] = [
+        (28, "Not enough free disk space"),
+        (5, "Disk I/O error"),
+        (18, "Cannot move across different volumes"),
+        (16, "Directory is busy"),
+    ]
+    for item in cases {
+        assert fs_reason(item.0) == item.1
+    }
+    // Receipt-only record (crash before rename) reports Nothing moved and refuses undo.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-fault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let id = "1798086659027470000-go"
+        let root_fd = open_root(home, "", dev)?
+        defer std.os.DirFd.close_quiet(move root_fd)
+        let user = account_for(root_fd, dev)?
+        make_private(root_fd, VAULT)?
+        let base = child_dir(root_fd, VAULT, user, true)?
+        defer std.os.DirFd.close_quiet(move base)
+        make_private(base, id)?
+        let op = child_dir(base, id, user, true)?
+        defer std.os.DirFd.close_quiet(move op)
+        write_record(op, receipt(id, 1, Plan { inode: 1, changed: 0, files: 1, allocated: 512, newest: 0, digest: std.text.repeat("a", 64) }))?
+        assert history(root_fd, user)?.contains("Nothing moved")
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 1
+        assert path_state("$home/Library/Caches/go-build/README", .File) is .Present
+    }
+}
+
+test "interrupted journal states recover safely or fail closed" {
+    // 1. Missing `staged` marker while payload IS already moved (crash right before marker).
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-int1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let id = stage_test(home, dev)?
+        std.sys.Fs.remove("$home/$VAULT/$id/staged")?
+        let root_fd = open_root(home, "", dev)?
+        defer std.os.DirFd.close_quiet(move root_fd)
+        let user = account_for(root_fd, dev)?
+        assert history(root_fd, user)?.contains("Interrupted")
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert path_state("$home/Library/Caches/go-build/README", .File) is .Present
+    }
+    // 2. Crash during trash (`sending` marker + payload in .Trash, no `trashed`) -> undo recovers from Trash!
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-int2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let id = stage_test(home, dev)?
+        let op = open_root(home, "$VAULT/$id", dev)?
+        defer std.os.DirFd.close_quiet(move op)
+        make_private(op, "sending")?
+        std.sys.Fs.rename("$home/$VAULT/$id/payload", "$home/.Trash/Purge-$id")?
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert path_state("$home/Library/Caches/go-build/README", .File) is .Present
+    }
+    // 3. World-readable receipt blocks undo.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-int3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let id = stage_test(home, dev)?
+        assert capture("/bin/chmod", ["644", "$home/$VAULT/$id/receipt"]) is .Some(_)
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 1
+    }
+    // 4. World-readable receipt blocks trash.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-int4")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let id = stage_test(home, dev)?
+        assert capture("/bin/chmod", ["644", "$home/$VAULT/$id/receipt"]) is .Some(_)
+        std.sys.Stdio.CaptureControl.feed_text("trash $id\n")
+        assert recover_command(home, dev, "trash", id, true) == 1
+    }
+}
+
+test "restoring a catalog app requires restoring its staged cache or logs first" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.make_dir_all("$home/Applications/Bruno.app/Contents/MacOS")?
+        std.sys.write_text("$home/Applications/Bruno.app/Contents/MacOS/Bruno", "bin")?
+        std.sys.Fs.make_dir_all("$home/Library/Logs/com.usebruno.app")?
+        std.sys.write_text("$home/Library/Logs/com.usebruno.app/main.log", "log")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage local.bruno\n")
+        assert recover_command(home, dev, "clean", "local.bruno", true) == 0
+        std.sys.Stdio.CaptureControl.feed_text("stage logs.bruno\n")
+        assert recover_command(home, dev, "clean", "logs.bruno", true) == 0
+        let app_id = ""
+        let logs_id = ""
+        for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries {
+            if entry.name.ends_with("-local.bruno") { app_id = entry.name.clone() }
+            if entry.name.ends_with("-logs.bruno") { logs_id = entry.name.clone() }
+        }
+        assert !app_id.is_empty() && !logs_id.is_empty()
+        // Restoring the bundle before logs must be blocked.
+        std.sys.Stdio.CaptureControl.feed_text("undo $app_id\n")
+        assert recover_command(home, dev, "undo", app_id, true) == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("logs first")
+    }
+    // Separate clean test for restoring logs first, then the bundle.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-order-ok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.make_dir_all("$home/Applications/Bruno.app/Contents/MacOS")?
+        std.sys.write_text("$home/Applications/Bruno.app/Contents/MacOS/Bruno", "bin")?
+        std.sys.Fs.make_dir_all("$home/Library/Logs/com.usebruno.app")?
+        std.sys.write_text("$home/Library/Logs/com.usebruno.app/main.log", "log")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage local.bruno\n")
+        assert recover_command(home, dev, "clean", "local.bruno", true) == 0
+        std.sys.Stdio.CaptureControl.feed_text("stage logs.bruno\n")
+        assert recover_command(home, dev, "clean", "logs.bruno", true) == 0
+        let app_id = ""
+        let logs_id = ""
+        for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries {
+            if entry.name.ends_with("-local.bruno") { app_id = entry.name.clone() }
+            if entry.name.ends_with("-logs.bruno") { logs_id = entry.name.clone() }
+        }
+        std.sys.Stdio.CaptureControl.feed_text("undo $logs_id\n")
+        assert recover_command(home, dev, "undo", logs_id, true) == 0
+        std.sys.Stdio.CaptureControl.feed_text("undo $app_id\n")
+        assert recover_command(home, dev, "undo", app_id, true) == 0
+        assert path_state("$home/Applications/Bruno.app/Contents/MacOS/Bruno", .File) is .Present
+        assert path_state("$home/Library/Logs/com.usebruno.app/main.log", .File) is .Present
+    }
+}
+
+test "unwritable parent blocks staging and undo cleanly" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-ro-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let parent = "$home/Library/Caches"
+        assert capture("/bin/chmod", ["500", parent.clone()]) is .Some(_)
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage go\n")
+        let blocked_stage = recover_command(home, dev, "clean", "go", true)
+        assert capture("/bin/chmod", ["700", parent.clone()]) is .Some(_)
+        assert blocked_stage == 1
+    }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-ro-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let parent = "$home/Library/Caches"
+        let id = stage_test(home, dev)?
+        assert capture("/bin/chmod", ["500", parent.clone()]) is .Some(_)
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        let blocked_undo = recover_command(home, dev, "undo", id, true)
+        assert capture("/bin/chmod", ["700", parent.clone()]) is .Some(_)
+        assert blocked_undo == 1
+    }
+}

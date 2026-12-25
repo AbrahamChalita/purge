@@ -9,6 +9,10 @@ priv fn fs_reason(code: i32) -> str {
     if code == std.os.EROFS { return "Read-only volume" }
     if code == std.os.ENOENT { return "Missing directory or recovery record" }
     if code == std.os.EEXIST { return "Destination already exists" }
+    if code == 28 { return "Not enough free disk space" }
+    if code == 5 { return "Disk I/O error" }
+    if code == 18 { return "Cannot move across different volumes" }
+    if code == 16 { return "Directory is busy" }
     "Filesystem check or move failed"
 }
 

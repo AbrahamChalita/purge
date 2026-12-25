@@ -96,8 +96,13 @@ Replace `ID` with the complete ID from history. To send a staged cache to Trash 
 | `cocoapods` | `~/Library/Caches/CocoaPods` | Downloaded pods |
 | `xcode.derived` | `~/Library/Developer/Xcode/DerivedData` | Built products, indexes and logs for every project |
 | `xcode.devices` | `~/Library/Developer/Xcode/iOS DeviceSupport` | Debug symbols, copied again from a connected device |
+| `go.mod` | `~/go/pkg/mod/cache` | Downloaded Go module zips and VCS cache |
+| `maven` | `~/.m2/repository` | Downloaded Maven artifacts and lock metadata |
+| `pnpm.store` | `~/Library/pnpm/store` | Content-addressable pnpm package store (refused if hard-linked to active projects) |
+| `xcode.simulators` | `~/Library/Developer/CoreSimulator/Caches` | Simulator runtime `dyld` caches rebuilt on boot |
+| `docker.logs` | `~/Library/Containers/com.docker.docker/Data/log` | Docker Desktop logs (volumes and images stay put) |
 
-Each move takes the entire named directory. Unrecognized layouts, partial reads, other owners or volumes, group/world-writable entries and busy tools block the move. From `golangci` down, links move with the folder and are never followed, and any program with a file open there blocks it. Keep logs you may need for diagnostics. The rules for Yarn, Puppeteer, Gradle, CocoaPods and DerivedData come from documented layouts and have not been tried on real caches. Docker, simulators, Go modules, Maven, the pnpm store and services remain read-only. Stop build processes and editors that may start them. Process checks may also block unrelated Node or Python sessions.
+Each move takes the entire named directory. Unrecognized layouts, partial reads, other owners or volumes, group/world-writable entries and busy tools block the move. From `golangci` down, links move with the folder and are never followed, and any program with a file open there blocks it. Keep logs you may need for diagnostics. The rules for Yarn, Puppeteer, Gradle, CocoaPods, DerivedData, Go modules, Maven, pnpm store, simulators and Docker logs come from documented layouts (covered by fixture tests, not yet tried on every real cache). Stop build processes and editors that may start them. Process checks may also block unrelated Node or Python sessions.
 
 ### Recovery and limitations
 
@@ -162,7 +167,7 @@ Exit codes for `projects`: `0` complete, `1` partial or a refused move, `2` inva
 
 Quit the app first. An open file in any of an app's Library folders blocks all of its caches. Folders under 1 MiB are counted but not listed. Apple's own folders are never offered.
 
-The command also shows the size of `/Library/Caches`, `/Library/Logs` and `/private/var/log`. These need administrator rights, so Purge only measures them.
+The command also measures `/Library/Caches`, `/Library/Logs` and `/private/var/log`. Eligible third-party folders in `/Library/Caches` and `/Library/Logs` matching strict cache/log layouts can be staged with administrator rights (`--admin` on the CLI, or chosen interactively). Apple folders and `/private/var/log` remain measured only.
 
 ## Find downloaded installers
 
@@ -197,7 +202,7 @@ Purge cannot tell whether you installed them, or whether you could download them
 ./purge-mac optimize thumbnails --apply # Then type: run thumbnails
 ```
 
-`optimize`, or menu **18**, checks disk space, memory pressure, uptime, battery, Spotlight, local snapshots, damaged settings files and launch jobs whose program is gone. It only reports what it finds.
+`optimize`, or menu **18**, checks disk space, memory pressure, uptime, battery, Spotlight, local snapshots, damaged settings files, launch jobs whose program is gone, Time Machine backups and third-party system caches. It only reports what it finds.
 
 | Task | What it runs |
 | --- | --- |
@@ -205,8 +210,59 @@ Purge cannot tell whether you installed them, or whether you could download them
 | `openwith` | `lsregister -gc`. Drops entries for missing apps from the Open With menu. |
 | `dns` | `sudo killall -HUP mDNSResponder` and `dscacheutil -flushcache`. Fixes sites that moved but still open at the old address. An [administrator action](#administrator-actions). |
 | `dsstore` | `defaults write com.apple.desktopservices`. Stops `.DS_Store` files on network and USB drives. Run it again to return to the macOS default. |
+| `fonts` | `sudo atsutil databases -remove`, then restarts the font server. An [administrator action](#administrator-actions). |
+| `dock` | `killall Dock`. Restarts the Dock and clears its icon cache. |
+| `finder` | `killall Finder`. Restarts Finder. |
+| `menubar` | `killall SystemUIServer` and `killall ControlCenter`. Restarts menu bar extras. |
+| `audio` | `sudo killall coreaudiod`. Restarts Core Audio. An [administrator action](#administrator-actions). |
+| `bluetooth` | `sudo killall bluetoothd`. Restarts Bluetooth. An [administrator action](#administrator-actions). |
+| `prefs` | `killall cfprefsd`. Refreshes the preferences daemon. |
+| `spotlight` | `sudo mdutil -E /`. Rebuilds the Spotlight index. An [administrator action](#administrator-actions). |
+| `simulators` | `xcrun simctl delete unavailable`. Removes unavailable Xcode simulators. |
+| `docker` | `docker builder prune -f` and `docker image prune -f` (from `/opt/homebrew/bin/docker` or `/usr/local/bin/docker`). Never touches volumes. |
+| `snapshots` | `sudo tmutil thinlocalsnapshots / 10000000000 4`. Thins up to 10 GB of local APFS snapshots. An [administrator action](#administrator-actions). |
 
-Tasks have no recovery record, because they only reset data that macOS rebuilds or flip one setting. Purge leaves out Mole's tasks that repair permissions, rebuild Spotlight, edit databases or clear download and usage history.
+Tasks have no recovery record, because they only reset data that macOS rebuilds, restart daemons or flip one setting.
+
+## Manage background services
+
+```sh
+./purge-mac services              # Inspect and stage third-party launch jobs
+./purge-mac services --json       # Read-only JSON inventory
+./purge-mac clean svc.user.<KEY> --apply
+./purge-mac clean svc.agent.<KEY> --apply --admin
+```
+
+`services`, or menu **5**, lists third-party launch agents and daemons from `~/Library/LaunchAgents`, `/Library/LaunchAgents` and `/Library/LaunchDaemons`, prioritizing jobs with missing targets. Apple services (`com.apple.*`) are excluded, and shared updaters (Google Keystone/Updater, Microsoft AutoUpdate) stay out of batches. Staging unloads a loaded job (`launchctl bootout`) and moves its plist to `~/.purge-mac/<id>/payload`; `undo` restores the plist and reloads jobs that were previously loaded (`launchctl bootstrap`). System-level launch jobs require `--admin` and use fixed `sudo` commands without a shell.
+
+`remove` can also unload and stage external, non-shared launch agents/daemons associated with a verified app before staging the app bundle itself. Shared, unknown, or label-only loaded jobs still block automatic app removal.
+
+## Self-update
+
+```sh
+./purge-mac update                # Check GitHub Releases (read-only)
+./purge-mac update --json         # Offline-safe JSON status
+./purge-mac update --apply        # Download, verify SHA-256 + codesign, swap
+./purge-mac update --archive FILE --apply
+```
+
+Menu **19** checks for newer releases from GitHub. Installs managed by Homebrew (`/opt/homebrew/`, `/usr/local/Cellar/`) are refused with a pointer to `brew upgrade purge-mac`. Updates verify the archive SHA-256 against `SHA256SUMS`, verify `codesign --verify --strict` and `--version`, require typed confirmation, keep the previous binary as `<target>.previous`, and swap atomically without `sudo`.
+
+## Slim universal apps
+
+```sh
+./purge-mac slim                  # Scan universal apps and pick one
+./purge-mac slim --json           # Read-only JSON report
+./purge-mac slim "App Name"       # Preview reclaimable non-arm64 bytes
+./purge-mac slim "App Name" --apply
+```
+
+Menu **20** finds universal Mach-O binaries (`arm64` + `x86_64`) inside `Contents/MacOS` and `Contents/Frameworks` using `lipo -detailed_info`. To keep thinning safe and reversible:
+
+- Refuses root-owned apps, Mac App Store apps (`_MASReceipt/receipt`), running apps, protected apps, and apps with background items.
+- Clones the bundle via APFS copy-on-write (`cp -cRp`), thins the clone with `lipo -thin arm64`, re-signs ad hoc (`codesign --force --deep --sign -`), and verifies with `codesign --verify --strict`. If any step fails, the original app is never touched.
+- Stages the untouched original bundle in `~/.purge-mac/<id>/payload.app` and records the thinned bundle's fingerprint in `thinned`. `undo` verifies the thinned copy has not been updated or modified, moves it to `replaced.app`, and restores the original signed app byte-for-byte.
+- **Note:** ad-hoc re-signing replaces the original Developer ID signature; Keychain, firewall or privacy prompts may appear once.
 
 ## Administrator actions
 
@@ -419,17 +475,17 @@ The comparison below uses [Mole's public README at `1ca807b`](https://github.com
 
 | Task | Purge | Mole |
 | --- | --- | --- |
-| Find large files | Explorer for any folder with filter, Finder reveal, multiple selection and JSON; 20 developer cache locations with age and sizes | Interactive disk explorer, arbitrary directories, large files and JSON |
-| Clean up | 21 developer targets, ten kinds of rebuildable project folder, caches of 14 browsers, caches and logs of installed apps, and leftover cache or log folders with no owner found. Several items per confirmation and a protection list. No administrator-owned caches | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
-| Recover | Private history and `undo` picker for verified staged or trashed items when the original path is free | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
-| Uninstall | Ten pinned products plus other signed apps without background items, including App Store apps with your password, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
-| Maintain the Mac | Status dashboard, health checks, four upkeep tasks and read-only checks for unusual apps and background services | System health dashboard, optimization, universal binary slimming and other maintenance commands |
+| Find large files | Explorer for any folder with filter, Finder reveal, multiple selection and JSON; 25 developer cache locations with age and sizes | Interactive disk explorer, arbitrary directories, large files and JSON |
+| Clean up | 26 developer targets (including Go modules, Maven, pnpm store, simulators and Docker logs), ten kinds of rebuildable project folder, caches of 14 browsers, caches and logs of installed apps and third-party system caches/logs, background launch jobs, and leftover cache or log folders with no owner found. Several items per confirmation and a protection list | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
+| Recover | Private history and `undo` picker for verified staged or trashed items (including services and slimmed apps) with companion restore ordering checks | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
+| Uninstall | Ten pinned products plus other signed apps (including App Store apps with `--admin` and apps with removable launch jobs), guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
+| Maintain the Mac | Status dashboard, 10 health checks, 15 upkeep tasks, self-update with SHA-256 + codesign verification, recoverable universal binary slimming, and launch job checks | System health dashboard, optimization, universal binary slimming, self-update and other maintenance commands |
 
 For a known cache, Purge adds a recovery path to try before giving up the old copy. For general cleaning or automated uninstall, Mole covers more tasks. No benchmark here measures whether either tool finds more real app leftovers or makes fewer ownership mistakes.
 
 ### Leftover discovery comparison
 
-Run `python3 benchmarks/leftovers.py` with the built binary and Homebrew Mole, or specify `--libexec /path/to/mole/libexec`. The [harness](benchmarks/leftovers.py) compares `audit --json` against Mole's internal `find_app_files` in disposable homes. Each has 20 seeded data paths (including eight personal paths), eight unrelated or shared controls and one symlink. It checks the file contents and link targets before and after discovery. It invokes neither tool's removal commands. The benchmark uses Mole's internal shell API, which may change across releases.
+Run `python3 benchmarks/leftovers.py` with the built binary and Homebrew Mole, or specify `--libexec /path/to/mole/libexec`. Run `python3 benchmarks/orphans_accuracy.py --purge ./purge-mac` to measure automatic `orphans --json` precision, recall, `clean_keys` exact match and read-only invariance across synthetic positive and negative controls (installed, renamed, staged, launch agent, CLI tool, single-area weak evidence, credential keyword, symlink and `chmod 000` denied folders). The [harness](benchmarks/leftovers.py) compares `audit --json` against Mole's internal `find_app_files` in disposable homes. Each has 20 seeded data paths (including eight personal paths), eight unrelated or shared controls and one symlink. It checks the file contents and link targets before and after discovery. It invokes neither tool's removal commands. The benchmark uses Mole's internal shell API, which may change across releases.
 
 | Synthetic app | Purge matches | Mole 1.78.0 matches |
 | --- | ---: | ---: |

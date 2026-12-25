@@ -1,0 +1,80 @@
+namespace purge
+
+test "firefox cache2 layout accepts cache entries and refuses personal files" {
+    let .Some(ff) = web_item(13, 0, "abcd1234.default-release", "cache2") else { assert false; return }
+    assert ff.key.starts_with("web.firefox.")
+    let entry_hash = std.text.repeat("0a", 20)
+    assert web_entry(ff.key, "", "entries", 0, true)
+    assert web_entry(ff.key, "", "doomed", 0, true)
+    assert web_entry(ff.key, "", "index", 0, false)
+    assert web_entry(ff.key, "", "index.log", 0, false)
+    assert web_entry(ff.key, "", "ce_01234567", 0, false)
+    assert web_entry(ff.key, "entries", entry_hash, 1, false)
+    assert web_entry(ff.key, "doomed", "12345", 1, false)
+    for bad in ["places.sqlite", "cookies.sqlite", "logins.json", "key4.db", "prefs.js"] {
+        assert !web_entry(ff.key, "", bad, 0, false)
+        assert !web_entry(ff.key, "entries", bad, 1, false)
+    }
+}
+
+test "untested developer rules round trip yarn, puppeteer, gradle, cocoapods and deriveddata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-rules")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        // Yarn
+        std.sys.Fs.make_dir_all("$home/Library/Caches/Yarn/v6/.tmp")?
+        std.sys.write_text("$home/Library/Caches/Yarn/v6/.tmp/pkg", "yarn")?
+        // Puppeteer
+        std.sys.Fs.make_dir_all("$home/.cache/puppeteer/chrome/mac-arm64")?
+        std.sys.write_text("$home/.cache/puppeteer/chrome/mac-arm64/chrome", "pup")?
+        // Gradle (with required CACHEDIR.TAG)
+        std.sys.Fs.make_dir_all("$home/.gradle/caches/modules-2")?
+        std.sys.write_text("$home/.gradle/caches/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")?
+        std.sys.write_text("$home/.gradle/caches/modules-2/lib.jar", "gradle")?
+        // CocoaPods
+        std.sys.Fs.make_dir_all("$home/Library/Caches/CocoaPods/Pods/Release")?
+        std.sys.write_text("$home/Library/Caches/CocoaPods/search_index.json", "{}")?
+        std.sys.write_text("$home/Library/Caches/CocoaPods/Pods/Release/pod", "pod")?
+        // Xcode DerivedData (including .git allowed at depth 4 inside SourcePackages/checkouts)
+        let proj = "$home/Library/Developer/Xcode/DerivedData/MyApp-abcdefghijklmnopqrstuvwxyzab"
+        std.sys.Fs.make_dir_all("$proj/SourcePackages/checkouts/pkg/.git")?
+        std.sys.write_text("$proj/SourcePackages/checkouts/pkg/.git/HEAD", "ref: refs/heads/main")?
+        std.sys.write_text("$home/Library/Developer/Xcode/DerivedData/info.plist", "plist")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        for key in ["yarn", "puppeteer", "gradle", "cocoapods", "xcode.derived"] {
+            let .Some(item) = cache_for(key) else { assert false; return }
+            let path = original(home, item)
+            let inode = std.sys.Fs.lstat(path)?.inode
+            std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+            assert recover_command(home, dev, "clean", key, true) == 0
+            let id = ""
+            for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries {
+                if entry.name.ends_with("-$key") { id = entry.name.clone() }
+            }
+            assert !id.is_empty()
+            std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+            assert recover_command(home, dev, "undo", id, true) == 0
+            assert std.sys.Fs.lstat(path)?.inode == inode
+        }
+        // Negative controls: Gradle without CACHEDIR.TAG and .git inside Yarn must fail.
+        std.sys.Fs.remove("$home/.gradle/caches/CACHEDIR.TAG")?
+        assert recover_command(home, dev, "clean", "gradle", false) == 1
+        std.sys.Fs.make_dir_all("$home/Library/Caches/Yarn/v6/.git")?
+        assert recover_command(home, dev, "clean", "yarn", false) == 1
+        // Negative control: .git at wrong depth inside DerivedData must fail.
+        std.sys.Fs.make_dir_all("$proj/.git")?
+        assert recover_command(home, dev, "clean", "xcode.derived", false) == 1
+    }
+}
+
+test "status handles a Mac without a battery cleanly" {
+    let box = Machine { chip: "Apple M4", system: "15.0", cores: 10, memory: 17_179_869_184, booted: 100 }
+    let r = Reading { pressure: "Normal", disk_total: 100_000, disk_free: 50_000 }
+    let rows = status_rows(box, r)
+    assert !(rows.any { row => row.0 == "Battery" })
+    assert warnings(box, r).is_empty()
+    let parsed = std.json.Value.parse(status_json(box, r, 1000))?
+    assert parsed.get_view("battery") is .Some(_)
+}

@@ -435,6 +435,26 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     let op = child_dir(base, id, user, true)?
     defer std.os.DirFd.close_quiet(move op)
     if node_at(op, "restored")? is .Some(_) { fail Refusal.Blocked("Already restored.") }
+    // Restore eligible app cache/logs before restoring the catalog bundle itself.
+    if undo && bundle_key(cache.key) && !slim_key(cache.key) {
+        if product_key(cache.key) is .Some(p) {
+            let buffer = std.bytes.Bytes.new()
+            let ids = names_in(base, mut buffer)?
+            for other_id in ids {
+                if other_id == id { continue }
+                let .Some(other) = operation_cache(other_id) else { continue }
+                if other.key != "cache.${p.alias}" && other.key != "logs.${p.alias}" { continue }
+                let other_op = child_dir(base, other_id, user, true)?
+                defer std.os.DirFd.close_quiet(move other_op)
+                let still_staged = node_at(other_op, payload(other.key))? is .Some(_) &&
+                    node_at(other_op, "restored")? is .None &&
+                    node_at(other_op, "trashed")? is .None
+                if still_staged {
+                    fail Refusal.Blocked("Restore staged ${p.name} cache or logs first ($other_id), or trash them before restoring the app.")
+                }
+            }
+        }
+    }
     let record = read_record(op, user)?
     let leaf = payload(cache.key)
     let staged = node_at(op, leaf)? is .Some(_)

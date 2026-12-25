@@ -285,6 +285,14 @@ priv fn classify_index(mut result: OrphanScan, move data: Audit, index: Option<s
     }
 }
 
+priv fn has_unreadable_match(home: str, data: Audit) -> bool needs { std.sys.Fs } {
+    for item in data.paths {
+        let st = try { std.sys.Fs.lstat("$home/${item.1}")? } catch { std.sys.IoError { .. } => return true }
+        if st.kind == .Dir && (st.mode & 0o500) != 0o500 { return true }
+    }
+    false
+}
+
 // An empty ID scans Library. Otherwise apply the same checks to that ID alone.
 priv fn find_orphans(home: str, dev: u64, ui: Screen, only: str) -> OrphanScan
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -311,6 +319,7 @@ priv fn find_orphans(home: str, dev: u64, ui: Screen, only: str) -> OrphanScan
         let data = audit(home, dev, app)
         if data.unknown > 0 { result.unchecked += 1; continue }
         if data.found == 0 { continue }
+        if has_unreadable_match(home, data) { result.unchecked += 1; continue }
         if owner_match(app.id, owners) { result.held += 1; continue }
         if !corroborated(data, !app.folder.is_empty() || staged_before(home, dev, app.id)) { result.weak += 1; continue }
         if lookups >= 64 { result.warnings.push("Spotlight check limit reached"); break }
