@@ -326,6 +326,38 @@ priv fn resolve_removal_key(home: str, name: str) -> Option<str>
     resolve_generic_key(home, name)
 }
 
+priv fn removable_services(home: str, r: Review) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in r.findings {
+        if item.kind != "Service" && item.kind != "Missing" { continue }
+        if svc_for_path(home, item.path) is .Some(cache) {
+            if !out.contains(cache.key) { out.push(cache.key) }
+        }
+    }
+    move out
+}
+
+priv fn removal_block_with_services(home: str, r: Review, expected: str, svc_keys: Vec<str>) -> str {
+    if !r.gaps.is_empty() { return "Incomplete discovery. Run verify and resolve the warnings first." }
+    let matches: u64 = 0
+    for item in r.findings {
+        if item.kind == "Running" { return "Quit the app and its helpers first." }
+        if item.kind == "Loaded" || item.kind == "Shared" || item.kind == "Unknown" {
+            return "Related or shared service found. Use the vendor's removal instructions."
+        }
+        if item.kind == "Service" || item.kind == "Missing" {
+            let covered = svc_for_path(home, item.path) is .Some(c) && svc_keys.contains(c.key)
+            if !covered { return "Related or shared service found. Use the vendor's removal instructions." }
+        }
+        if item.kind == "Outside Applications" || item.kind == "Bundle" {
+            if item.path != expected { return "Another installed copy was found. Keep its data." }
+            matches += 1
+        }
+    }
+    if !expected.is_empty() && matches != 1 { return "Expected exactly one application at the selected path." }
+    ""
+}
+
 priv fn remove_key(home: str, dev: u64, key: str, apply: bool, ui: Screen) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools } fails { std.sys.IoError } {
     let .Some(cache) = cache_for(key) else { return 2 }
@@ -344,7 +376,8 @@ priv fn remove_key(home: str, dev: u64, key: str, apply: bool, ui: Screen) -> u8
     let first_target = Browser { id: selected.id.clone(), folder: selected.folder.clone() }
     let first = investigate(home, dev, .Some(move first_target), false, ui, Set.new())
     std.sys.Stdio.write_out(review_text(first, ui, .None))?
-    let block = removal_block(first, app_path)
+    let svc_keys = removable_services(home, first)
+    let block = removal_block_with_services(home, first, app_path, svc_keys)
     if !block.is_empty() {
         if product_key(key) is .Some(p) {
             std.sys.Stdio.write_out("  Stopped: $block\n  Try purge-mac uninstall ${p.alias} for guided manual removal.\n")?
@@ -352,6 +385,35 @@ priv fn remove_key(home: str, dev: u64, key: str, apply: bool, ui: Screen) -> u8
             std.sys.Stdio.write_out("  Stopped: $block\n  Try purge-mac uninstall \"${cache.leaf}\" for guided manual removal.\n")?
         }
         return 1
+    }
+    if !svc_keys.is_empty() {
+        let needs_admin = svc_keys.any { k => svc_admin(k) }
+        std.sys.Stdio.write_out("\n  Associated background services to unload and stage first:\n")?
+        for sk in svc_keys {
+            if svc_cache(sk) is .Some(sc) {
+                std.sys.Stdio.write_out("    · ${original("~", sc)}${if svc_admin(sk) { "  (asks for your password)" } else { "" }}\n")?
+            }
+        }
+        if needs_admin && apply {
+            let reason = Tools.admin_ready(true)
+            if !reason.is_empty() {
+                std.sys.Stdio.eprintln("  Stopped: $reason")
+                return 1
+            }
+        }
+        if !apply && needs_admin {
+            std.sys.Stdio.write_out("  Note: Add --admin after --apply to unload system services.\n")?
+        }
+        std.sys.Stdio.write_out("\n")?
+        if apply {
+            for sk in svc_keys {
+                let sc = recover_command(home, dev, "clean", sk, true)
+                if sc != 0 {
+                    std.sys.Stdio.write_out("  Stopped before moving the app because a service was not staged.\n")?
+                    return sc
+                }
+            }
+        }
     }
     let code = recover_command(home, dev, "clean", key, apply)
     if code != 0 || !apply { return code }
@@ -465,7 +527,7 @@ priv fn menu(home: str, dev: u64, ui: Screen) -> u8
             if review_target(home, name) is .Some(p) { let _ = guided(home, dev, .Some(move p), false, ui, false)? }
             else { std.sys.Stdio.write_out("  Unknown app. Use its bundle ID.\n")? }
         } else if choice == "5" {
-            let _ = guided(home, dev, .None, false, ui, false)?
+            let _ = services_command(home, dev, ui, false)?
         } else if choice == "9" {
             let _ = access_report(home, dev, false, ui)?
         } else if choice == "10" {

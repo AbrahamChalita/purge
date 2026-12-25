@@ -240,7 +240,7 @@ priv fn product_target(key: str) -> Option<Cache> {
 }
 
 priv fn original(root: str, item: Cache) -> str {
-    if item.parent == "/Applications" { return "/Applications/${item.leaf}" }
+    if item.parent.starts_with("/") { return "${item.parent}/${item.leaf}" }
     if item.parent.is_empty() { return "$root/${item.leaf}" }
     "$root/${item.parent}/${item.leaf}"
 }
@@ -328,6 +328,7 @@ priv fn check_generic(home: str, dev: u64, ui: Screen, key: str, path: str, stag
 priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, staging: bool) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if generic_key(key) { return check_generic(home, dev, ui, key, path, staging) }
+    if svc_key(key) { return check_service(home, key, path, staging) }
     if orphan_key(key) { return check_orphan(home, dev, ui, key, path, staging) }
     if project_key(key) { return check_project(home, dev, key, path, staging, open_files()) }
     if item_key(key) { return check_item(key, path, staging, open_files()) }

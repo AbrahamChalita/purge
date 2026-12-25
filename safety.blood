@@ -9,6 +9,7 @@ priv struct Cache {
 
 priv fn cache_for(key: str) -> Option<Cache> {
     if generic_key(key) { return generic_cache_for(key) }
+    if svc_key(key) { return svc_cache(key) }
     if orphan_key(key) { return orphan_cache(key) }
     if project_key(key) { return project_cache(key) }
     if item_key(key) { return item_cache(key) }
@@ -62,7 +63,7 @@ priv struct Account { uid: u32, dev: u64, home: u64 }
 // Apps from the App Store and from installer packages belong to root. Everything
 // inside such a bundle must then belong to root too. Nothing else may.
 priv fn holder(st: std.sys.CStat, user: Account, key: str) -> Account {
-    if std.sys.stat_uid(st) == 0 && (key.starts_with("app.") || key.starts_with(GENERIC_GLOBAL)) {
+    if std.sys.stat_uid(st) == 0 && (key.starts_with("app.") || key.starts_with(GENERIC_GLOBAL) || svc_admin(key)) {
         Account { uid: 0, dev: user.dev, home: user.home }
     } else { user }
 }
@@ -129,6 +130,21 @@ priv fn check_root(st: std.sys.CStat, user: Account, key: str) fails { Refusal }
 
 priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.DirFd
     needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    if svc_admin(cache.key) {
+        let sub = cache.parent[1..cache.parent.len()].clone()
+        let dir = open_root("/", sub, user.dev)?
+        errdefer std.os.DirFd.close_quiet(move dir)
+        let st = dir.borrow().fstat()?
+        if std.sys.stat_uid(st) != 0 || (std.sys.stat_mode(st) & 0o002) != 0 {
+            fail Refusal.Blocked("Unexpected ${cache.parent} permissions.")
+        }
+        return move dir
+    }
+    if cache.key.starts_with("svc.user.") {
+        let library = child_dir(home, "Library", user, false)?
+        defer std.os.DirFd.close_quiet(move library)
+        return child_dir(library, "LaunchAgents", user, false)?
+    }
     if cache.parent == "/Applications" && (cache.key.starts_with("app.") || cache.key.starts_with(GENERIC_GLOBAL)) {
         let apps = open_root("/", "Applications", user.dev)?
         errdefer std.os.DirFd.close_quiet(move apps)

@@ -4,10 +4,13 @@ namespace purge
 // directly, without a shell. It asks for the password itself on the terminal,
 // and -k makes it ask every time and remember nothing.
 priv enum AdminJob {
-    // Rename one verified app between /Applications and the recovery folders.
+    // Rename one verified app or root-owned launch plist between its origin and recovery folders.
     Move { from: str, to: str },
     // Tell the macOS name service to drop its cache.
     FlushNames,
+    // Unload or reload a validated system launch agent or daemon.
+    Bootout { domain: str, path: str },
+    Bootstrap { domain: str, path: str },
 }
 
 priv const ADMIN_NOTE: str = "sudo asks for your password. Purge never sees or stores it."
@@ -20,6 +23,14 @@ priv fn admin_command(job: AdminJob) -> Option<Vec<str>> {
             .Some(["/bin/mv", "-n", "-h", from.clone(), to.clone()])
         },
         .FlushNames => .Some(["/usr/bin/killall", "-HUP", "mDNSResponder"]),
+        .Bootout { domain, path } => {
+            if !svc_domain_ok(domain, path) { return .None }
+            .Some(["/bin/launchctl", "bootout", domain.clone(), path.clone()])
+        },
+        .Bootstrap { domain, path } => {
+            if !svc_domain_ok(domain, path) { return .None }
+            .Some(["/bin/launchctl", "bootstrap", domain.clone(), path.clone()])
+        },
     }
 }
 
@@ -27,19 +38,51 @@ priv fn admin_app(path: str) -> bool {
     path.starts_with("/Applications/") && path.ends_with(".app") && path.split("/").len() == 3
 }
 
-priv fn admin_shelf(path: str) -> bool {
+priv fn admin_plist(path: str) -> bool {
+    for prefix in ["/Library/LaunchAgents/", "/Library/LaunchDaemons/"] {
+        if !path.starts_with(prefix) { continue }
+        let leaf = path[prefix.len()..path.len()]
+        if leaf.contains("/") || leaf.len() <= 6 || !leaf.ends_with(".plist") { return false }
+        return svc_stem_ok(leaf[0..(leaf.len() - 6)].clone())
+    }
+    false
+}
+
+priv fn admin_shelf_kind(path: str) -> u8 {
+    // 0 = invalid, 1 = /Applications bundle shelf, 2 = /Library/LaunchAgents|Daemons plist shelf
     let parts = path.split("/")
     let n = parts.len()
-    if n < 4 { return false }
-    let id = if parts[n - 1] == "payload.app" && n > 4 && parts[n - 3] == VAULT { parts[n - 2].clone() }
-        else if parts[n - 2] == ".Trash" && parts[n - 1].starts_with("Purge-") && parts[n - 1].ends_with(".app") {
-            parts[n - 1]["Purge-".len()..(parts[n - 1].len() - 4)].clone()
-        } else { return false }
-    operation_cache(id) is .Some(item) && item.parent == "/Applications"
+    if n < 4 { return 0 }
+    let leaf = parts[n - 1]
+    if leaf == "payload.app" && n > 4 && parts[n - 3] == VAULT {
+        if operation_cache(parts[n - 2]) is .Some(item) && item.parent == "/Applications" { return 1 }
+        return 0
+    }
+    if leaf == "payload" && n > 4 && parts[n - 3] == VAULT {
+        if operation_cache(parts[n - 2]) is .Some(item) && svc_admin(item.key) { return 2 }
+        return 0
+    }
+    if parts[n - 2] == ".Trash" && leaf.starts_with("Purge-") {
+        if leaf.ends_with(".app") {
+            let id = leaf["Purge-".len()..(leaf.len() - 4)].clone()
+            if operation_cache(id) is .Some(item) && item.parent == "/Applications" { return 1 }
+            return 0
+        }
+        let id = leaf["Purge-".len()..leaf.len()].clone()
+        if operation_cache(id) is .Some(item) && svc_admin(item.key) { return 2 }
+    }
+    0
 }
 
 priv fn admin_route(from: str, to: str) -> bool {
-    (admin_app(from) && admin_shelf(to)) || (admin_shelf(from) && admin_app(to)) || (admin_shelf(from) && admin_shelf(to) && from != to)
+    let fa = admin_app(from)
+    let ta = admin_app(to)
+    let fp = admin_plist(from)
+    let tp = admin_plist(to)
+    let fs = admin_shelf_kind(from)
+    let ts = admin_shelf_kind(to)
+    (fa && ts == 1) || (fs == 1 && ta) || (fs == 1 && ts == 1 && from != to) ||
+        (fp && ts == 2) || (fs == 2 && tp) || (fs == 2 && ts == 2 && from != to)
 }
 
 priv fn run_admin(job: AdminJob) -> bool needs { std.sys.Process } {

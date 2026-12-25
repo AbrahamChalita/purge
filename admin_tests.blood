@@ -46,6 +46,8 @@ priv layer HopTools(works: bool): Tools needs { std.sys.Fs } {
     fn sealed(_key: str, _path: str) -> bool { true }
     fn identity(_path: str) -> Option<AppIdentity> { .None }
     fn admin_ready(_fresh: bool) -> str { "" }
+    fn unload_service(_key: str, _path: str) -> Option<bool> { .Some(false) }
+    fn reload_service(_key: str, _path: str) -> bool { true }
     fn admin_move(from: str, to: str) -> bool {
         if !works || admin_command(.Move { from: from.clone(), to: to.clone() }) is .None { return false }
         try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }

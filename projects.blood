@@ -92,6 +92,7 @@ priv fn project_from_path(home: str, value: str) -> Option<str> needs { std.sys.
 
 // Shown and typed in place of the encoded key.
 priv fn key_label(key: str) -> str {
+    if svc_cache(key) is .Some(item) { return item.leaf.clone() }
     if item_cache(key) is .Some(item) { return item.leaf.clone() }
     if web_index(key) is .Some(i) && web_cache(key) is .Some(item) { return "${WEB_BROWSERS[i].name} ${item.leaf}" }
     if desk_kind(key) is .Some(kind) && desk_cache(key) is .Some(item) {

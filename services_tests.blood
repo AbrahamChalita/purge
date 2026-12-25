@@ -1,0 +1,160 @@
+namespace purge
+
+priv layer FakeSvcTools(loaded: bool, unload_ok: bool): Tools {
+    let unloaded: Atomic<u64> = Atomic.new(0u64)
+    let reloaded: Atomic<u64> = Atomic.new(0u64)
+    fn idle(_key: str) -> bool { true }
+    fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
+    fn sealed(_key: str, _path: str) -> bool { true }
+    fn identity(_path: str) -> Option<AppIdentity> { .None }
+    fn admin_ready(_fresh: bool) -> str { "Not in tests." }
+    fn admin_move(_from: str, _to: str) -> bool { false }
+    fn unload_service(_key: str, _path: str) -> Option<bool> {
+        if !unload_ok { return .None }
+        if loaded {
+            let _ = unloaded.fetch_add(1, .Relaxed)
+            return .Some(true)
+        }
+        .Some(false)
+    }
+    fn reload_service(_key: str, _path: str) -> bool {
+        let _ = reloaded.fetch_add(1, .Relaxed)
+        true
+    }
+}
+
+test "service keys encode fixed launchd folders and reject Apple or unsafe names" {
+    let .Some(user) = svc_item(0, "org.example.agent") else { assert false; return }
+    let .Some(agent) = svc_item(1, "org.example.sysagent") else { assert false; return }
+    let .Some(daemon) = svc_item(2, "org.example.daemon") else { assert false; return }
+    assert svc_key(user.key) && !svc_admin(user.key) && file_item(user.key)
+    assert svc_admin(agent.key) && svc_admin(daemon.key)
+    assert user.parent == "Library/LaunchAgents" && user.leaf == "org.example.agent.plist"
+    assert agent.parent == "/Library/LaunchAgents" && daemon.parent == "/Library/LaunchDaemons"
+    for item in [user.clone(), agent.clone(), daemon.clone()] {
+        let .Some(decoded) = cache_for(item.key) else { assert false; return }
+        assert decoded.key == item.key && decoded.parent == item.parent && decoded.leaf == item.leaf
+        assert operation_cache("1798086659027470000-${item.key}") is .Some(_)
+    }
+    assert original("/Users/me", user) == "/Users/me/Library/LaunchAgents/org.example.agent.plist"
+    assert original("/Users/me", daemon) == "/Library/LaunchDaemons/org.example.daemon.plist"
+    assert svc_for_path("/Users/me", "/Users/me/Library/LaunchAgents/org.example.agent.plist") is .Some(_)
+    assert svc_for_path("/Users/me", "/Library/LaunchDaemons/com.apple.spotlight.plist") is .None
+    assert svc_for_path("/Users/me", "/Library/LaunchDaemons/nested/org.example.plist") is .None
+    for bad in ["com.apple.foo", "COM.APPLE.bar", ".hidden", "a/b", "a..b", "foo.plist", "payload", "Purge-123", ""] {
+        assert !svc_stem_ok(bad)
+    }
+    for bad in ["svc.user.", "svc.root.YQ", "svc.user.a=b", "svc.user.not-canonical!"] {
+        assert cache_for(bad) is .None
+    }
+}
+
+test "administrator commands validate system launchctl jobs and plist routes" {
+    let daemon = "/Library/LaunchDaemons/org.example.daemon.plist"
+    let sys_agent = "/Library/LaunchAgents/org.example.agent.plist"
+    assert admin_command(.Bootout { domain: "system", path: daemon.clone() }) ==
+        .Some(["/bin/launchctl", "bootout", "system", daemon.clone()])
+    assert admin_command(.Bootstrap { domain: "system", path: daemon.clone() }) ==
+        .Some(["/bin/launchctl", "bootstrap", "system", daemon.clone()])
+    assert admin_command(.Bootout { domain: "gui/501", path: sys_agent.clone() }) ==
+        .Some(["/bin/launchctl", "bootout", "gui/501", sys_agent.clone()])
+    assert admin_command(.Bootstrap { domain: "gui/501", path: sys_agent.clone() }) ==
+        .Some(["/bin/launchctl", "bootstrap", "gui/501", sys_agent.clone()])
+    // Wrong domain, Apple plists, nested paths, and user agents must all be rejected.
+    assert admin_command(.Bootout { domain: "gui/501", path: daemon.clone() }) is .None
+    assert admin_command(.Bootout { domain: "system", path: sys_agent.clone() }) is .None
+    assert admin_command(.Bootout { domain: "system", path: "/Library/LaunchDaemons/com.apple.foo.plist" }) is .None
+    assert admin_command(.Bootout { domain: "gui/abc", path: sys_agent.clone() }) is .None
+    assert admin_command(.Bootout { domain: "gui/501", path: "/Users/me/Library/LaunchAgents/org.example.plist" }) is .None
+    let .Some(item) = svc_item(2, "org.example.daemon") else { assert false; return }
+    let id = "1798086659027470000-${item.key}"
+    let vault = "/Users/me/$VAULT/$id/payload"
+    let trash = "/Users/me/.Trash/${trash_leaf(id, item.key)}"
+    assert admin_command(.Move { from: daemon.clone(), to: vault.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", daemon.clone(), vault.clone()])
+    assert admin_command(.Move { from: vault.clone(), to: daemon.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", vault.clone(), daemon.clone()])
+    assert admin_command(.Move { from: vault.clone(), to: trash.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", vault.clone(), trash.clone()])
+    // Cross-kind moves (plist to app shelf or vice versa) must be rejected.
+    assert admin_command(.Move { from: daemon.clone(), to: "/Users/me/$VAULT/$id/payload.app" }) is .None
+    assert admin_command(.Move { from: "/Applications/Foo.app", to: vault.clone() }) is .None
+}
+
+test "user launch agent stages, records was_loaded, trashes and restores with reload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, FakeSvcTools(true, true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-svc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.make_dir_all("$home/Library/LaunchAgents")?
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let plist_path = "$home/Library/LaunchAgents/org.example.agent.plist"
+        let body = "<plist version=\"1.0\"><dict><key>Label</key><string>org.example.agent</string><key>Program</key><string>/usr/bin/true</string></dict></plist>"
+        std.sys.write_text(plist_path, body)?
+        let .Some(item) = svc_item(0, "org.example.agent") else { assert false; return }
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage ${item.leaf}\n")
+        assert recover_command(home, dev, "clean", item.key, true) == 0
+        assert path_state(plist_path, .File) is .Missing
+        let entries = std.sys.Fs.list_lossless("$home/$VAULT")?.entries
+        assert entries.len() == 1
+        let id = entries[0].name.clone()
+        assert path_state("$home/$VAULT/$id/was_loaded", .Dir) is .Present
+        assert std.sys.Fs.read_text("$home/$VAULT/$id/payload")? == body
+        std.sys.Stdio.CaptureControl.feed_text("trash $id\n")
+        assert recover_command(home, dev, "trash", id, true) == 0
+        assert path_state("$home/.Trash/Purge-$id", .File) is .Present
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert std.sys.Fs.read_text(plist_path)? == body
+        // An unloaded plist must not record was_loaded.
+        provide { FakeSvcTools(false, true) } {
+            std.sys.Stdio.CaptureControl.feed_text("stage ${item.leaf}\n")
+            assert recover_command(home, dev, "clean", item.key, true) == 0
+            let list = std.sys.Fs.list_lossless("$home/$VAULT")?.entries
+            let second = ""
+            for e in list { if e.name != id { second = e.name.clone() } }
+            assert !second.is_empty() && path_state("$home/$VAULT/$second/was_loaded", .Dir) is .Missing
+            std.sys.Stdio.CaptureControl.feed_text("undo $second\n")
+            assert recover_command(home, dev, "undo", second, true) == 0
+            assert std.sys.Fs.read_text(plist_path)? == body
+        }
+    }
+}
+
+test "failed service unload leaves the launch agent plist in place" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, FakeSvcTools(true, false), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-svc-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.make_dir_all("$home/Library/LaunchAgents")?
+        let plist_path = "$home/Library/LaunchAgents/org.example.stuck.plist"
+        std.sys.write_text(plist_path, "<plist version=\"1.0\"><dict><key>Label</key><string>org.example.stuck</string></dict></plist>")?
+        let .Some(item) = svc_item(0, "org.example.stuck") else { assert false; return }
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage ${item.leaf}\n")
+        assert recover_command(home, dev, "clean", item.key, true) == 1
+        assert path_state(plist_path, .File) is .Present
+    }
+}
+
+test "app removal allows removable external launch agents while blocking shared or unknown jobs" {
+    let home = "/Users/me"
+    let r = Review { id: "org.example.app" }
+    finding(mut r, "Bundle", "/Applications/Example.app", "verified")
+    finding(mut r, "Service", "$home/Library/LaunchAgents/org.example.app.helper.plist", "idle")
+    let keys = removable_services(home, r)
+    assert keys.len() == 1
+    assert removal_block_with_services(home, r, "/Applications/Example.app", keys).is_empty()
+    // Adding a shared updater or label-only job must still block automatic app removal.
+    finding(mut r, "Shared", "/Library/LaunchAgents/com.google.keystone.agent.plist", "shared")
+    assert !removal_block_with_services(home, r, "/Applications/Example.app", keys).is_empty()
+    let _ = r.findings.pop()?
+    finding(mut r, "Loaded", "org.example.app.daemon", "label only")
+    assert !removal_block_with_services(home, r, "/Applications/Example.app", keys).is_empty()
+    let _ = r.findings.pop()?
+    finding(mut r, "Unknown", "$home/Library/LaunchAgents/org.example.unknown.plist", "unresolved")
+    assert !removal_block_with_services(home, r, "/Applications/Example.app", keys).is_empty()
+}

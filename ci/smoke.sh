@@ -55,6 +55,7 @@ run 0 installers --json; has '"path":"Downloads/Fixture.dmg"'; has '"eligible":t
 run 0 status --json; has '"memory_total_bytes":'; valid_json
 run 0 status; has "Memory"
 run 0 optimize --json; has '"name":"Settings files","status":"ok"'; valid_json
+run 0 services --json; has '"services":'; valid_json
 run 0 optimize thumbnails; has "Preview only"
 run 0 projects --json; has '"path":"code/app/node_modules"'; has '"eligible":true'; valid_json
 run 0 clean "$app/node_modules"; has "Preview only"
@@ -69,6 +70,7 @@ run 2 optimize dns --admin
 run 2 clean pip --apply --admin
 run 2 optimize unknown
 run 2 clean "$HOME/Library"
+run 2 clean svc.user.invalid
 run 2 explore "$HOME/missing"
 run 2 unknown
 run 2 --version extra

@@ -88,6 +88,7 @@ priv fn history(home: std.os.DirFd, user: Account) -> str needs { std.os.Libc } 
 }
 
 priv fn busy(key: str, processes: str) -> bool {
+    if svc_key(key) { return false }
     let owner = if orphan_cache(key) is .Some(item) { std.text.ascii_lower_str(item.leaf) } else { "" }
     for line in processes.lines() {
         if !owner.is_empty() && std.text.ascii_lower_str(line).contains(owner) { return true }
@@ -118,6 +119,9 @@ priv service Tools {
     // undo and Trash only finish what an earlier opt-in began.
     fn admin_ready(fresh: bool) -> str
     fn admin_move(from: str, to: str) -> bool
+    // Some(true) if loaded and unloaded, Some(false) if already unloaded, None on failure.
+    fn unload_service(key: str, path: str) -> Option<bool>
+    fn reload_service(key: str, path: str) -> bool
 }
 
 priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
@@ -138,6 +142,8 @@ priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs 
     }
     fn admin_ready(fresh: bool) -> str { admin_block(admin || !fresh) }
     fn admin_move(from: str, to: str) -> bool { run_admin(.Move { from: from.clone(), to: to.clone() }) }
+    fn unload_service(key: str, path: str) -> Option<bool> { live_unload_service(key, path, admin) }
+    fn reload_service(key: str, path: str) -> bool { live_reload_service(key, path) }
 }
 
 priv fn require_idle(key: str) needs { Tools } fails { Refusal } {
@@ -353,7 +359,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     let leaf = payload(cache.key)
     say(gate, "\n  ◆ Purge  /  Stage ${key_label(cache.key)}\n\n  Inspecting $label…\n")?
     check_protected(home, path, original(path, cache))?
-    writable(parent, cache.parent)?
+    if !svc_admin(cache.key) { writable(parent, cache.parent)? }
     if node_at(home, VAULT)? is .None { writable(home, "your home directory")? }
     else {
         let vault = child_dir(home, VAULT, user, true)?
@@ -372,6 +378,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     let block = Tools.authorize(cache.key, original(path, cache), true)
     if !block.is_empty() { fail Refusal.Blocked(block) }
     let warning = if bundle_key(cache.key) { "Moves only the signed app. Keep personal data, settings and services. Prefer a vendor uninstaller if available." }
+        else if svc_key(cache.key) { svc_note(cache.key) }
         else if project_key(cache.key) { project_note(cache.key) }
         else if item_key(cache.key) { item_note(cache.key) }
         else if desk_key(cache.key) { desk_note(cache.key) }
@@ -409,6 +416,12 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     verify_location(home, VAULT, base, user)?
     verify_location(base, id, op, user)?
     verify_item(parent, cache.leaf, source, cache.key, user)?
+    if svc_key(cache.key) {
+        let .Some(was_loaded) = Tools.unload_service(cache.key, original(path, cache)) else {
+            fail Refusal.Blocked("Could not unload service before moving its plist. Nothing was moved.")
+        }
+        if was_loaded { make_private(op, "was_loaded")? }
+    }
     let route = Route { home: path.clone(), id: id.clone(), parent: parent_ino }
     review_move(route, parent, cache.leaf, op, leaf, op, user, plan, cache, "staged", gate)?
     say(gate, "  Staged and verified. ID: $id\n  Run purge-mac undo to restore or purge-mac trash after testing.\n\n")?
@@ -439,7 +452,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     let dest = if undo { cache.leaf.clone() } else { trash_name.clone() }
     say(gate, "\n  ◆ Purge  /  $action $id\n\n  $from\n  → $to\n")?
     writable(src, from)?
-    writable(dst, to)?
+    if !(undo && svc_admin(cache.key)) { writable(dst, to)? }
     writable(op, "the recovery journal")?
     if node_at(dst, dest)? is .Some(_) { fail Refusal.Blocked("Destination occupied. Nothing will be replaced.") }
     let source = open_item(src, name, cache.key, user)?
@@ -475,6 +488,13 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     if read_record(op, user)? != record { fail Refusal.Blocked("Receipt changed during review.") }
     verify_item(src, name, source, cache.key, user)?
     review_move(route, src, name, dst, dest, op, user, plan, cache, if undo { "restored" } else { "trashed" }, gate)?
+    if undo && svc_key(cache.key) && node_at(op, "was_loaded")? is .Some(_) {
+        if Tools.reload_service(cache.key, original(path, cache)) {
+            say(gate, "  Reloaded service in launchd.\n")?
+        } else {
+            say(gate, "  Plist restored, but reloading the service in launchd failed.\n")?
+        }
+    }
     say(gate, "  Verified: $to\n\n")?
 }
 
