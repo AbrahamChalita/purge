@@ -9,6 +9,7 @@ priv struct Cache {
 
 priv fn cache_for(key: str) -> Option<Cache> {
     if generic_key(key) { return generic_cache_for(key) }
+    if orphan_key(key) { return orphan_cache(key) }
     match key {
         "go" => .Some(Cache { key: "go", parent: "Library/Caches", leaf: "go-build" }),
         "npm" => .Some(Cache { key: "npm", parent: ".npm", leaf: "_cacache" }),
@@ -151,6 +152,7 @@ priv fn names_in(dir: std.os.DirFd, mut buffer: std.bytes.Bytes) -> Vec<str>
 }
 
 priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
+    if orphan_key(key) { return orphan_entry(name, folder) }
     if key == "bun" { return depth == 0 && !folder && bun_output(name) }
     if key == "pnpm" { return registry_entry(name, depth, folder) }
     if key == "node-gyp" { return header_entry(name, depth, folder) }
@@ -192,6 +194,7 @@ priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool)
 priv struct TreeCheck {
     files: u64 = 0,
     allocated: u64 = 0,
+    newest: i64 = 0,
     hash: std.hash.Blake3 = std.hash.Blake3.new(),
     buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
@@ -231,6 +234,7 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
             fail Refusal.Blocked("Unrecognized or protected $key entry: $name. Kept in place.")
         }
         tree.hash.update("$depth:${name.len()}:$name:${m.inode}:${m.mode}:${m.len}:${m.modified.ns}:${m.changed.ns};")
+        if m.modified.ns > tree.newest { tree.newest = m.modified.ns }
         if folder {
             let child = child_dir(dir, name, user, false)?
             defer std.os.DirFd.close_quiet(move child)
@@ -252,6 +256,7 @@ priv struct Plan {
     changed: i64,
     files: u64,
     allocated: u64,
+    newest: i64,
     digest: str,
 }
 
@@ -260,7 +265,7 @@ priv fn snapshot_cache(dir: std.os.DirFd, key: str, user: Account) -> Plan
     let st = dir.borrow().fstat()?
     check_node(st, user, .Dir)?
     let m = std.sys.stat_meta(st)
-    let tree = TreeCheck {}
+    let tree = TreeCheck { newest: m.modified.ns }
     // Renaming changes the root ctime, but not its descendants' metadata.
     tree.hash.update("$key:${user.uid}:${user.dev}:${user.home}:${m.inode}:${m.mode}:${m.modified.ns};")
     fingerprint(dir, user, key, "", 0, mut tree)?
@@ -268,5 +273,5 @@ priv fn snapshot_cache(dir: std.os.DirFd, key: str, user: Account) -> Plan
     if std.sys.stat_meta(dir.borrow().fstat()?) != m { fail Refusal.Blocked("Cache changed during review.") }
     let digest = ""
     std.enc.push_hex(mut digest, tree.hash.finish(), 32)
-    Plan { inode: m.inode, changed: m.changed.ns, files: tree.files, allocated: tree.allocated, digest: move digest }
+    Plan { inode: m.inode, changed: m.changed.ns, files: tree.files, allocated: tree.allocated, newest: tree.newest, digest: move digest }
 }

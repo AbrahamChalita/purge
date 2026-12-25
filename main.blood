@@ -1,6 +1,6 @@
 namespace purge
 
-priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  clean [KEY]              Choose a cache, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  doctor                   Inspect services and unusual app paths.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move. All moves require typed confirmation.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
+priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  clean [KEY]              Choose a cache, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  doctor                   Inspect services and unusual app paths.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move. All moves require typed confirmation.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP,\norphan.cache.ID, orphan.logs.ID.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
 priv const MONTH_NS: i64 = 2_592_000_000_000_000
 
 priv struct Row {
@@ -192,7 +192,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
                          walk.DarwinBulkSys, std.tasks.PoolTasks } { menu(home, dev, ui)? }
     }
     if cmd == "access" { return provide { std.os.Libc } { access_report(home, dev, arg == .Some("--trash"), ui)? } }
-    if cmd == "orphans" { return orphans(home, dev, ui, json, false)? }
+    if cmd == "orphans" { return orphan_status(orphans(home, dev, ui, json, false)?) }
     if change || cmd == "history" {
         return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
             actions(home, dev, cmd, arg ?? "", apply, ui)?

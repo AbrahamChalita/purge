@@ -113,11 +113,25 @@ While a catalog app bundle is staged and no installed copy is detected, `clean c
 This read-only scan needs no app name. It looks for bundle identifiers in ten `~/Library` locations: Application Support, Caches, Logs, Containers, WebKit, HTTPStorages, Cookies, Preferences, SyncedPreferences and Saved Application State. Purge also checks the mapped app and browser folders. It reads names and metadata, leaving profile and cookie contents alone.
 
 - An unfamiliar ID needs matches in at least two separate Library directories. A mapped product can appear with just one match, including a profile. Keep profiles: they can contain personal data.
-- Purge withholds IDs with evidence of an owner from top-level Applications folders, staged bundles, running apps, launch jobs or Spotlight. It also excludes common helper, credential and shared identifiers. Name matching and stale index entries can hide genuine leftovers.
-- Incomplete app or service inventory stops the scan. Unreadable data paths withhold affected IDs. Incomplete directory listings, links, failed Spotlight queries and discovery limits produce a partial result. Limits include 512 seed IDs, 512 bundle paths, 256 service plists and 64 Spotlight queries.
+- Purge withholds IDs with evidence of an owner from top-level Applications folders, staged bundles, running apps, launch jobs, Spotlight or an installed command with a matching name. Commands are read by name from `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/go/bin`, `/usr/local/bin` and `/opt/homebrew/bin`: a command can keep using data after its app is gone. It also excludes common helper, credential and shared identifiers. Name matching and stale index entries can hide genuine leftovers.
+- Incomplete app or service inventory, or a Spotlight index that reports no apps at all, stops the scan. Unreadable data paths withhold affected IDs. Incomplete directory listings, links, failed Spotlight queries and discovery limits produce a partial result. Limits include 512 seed IDs, 512 bundle paths, 256 service plists and 64 Spotlight queries.
 - A candidate may still belong to a shared tool, unindexed app, external installation or another version. Trash is excluded. Purge cannot prove that an app was uninstalled or that data is safe to remove.
 
-Results are ordered by matched path count. Select a number under menu **10** for a fresh detailed review, or run `./purge-mac verify BUNDLE_ID`. There is no `--apply` for `orphans`. Exit codes: `0` no candidates, `1` partial, `2` invalid invocation or home, `3` candidates found with no reported gaps. Reports may reveal app usage; redact them before sharing.
+Results are ordered by matched path count. Select a number under menu **10** for a fresh detailed review, or run `./purge-mac verify BUNDLE_ID`. `orphans` itself never moves anything. Exit codes: `0` no candidates, `1` partial, `2` invalid invocation or home, `3` candidates found with no reported gaps. Reports may reveal app usage; redact them before sharing.
+
+### Stage a leftover cache or log folder
+
+```sh
+./purge-mac clean orphan.cache.org.example.App           # Preview only
+./purge-mac clean orphan.logs.org.example.App --apply    # Check again, then ask for confirmation
+```
+
+Menu **10** offers the same choice after the detailed review, and JSON lists eligible keys as `clean_keys`. Only `~/Library/Caches/<ID>` and `~/Library/Logs/<ID>` have a key. Profiles, containers, cookies, web data, preferences and mapped vendor folders stay in place.
+
+- The preview and the final check each repeat the whole ownership scan for that ID, then the uninstall review for copies, processes and services. Any owner, gap or weak match stops the move.
+- The folder must have been unchanged for 24 hours, and the preview shows its last change. This is a sign of disuse, not proof.
+- One nested app or installer, credential, browser store, office document, key file, repository, link, hard link or entry owned by someone else keeps the whole folder in place. These are name checks. They cannot recognize every personal file an app might put in a cache.
+- A staged folder uses the same private receipt, `undo` and `trash` as other caches. `undo` does not require the app to be absent, so you can restore after reinstalling it, provided the original path is free. `trash` does not repeat the ownership check.
 
 ## Review an uninstall
 
@@ -221,7 +235,7 @@ The comparison below uses [Mole's public README at `1ca807b`](https://github.com
 | Task | Purge | Mole |
 | --- | --- | --- |
 | Find large caches | 14 fixed developer locations, age, logical and allocated sizes, keyboard navigation, JSON | Interactive disk explorer, arbitrary directories, large files and JSON |
-| Clean up | Eight developer targets plus limited app logs and caches | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
+| Clean up | Eight developer targets, limited app logs and caches, and leftover cache or log folders with no owner found | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
 | Recover | Private history and `undo` picker for verified staged or trashed items when the original path is free | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
 | Uninstall | Ten pinned products plus generic plain Developer ID-signed apps, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
 | Maintain the Mac | Read-only checks for unusual apps and background services | System health dashboard, optimization, universal binary slimming and other maintenance commands |

@@ -332,6 +332,37 @@ priv fn remove_named(home: str, dev: u64, name: str, apply: bool, ui: Screen) ->
     remove_key(home, dev, key, apply, ui)?
 }
 
+priv fn orphan_menu(home: str, dev: u64, ui: Screen) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools } fails { std.sys.IoError } {
+    let result = orphans(home, dev, ui, false, true)?
+    if result.candidates.is_empty() { return orphan_status(result) }
+    let names: Vec<str> = []
+    for item in result.candidates { names.push(item.id.clone()) }
+    let name = pick(names)?
+    let .Some(app) = target_for(name) else { return orphan_status(result) }
+    let _ = guided(home, dev, .Some(move app), false, ui, false)?
+    let options: Vec<str> = []
+    std.sys.Stdio.write_out("  ◆ Leftover caches and logs\n\n")?
+    for data in result.candidates {
+        if data.id != name { continue }
+        for key in orphan_keys(data) {
+            let .Some(item) = cache_for(key) else { continue }
+            let reason = folder_block(home, dev, item)
+            if !reason.is_empty() { std.sys.Stdio.write_out("  · ${original("~", item)}  ·  $reason\n")?; continue }
+            options.push(key.clone())
+            std.sys.Stdio.write_out("  ${options.len()}. ${original("~", item)}\n")?
+        }
+    }
+    if options.is_empty() {
+        std.sys.Stdio.write_out("  Nothing to stage. Personal data and settings stay in place.\n")?
+        return orphan_status(result)
+    }
+    std.sys.Stdio.write_out("\n  Personal data and settings stay in place. Ownership is checked again before a move.\n")?
+    let key = pick(options)?
+    if key.is_empty() { return orphan_status(result) }
+    recover_command(home, dev, "clean", key, true)
+}
+
 priv fn actions(home: str, dev: u64, cmd: str, arg: str, apply: bool, ui: Screen) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
             Progress, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -373,7 +404,7 @@ priv fn menu(home: str, dev: u64, ui: Screen) -> u8
         } else if choice == "9" {
             let _ = access_report(home, dev, false, ui)?
         } else if choice == "10" {
-            let _ = orphans(home, dev, ui, false, true)?
+            let _ = orphan_menu(home, dev, ui)?
         } else {
             let cmd = match choice {
                 "2" => "clean", "3" => "remove", "6" => "history", "7" => "undo", "8" => "trash",

@@ -244,10 +244,9 @@ priv fn generic_target(id: str, stem: str) -> Option<Browser> {
     .Some(move app)
 }
 
-priv fn generic_recovery_path(home: str, cache: Cache, path: str) -> bool {
-    if !generic_key(cache.key) { return false }
+priv fn recovery_path(home: str, cache: Cache, path: str) -> bool {
     let vault = "$home/$VAULT/"
-    let payload_suffix = "/payload.app"
+    let payload_suffix = "/${payload(cache.key)}"
     if path.starts_with(vault) && path.ends_with(payload_suffix) &&
         path.len() > vault.len() + payload_suffix.len() {
         let id = path[vault.len()..(path.len() - payload_suffix.len())]
@@ -256,7 +255,7 @@ priv fn generic_recovery_path(home: str, cache: Cache, path: str) -> bool {
         return item.key == cache.key
     }
     let trash = "$home/.Trash/Purge-"
-    let suffix = ".app"
+    let suffix = if bundle_key(cache.key) { ".app" } else { "" }
     if path.starts_with(trash) && path.ends_with(suffix) &&
         path.len() > trash.len() + suffix.len() {
         let id = path[trash.len()..(path.len() - suffix.len())]
@@ -272,7 +271,7 @@ priv fn check_generic(home: str, dev: u64, ui: Screen, key: str, path: str, stag
     let .Some(cache) = cache_for(key) else { return "Unsupported generic app key." }
     if staging {
         if path != original(home, cache) { return "Unexpected app path." }
-    } else if !generic_recovery_path(home, cache, path) {
+    } else if !recovery_path(home, cache, path) {
         return "Unexpected app path."
     }
     if key.starts_with(GENERIC_GLOBAL) {
@@ -298,6 +297,7 @@ priv fn check_generic(home: str, dev: u64, ui: Screen, key: str, path: str, stag
 priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, staging: bool) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if generic_key(key) { return check_generic(home, dev, ui, key, path, staging) }
+    if orphan_key(key) { return check_orphan(home, dev, ui, key, path, staging) }
     let .Some(p) = product_key(key) else { return "" }
     if key.starts_with("app.") {
         let .Some(login) = capture("/usr/bin/id", ["-un"]) else { return "Login unavailable." }

@@ -87,3 +87,171 @@ test "Spotlight failures and stale hits cannot become orphan candidates" {
     assert !orphan_text(scan, Screen {}, true).contains("Library/Caches")
     assert orphan_text(scan, Screen {}, false).contains("Library/Caches")
 }
+
+test "leftover keys name only a validated ID in Caches or Logs" {
+    let .Some(cache) = cache_for("orphan.cache.io.vendor.My-App") else { assert false; return }
+    assert original("/Users/me", cache) == "/Users/me/Library/Caches/io.vendor.My-App"
+    let .Some(logs) = cache_for("orphan.logs.org.mozilla.firefox") else { assert false; return }
+    assert original("/Users/me", logs) == "/Users/me/Library/Logs/org.mozilla.firefox"
+    for key in ["orphan.", "orphan.cache.", "orphan.cache.firefox", "orphan.cache.ORG.mozilla.firefox", "orphan.cache.*",
+                "orphan.cache.io.vendor/../x", "orphan.cache.com.apple.finder", "orphan.cache.net.app",
+                "orphan.cache.org.vendor.helper", "orphan.cache.com.1password.1password", "orphan.data.io.vendor.App",
+                "orphan.settings.io.vendor.App", "orphan.cache.io.vendor.${std.text.repeat("a", ORPHAN_ID_MAX)}"] {
+        assert cache_for(key) is .None
+        assert operation_cache("1798086659027470000-$key") is .None
+    }
+    let long = "orphan.cache.io.v.${std.text.repeat("a", ORPHAN_ID_MAX - 5)}"
+    assert operation_cache("1798086659027470000-$long") is .Some(_)
+    assert trash_leaf("1798086659027470000-$long", long).len() <= 255
+}
+
+test "only cache and log folders of a candidate get a key" {
+    provide { std.sys.MemFs } {
+        for dir in ["Caches", "Logs", "Containers", "WebKit", "HTTPStorages", "Application Support"] {
+            std.sys.Fs.make_dir_all("/home/Library/$dir/org.test.Gone")?
+        }
+        let keys = orphan_keys(audit("/home", 0, Browser { id: "org.test.Gone", folder: "" }))
+        assert keys.len() == 2
+        assert keys.contains("orphan.cache.org.test.Gone") && keys.contains("orphan.logs.org.test.Gone")
+        std.sys.Fs.make_dir_all("/home/Library/Application Support/Firefox")?
+        assert orphan_keys(audit("/home", 0, Browser { id: "org.mozilla.firefox", folder: "Firefox" })).is_empty()
+    }
+}
+
+test "leftover folders with programs, credentials, documents or browser stores stay in place" {
+    let key = "orphan.cache.io.vendor.App"
+    for name in ["Cookies", "Login Data", "key4.db", "Update.APP", "Report.docx", "id_ed25519", "wallet.dat", "server.pem", "Backups"] {
+        assert !cache_entry(key, "x", name, 3, false)
+    }
+    assert !cache_entry(key, "", ".git", 1, true) && !cache_entry(key, "", "project.git", 1, true)
+    for name in ["Cache.db", "Cache.db-wal", "f_00001", "data_0", "index", "main.log"] { assert cache_entry(key, "", name, 1, false) }
+    assert cache_entry(key, "", "fsCachedData", 0, true)
+    assert busy(key, "/Users/me/Library/Caches/IO.vendor.App/helper\n")
+    assert !busy(key, "/usr/bin/other\n")
+}
+
+test "installed commands protect data after their app bundle is gone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.local/bin")?
+        std.sys.write_text("/home/.local/bin/Starlight", "")?
+        let owners = Owners {}
+        assert command_names("/home/.local/bin", mut owners)
+        assert command_names("/home/absent", mut owners)
+        assert !command_names("/home/.local/bin/Starlight", mut owners)
+        assert owner_match("com.starlight.browser", owners)
+        assert owner_match("io.vendor.Starlight", owners)
+        assert !owner_match("io.vendor.StarlightBeta", owners)
+        let _ = owners.commands.insert("com")
+        assert !owner_match("com.vendor.other", owners)
+    }
+}
+
+test "an unavailable Spotlight index and any uncertain result block a move" {
+    assert index_works(.Some("359\n"))
+    assert !index_works(.Some("0\n")) && !index_works(.Some("")) && !index_works(.Some("error")) && !index_works(.None)
+    let good = OrphanScan {}
+    assert !orphan_block(good).is_empty()
+    good.candidates.push(Audit { id: "org.test.Gone", found: 2 })
+    assert orphan_block(good).is_empty()
+    good.held = 1
+    assert orphan_block(good).contains("may still own")
+    good.held = 0
+    good.weak = 1
+    assert !orphan_block(good).is_empty()
+    good.weak = 0
+    good.unchecked = 1
+    assert !orphan_block(good).is_empty()
+    good.unchecked = 0
+    good.warnings.push("Processes unavailable")
+    assert orphan_block(good).contains("Processes unavailable")
+}
+
+test "a staged cache keeps linking its ID until it is restored or recreated" {
+    provide { std.sys.MemFs } {
+        let op = "/home/$VAULT/1798086659027470000-orphan.cache.org.test.Gone"
+        std.sys.Fs.make_dir_all("$op/staged")?
+        std.sys.Fs.make_dir_all("/home/Library/Caches")?
+        assert staged_before("/home", 0, "org.test.Gone") && !staged_before("/home", 0, "org.test.Other")
+        std.sys.Fs.make_dir_all("/home/Library/Caches/org.test.Gone")?
+        assert !staged_before("/home", 0, "org.test.Gone")
+        std.sys.Fs.make_dir_all("$op/restored")?
+        std.sys.Fs.rename("/home/Library/Caches/org.test.Gone", "/home/Library/Caches/other")?
+        assert !staged_before("/home", 0, "org.test.Gone")
+    }
+}
+
+priv fn age_tree(path: str) -> bool needs { std.sys.Process } {
+    capture("/usr/bin/find", [path.clone(), "-exec", "/usr/bin/touch", "-h", "-t", "202601010000", "{}", "+"]) is .Some(_)
+}
+
+test "leftover cache waits a day, then stages, trashes and restores without touching personal data" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-orphan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let key = "orphan.cache.org.test.Gone"
+        let dir = "$home/Library/Caches/org.test.Gone"
+        std.sys.Fs.make_dir_all("$dir/fsCachedData")?
+        std.sys.write_text("$dir/fsCachedData/a", "cached")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/org.test.Gone")?
+        std.sys.write_text("$home/Library/Application Support/org.test.Gone/profile", "keep")?
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+        assert recover_command(home, dev, "clean", key, true) == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("last 24 hours")
+        assert probe(home, dev, VAULT, .Dir) is .Missing
+        assert age_tree(dir)
+    }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-orphan-move")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let key = "orphan.logs.org.test.Gone"
+        let dir = "$home/Library/Logs/org.test.Gone"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/main.log", "log")?
+        std.sys.Fs.make_dir_all("$home/Library/Preferences")?
+        std.sys.write_text("$home/Library/Preferences/org.test.Gone.plist", "keep")?
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        assert age_tree(dir)
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+        assert recover_command(home, dev, "clean", key, true) == 0
+        let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+        assert list.entries.len() == 1
+        let id = list.entries[0].name.clone()
+        assert probe(home, dev, "Library/Logs/org.test.Gone", .Dir) is .Missing
+        std.sys.Stdio.CaptureControl.feed_text("trash $id\n")
+        assert recover_command(home, dev, "trash", id, true) == 0
+        assert std.sys.Fs.read_text("$home/.Trash/Purge-$id/main.log")? == "log"
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert std.sys.Fs.read_text("$dir/main.log")? == "log"
+        assert std.sys.Fs.read_text("$home/Library/Preferences/org.test.Gone.plist")? == "keep"
+    }
+}
+
+test "leftover authorization binds the key to its path and always permits restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-orphan-auth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let key = "orphan.cache.io.purgebench.Gone"
+        let id = "1798086659027470000-$key"
+        let other = "1798086659027470000-orphan.logs.io.purgebench.Gone"
+        assert check_orphan(home, dev, Screen {}, key, "$home/$VAULT/$id/payload", false).is_empty()
+        assert check_orphan(home, dev, Screen {}, key, "$home/.Trash/Purge-$id", false).is_empty()
+        for path in ["$home/$VAULT/$other/payload", "$home/.Trash/Purge-$other", "$home/$VAULT/$id/payload.app", "/tmp/x"] {
+            assert !check_orphan(home, dev, Screen {}, key, path, false).is_empty()
+        }
+        assert check_orphan(home, dev, Screen {}, key, "/tmp/x", true).contains("Unexpected")
+        std.sys.Fs.make_dir_all("$home/Library/Caches/io.purgebench.gone")?
+        assert check_orphan(home, dev, Screen {}, key, "$home/Library/Caches/io.purgebench.Gone", true).contains("exactly match")
+        // The bundle ID of an app that is present on every Mac is refused by its key.
+        assert check_orphan(home, dev, Screen {}, "orphan.cache.com.apple.Safari", "$home/Library/Caches/com.apple.Safari", true).contains("Unsupported")
+    }
+}

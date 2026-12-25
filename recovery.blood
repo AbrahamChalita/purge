@@ -86,7 +86,9 @@ priv fn history(home: std.os.DirFd, user: Account) -> str needs { std.os.Libc } 
 }
 
 priv fn busy(key: str, processes: str) -> bool {
+    let owner = if orphan_cache(key) is .Some(item) { std.text.ascii_lower_str(item.leaf) } else { "" }
     for line in processes.lines() {
+        if !owner.is_empty() && std.text.ascii_lower_str(line).contains(owner) { return true }
         let parts = line.trim().split("/")
         let name = std.text.ascii_lower_str(parts[parts.len() - 1])
         if key == "go" && (name == "go" || name == "compile" || name == "link" || name == "gofmt" ||
@@ -307,11 +309,16 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     let source = child_dir(parent, cache.leaf, user, false)?
     defer std.os.DirFd.close_quiet(move source)
     let plan = snapshot_cache(source, cache.key, user)?
+    let age = std.sys.Clock.wall().ns - plan.newest
+    if orphan_key(cache.key) && age < DAY_NS {
+        fail Refusal.Blocked("Something changed this folder in the last 24 hours. It may still be in use.")
+    }
     let parent_ino = std.sys.stat_ino(parent.borrow().fstat()?)
     companion(path, home, user, cache.key)?
     let block = Tools.authorize(cache.key, original(path, cache), true)
     if !block.is_empty() { fail Refusal.Blocked(block) }
     let warning = if bundle_key(cache.key) { "Moves only the signed app. Keep personal data, settings and services. Prefer a vendor uninstaller if available." }
+        else if orphan_key(cache.key) { "Last change: ${if age / DAY_NS == 1 { "1 day" } else { "${age / DAY_NS} days" }} ago. Moves only this folder. Profiles, settings and other data stay in place." }
         else if cache.parent == "Library/Logs" || cache.key == "npm.logs" { "Moves the entire log folder. Keep any logs needed for troubleshooting." }
         else { "Moves the entire cache. Builds may take longer or need downloads." }
     std.sys.Stdio.write_out("  → ~/$VAULT/$id/$leaf\n  ${plan.files} files · ${size(plan.allocated)} allocated\n\n  $warning\n  Staging frees no space. Close tools using this directory first.\n")?
