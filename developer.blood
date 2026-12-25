@@ -2,8 +2,10 @@ namespace purge
 
 // Limit writes to disposable outputs. Package stores, browser binaries,
 // lockfiles outside the selected subtree and adjacent projects stay put.
-priv const DEV_KEYS: [str; 21] = ["go", "pip", "npm", "npm.logs", "modules", "bun", "pnpm", "node-gyp",
-    "golangci", "homebrew", "uv", "npx", "playwright", "puppeteer", "yarn", "bun.packages", "cargo.sources", "gradle", "xcode.devices", "xcode.derived", "cocoapods"]
+priv const DEV_KEYS: [str; 26] = ["go", "pip", "npm", "npm.logs", "modules", "bun", "pnpm", "node-gyp",
+    "golangci", "homebrew", "uv", "npx", "playwright", "puppeteer", "yarn", "bun.packages", "cargo.sources",
+    "gradle", "xcode.devices", "xcode.derived", "cocoapods",
+    "go.mod", "maven", "pnpm.store", "xcode.simulators", "docker.logs"]
 
 priv fn digits(value: str) -> bool {
     if value.is_empty() || value.len() > 10 { return false }

@@ -2,7 +2,7 @@ namespace purge
 
 // Keep equal to the version in package.blood. A test and CI compare them.
 priv const VERSION: str = "0.1.0"
-priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  explore [PATH] [--json]  See what fills any folder; stage items.\n  projects [PATH] [--json] Find rebuildable project folders to stage.\n  browsers [--json]        Choose browser caches to stage.\n  caches [--json]          Choose app caches and logs to stage.\n  installers [--json]      Choose downloaded installers to stage.\n  services [--json]        Inspect and stage background launch jobs.\n  clean [KEY | FOLDER]     Choose caches, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  protect [PATH]           List protected items, or protect one.\n  unprotect PATH           Remove an item from that list.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  status [--json]          Watch processor, memory, disk and network.\n  optimize [TASK | --json] Check this Mac and choose upkeep tasks.\n  doctor                   Inspect services and unusual app paths.\n  --version                Print the version.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move or task. Both require typed confirmation.\nAdministrator-owned apps, system services and the dns task also need --admin, after --apply.\nTasks: thumbnails, openwith, dsstore, dns.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP,\norphan.cache.ID, orphan.logs.ID, golangci, homebrew, uv, npx, playwright,\npuppeteer, yarn, bun.packages, cargo.sources, gradle, cocoapods, xcode.derived,\nxcode.devices.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
+priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  explore [PATH] [--json]  See what fills any folder; stage items.\n  projects [PATH] [--json] Find rebuildable project folders to stage.\n  browsers [--json]        Choose browser caches to stage.\n  caches [--json]          Choose app caches and logs to stage.\n  installers [--json]      Choose downloaded installers to stage.\n  services [--json]        Inspect and stage background launch jobs.\n  clean [KEY | FOLDER]     Choose caches, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  protect [PATH]           List protected items, or protect one.\n  unprotect PATH           Remove an item from that list.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  status [--json]          Watch processor, memory, disk and network.\n  optimize [TASK | --json] Check this Mac and choose upkeep tasks.\n  doctor                   Inspect services and unusual app paths.\n  --version                Print the version.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move or task. Both require typed confirmation.\nAdministrator-owned apps, system services and the dns task also need --admin, after --apply.\nTasks: thumbnails, openwith, dsstore, dns.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP,\norphan.cache.ID, orphan.logs.ID, golangci, homebrew, uv, npx, playwright,\npuppeteer, yarn, bun.packages, cargo.sources, gradle, cocoapods, xcode.derived,\nxcode.devices, go.mod, maven, pnpm.store, xcode.simulators, docker.logs.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
 priv const MONTH_NS: i64 = 2_592_000_000_000_000
 
 priv struct Row {
@@ -100,16 +100,18 @@ priv fn inspect(home: str, dev: u64, relative: str, cutoff: i64, mut seen: Set<u
     .Some(move row)
 }
 
-priv const ROOTS: [(str, str); 20] = [
+priv const ROOTS: [(str, str); 25] = [
     ("Xcode", "Library/Developer/Xcode/DerivedData"),
     ("Homebrew", "Library/Caches/Homebrew"),
     ("pip", "Library/Caches/pip"),
     ("Go", "Library/Caches/go-build"),
+    ("Go modules", "go/pkg/mod/cache"),
     ("Yarn", "Library/Caches/Yarn"),
     ("npm", ".npm/_cacache"),
     ("npm logs", ".npm/_logs"),
     ("Bun", "Library/Caches/bun/@t@"),
     ("pnpm", "Library/Caches/pnpm/v11"),
+    ("pnpm store", "Library/pnpm/store"),
     ("node-gyp", "Library/Caches/node-gyp"),
     ("uv", ".cache/uv"),
     ("npx", ".npm/_npx"),
@@ -119,8 +121,11 @@ priv const ROOTS: [(str, str); 20] = [
     ("Bun packages", ".bun/install/cache"),
     ("Cargo", ".cargo/registry/src"),
     ("Gradle", ".gradle/caches"),
+    ("Maven", ".m2/repository"),
     ("CocoaPods", "Library/Caches/CocoaPods"),
     ("iOS devices", "Library/Developer/Xcode/iOS DeviceSupport"),
+    ("Simulators", "Library/Developer/CoreSimulator/Caches"),
+    ("Docker logs", "Library/Containers/com.docker.docker/Data/log"),
 ]
 
 priv fn scan(home: str, dev: u64, now: i64) -> Vec<Row>

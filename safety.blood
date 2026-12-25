@@ -391,7 +391,12 @@ priv fn snapshot_cache(dir: std.os.DirFd, key: str, user: Account) -> Plan
     // A link outside the tree would let another program change the payload.
     for inode in tree.links.keys_view() {
         let seen = tree.links.lookup(inode) ?? (1u64, 0u64)
-        if seen.0 != seen.1 { fail Refusal.Blocked("A file is hard-linked outside this folder. Kept in place.") }
+        if seen.0 != seen.1 {
+            if key == "pnpm.store" {
+                fail Refusal.Blocked("A file is hard-linked to an active project. Run pnpm store prune or clean unused node_modules first.")
+            }
+            fail Refusal.Blocked("A file is hard-linked outside this folder. Kept in place.")
+        }
     }
     if std.sys.stat_meta(dir.borrow().fstat()?) != m { fail Refusal.Blocked("Cache changed during review.") }
     let digest = ""

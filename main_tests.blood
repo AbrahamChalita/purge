@@ -77,8 +77,8 @@ test "skip links both above and inside a cache" {
             assert row.skipped == 1
             assert row.measured == (row.path == ".npm/_cacache")
         }
-        // Twelve Library roots are behind the symlink plus the real npm cache.
-        assert rows.len() == 13
+        // Fifteen Library roots are behind the symlink plus the real npm cache.
+        assert rows.len() == 16
         assert home_device("$home/Library/Caches") is .None
     }
 }
