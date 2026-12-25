@@ -18,7 +18,7 @@ Start with a read-only command such as `./purge-mac scan` or `./purge-mac orphan
 
 ## Start here
 
-Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
+Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically) **11** to [explore any folder](#explore-any-folder) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
 
 Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbered picker. No need to copy an operation ID. Check the displayed paths and type the confirmation phrase to move one item. With an explicit target, such as `./purge-mac remove bruno` or `./purge-mac remove "App Name"`, the command previews only unless you add `--apply`. There is no unattended write mode.
 
@@ -68,6 +68,26 @@ Each move takes the entire named directory. Unrecognized layouts, partial reads,
 - Purge pins directories without following links, rechecks the tree after confirmation, and uses macOS `renameatx_np` with exclusive, no-follow and beneath flags. It verifies the moved directory and rescans after the move. macOS offers no atomic compare-inode-and-rename here. Concurrent changes can still race checks; the process check is a snapshot.
 - `history` shows the last recorded state. After an interruption or verification error inspect both displayed paths and run `undo ID` without `--apply`. The payload may already have moved. An incomplete receipt, changed payload or occupied destination blocks automated recovery. Keep both copies if a tool regenerated the cache. Do not delete the journal directory: it can hold your staged files.
 - macOS can restrict `~/.Trash`. If access fails, the command stops. Check `history` and the printed paths; avoid retrying with elevated privileges. Move commands exit `0` for a successful preview or operation, `1` on refusal or failure and `2` for invalid usage.
+
+## Explore any folder
+
+```sh
+./purge-mac explore                 # Start in your home folder
+./purge-mac explore ~/Movies
+./purge-mac explore ~/Movies --json # Or redirect the output for plain text
+```
+
+`explore`, or menu **11**, shows what fills a folder, largest first. Results appear while the scan runs. Use the arrow keys or `j`/`k` to move, Enter to open a folder, ← to go up, `/` to filter by name, `o` to show an item in Finder, `r` to measure again and `q` to quit. Finished folders stay in memory until you quit or press `r`.
+
+It is read-only. It cannot move or delete, and a path you open never becomes a cleanup target. When a folder matches an existing cleanup key, the view names that command.
+
+- Sizes are allocated blocks. A hard-linked file counts once per view, so a file linked from two folders is charged to the first. Shared APFS blocks, snapshots and unreadable folders mean totals can differ from Finder and from the space you would recover.
+- Links are never followed. Other volumes are listed but not measured until you open them.
+- Purge asks macOS not to download online-only iCloud files, and stops if that setting is refused. Such folders are marked and left out of totals.
+- macOS may ask whether your terminal can read Documents, Photos or other apps' data. Declining is safe: that folder is marked and the total becomes partial.
+- A folder with more than 2,000 files groups the smallest into one row. Their size still counts.
+
+Exit codes for `--json` and redirected output: `0` complete, `1` partial, `2` invalid path.
 
 ## Remove a verified app
 
@@ -234,7 +254,7 @@ The comparison below uses [Mole's public README at `1ca807b`](https://github.com
 
 | Task | Purge | Mole |
 | --- | --- | --- |
-| Find large caches | 14 fixed developer locations, age, logical and allocated sizes, keyboard navigation, JSON | Interactive disk explorer, arbitrary directories, large files and JSON |
+| Find large files | Read-only explorer for any folder with filter, Finder reveal and JSON; 14 developer cache locations with age and sizes | Interactive disk explorer, arbitrary directories, large files and JSON |
 | Clean up | Eight developer targets, limited app logs and caches, and leftover cache or log folders with no owner found | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
 | Recover | Private history and `undo` picker for verified staged or trashed items when the original path is free | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
 | Uninstall | Ten pinned products plus generic plain Developer ID-signed apps, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |

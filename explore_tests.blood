@@ -1,0 +1,166 @@
+namespace purge
+
+priv fn level_of(path: str) -> Snapshot needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    provide { BoardProgress } { scan_level(path, MONTH_NS); Board.snapshot() }
+}
+
+priv fn row_named(data: Snapshot, name: str) -> Row {
+    for row in data.rows { if row.name == name { return row.clone() } }
+    Row { path: "absent" }
+}
+
+priv fn press(code: u32) -> terminal.Event { .Key { code, mods: 0, kind: terminal.KEY_PRESS, key: code } }
+
+test "a level lists every child, counts nested files and charges hard links once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-explore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/big/deep/deeper")?
+        std.sys.Fs.make_dir_all("$root/empty")?
+        std.sys.write_text("$root/big/deep/deeper/a", std.text.repeat("a", 40_000))?
+        std.sys.write_text("$root/big/b", std.text.repeat("b", 9_000))?
+        std.sys.write_text("$root/top.txt", "top")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/big/b"), std.path.OsPath.from_str("$root/zlink"))?
+        std.sys.Fs.symlink("$root/big", "$root/alias")?
+        let data = level_of(root)
+        assert data.done && data.issue.is_empty() && data.total == 2 && level_status(data) == 0
+        let big = row_named(data, "big")
+        assert big.folder && big.measured && big.files == 2 && big.path == "$root/big"
+        // The link at this level is seen first and carries the shared blocks.
+        assert row_named(data, "zlink").logical == 9_000 && big.logical == 40_000 && big.duplicates == 1
+        assert row_named(data, "empty").folder && row_named(data, "empty").bytes == 0
+        assert !row_named(data, "top.txt").folder && row_named(data, "top.txt").logical == 3
+        // Links are counted but never followed or offered as folders.
+        assert row_named(data, "alias").path == "absent"
+        assert row_named(data, "Links and special items").symlinks == 1
+        let disk: u64 = 0
+        for row in data.rows { disk += row.bytes }
+        assert disk == data.disk && data.files == 4 && data.rows[0].name == "big"
+        let inner = level_of("$root/big")
+        assert row_named(inner, "deep").logical == 40_000 && row_named(inner, "b").logical == 9_000
+        assert std.sys.Fs.read_text("$root/top.txt")? == "top"
+    }
+}
+
+test "unreadable, missing and linked folders are reported, not shown as empty" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-explore-denied")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/locked/inside")?
+        std.sys.Fs.make_dir_all("$root/open")?
+        std.sys.Fs.symlink("$root/open", "$root/link")?
+        assert capture("/bin/chmod", ["000", "$root/locked"]) is .Some(_)
+        let data = level_of(root)
+        let locked = row_named(data, "locked")
+        let inside = level_of("$root/locked")
+        assert capture("/bin/chmod", ["700", "$root/locked"]) is .Some(_)
+        assert !locked.measured && locked.restricted == 1 && locked.issue == "Access denied"
+        assert data.done && level_status(data) == 1
+        assert inside.done && inside.issue.contains("Access denied") && level_status(inside) == 1
+        assert !level_of("$root/gone").issue.is_empty()
+        assert !level_of("$root/link").issue.is_empty()
+    }
+}
+
+test "many small files collapse into one row without losing their size" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-explore-many")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        // write_text is durable and too slow for thousands of fixtures.
+        for i in 0..(FILE_ROWS + 5) {
+            let file = std.os.open("$root/f$i", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?
+            defer std.os.close_quiet(move file)
+            std.os.write_all(file, "x")?
+        }
+        let data = level_of(root)
+        assert data.rows.len() == FILE_ROWS + 1 && data.files == FILE_ROWS + 5
+        let rest = row_named(data, "5 smaller files")
+        assert rest.files == 5 && rest.logical == 5 && rest.path.is_empty()
+    }
+}
+
+test "a stopped scan is never presented as finished" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-explore-stop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/a")?
+        let data = provide { BoardProgress } { Board.stop(); scan_level(root, 0); Board.snapshot() }
+        assert !data.done && level_status(data) == 1
+    }
+}
+
+test "navigation opens folders only, goes up, wraps, filters and reveals" {
+    let data = Snapshot { done: true, disk: 100, rows: [
+        Row { path: "/u/Movies", name: "Movies", folder: true, measured: true, bytes: 70 },
+        Row { path: "/u/disk.dmg", name: "disk.dmg", measured: true, bytes: 30 },
+        Row { path: "", name: "Links and special items", measured: true },
+    ] }
+    let view = View {}
+    assert step(mut view, press(terminal.KEY_ENTER), data) is .Open(path) && path == "/u/Movies"
+    assert step(mut view, press(terminal.KEY_DOWN), data) is .Stay
+    assert view.picked == "disk.dmg"
+    assert step(mut view, press(terminal.KEY_ENTER), data) is .Stay
+    assert step(mut view, press('o'), data) is .Reveal(path) && path == "/u/disk.dmg"
+    let _ = step(mut view, press('j'), data)
+    assert view.picked == "Links and special items"
+    assert step(mut view, press('o'), data) is .Stay
+    assert step(mut view, press(terminal.KEY_ENTER), data) is .Stay
+    let _ = step(mut view, press('j'), data)
+    assert view.picked == "Movies"
+    assert step(mut view, press(terminal.KEY_LEFT), data) is .Up
+    // While typing, command letters belong to the filter.
+    let typed: Vec<u32> = ['/', 'D', 'q', terminal.KEY_BACKSPACE, 'i']
+    for c in typed { assert step(mut view, press(c), data) is .Stay }
+    assert view.typing && view.filter == "Di" && visible(data, view).len() == 1
+    let _ = step(mut view, press(terminal.KEY_ENTER), data)
+    assert !view.typing && step(mut view, press('o'), data) is .Reveal(_)
+    assert step(mut view, press(terminal.KEY_ESCAPE), data) is .Stay
+    assert view.filter.is_empty() && step(mut view, press(terminal.KEY_ESCAPE), data) is .Quit
+    assert step(mut view, press('q'), data) is .Quit && step(mut view, press('r'), data) is .Rescan
+}
+
+test "selection follows a name while live results reorder" {
+    let data = Snapshot { rows: [
+        Row { path: "/a", name: "a", folder: true, bytes: 1 }, Row { path: "/b", name: "b", folder: true, bytes: 9 },
+    ] }
+    let view = View { picked: "a" }
+    assert position(data, view, visible(data, view)) == 1
+    data.rows.push(Row { path: "/c", name: "c", folder: true, bytes: 5 })
+    assert position(data, view, visible(data, view)) == 2
+    assert step(mut view, press(terminal.KEY_ENTER), data) is .Open(path) && path == "/a"
+}
+
+test "paths, shares and hints stay correct at their edges" {
+    assert child_path("/", "Users") == "/Users" && child_path("/Users", "me") == "/Users/me"
+    assert parent_path("/Users/me") == "/Users" && parent_path("/Users") == "/" && parent_path("/") == "/"
+    assert percent(0, 0) == 0 && percent(1, 4) == 25 && percent(std.u64.MAX, std.u64.MAX) == 100
+    assert gap_text(Row { path: "", errors: 3, restricted: 2, skipped: 5, symlinks: 4 }) == "2 access denied · 1 unreadable · 1 on other volumes or special"
+    assert gap_text(Row { path: "", skipped: 4, symlinks: 4 }).is_empty()
+    assert level_hint("/Users/me", Row { path: "/Users/me/Library/Caches/pip" }).contains("clean pip")
+    assert level_hint("/Users/me", Row { path: "/Users/me/Documents" }).is_empty()
+    assert level_hint("/Users/me", Row { path: "/Users/me2/Library/Caches/pip" }).is_empty()
+}
+
+test "hostile names cannot break the terminal or JSON" {
+    let name = "a\u{1b}[2J\"\\\n"
+    let data = Snapshot { done: true, disk: 4096, files: 1, rows: [Row { path: "/x/$name", name: name.clone(), measured: true, bytes: 4096, files: 1 }] }
+    let json = level_json("/x\"y", data)
+    let parsed = std.json.Value.parse(json)?
+    let .Some(items) = parsed.get_view("entries") else { assert false; return }
+    let .Some(first) = items.at_view(0) else { assert false; return }
+    let .Some(field) = first.get_view("name") else { assert false; return }
+    assert field.as_str() == .Some(name)
+    assert !level_text("/x", "/home", data, Screen {}).contains("\u{1b}")
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Mono }, 80, 24)
+    paint_level(mut screen, "/x", "/home", data, View {}, "", 1)
+    assert terminal.cell_text(screen.grid, 1, 5) == "›" && screen.present(1) > 0
+    for dims in [(28u16, 10u16), (20u16, 5u16), (200u16, 60u16)] {
+        screen.fit(dims.0, dims.1)
+        paint_level(mut screen, "/x", "/home", data, View { typing: true, filter: "zz" }, "note", 2)
+        assert screen.present(2) > 0
+    }
+}

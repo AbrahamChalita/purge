@@ -1,0 +1,468 @@
+namespace purge
+
+// Read-only. A path chosen here never becomes a move key: the catalog hint
+// only names an existing fixed key for the same folder.
+priv const FILE_ROWS: u64 = 2000
+
+priv extern service PolicySys {
+    fn io_policy(kind: i32, scope: i32, policy: i32) -> i32 fails { std.os.Errno } = "setiopolicy_np"
+}
+
+// Darwin sys/resource.h: IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, SCOPE_PROCESS, OFF.
+// Without it, listing an online-only iCloud folder downloads its contents list.
+priv fn offline_only() -> bool needs { PolicySys } {
+    try { PolicySys.io_policy(3, 0, 1)? == 0 } catch { std.os.Errno { .. } => false }
+}
+
+// Links are expected in ordinary folders and are never followed.
+priv fn row_gaps(row: Row) -> u64 { row.errors + row.skipped.saturating_sub(row.symlinks) }
+
+priv fn gap_text(row: Row) -> str {
+    let out = ""
+    let skipped = row.skipped.saturating_sub(row.symlinks)
+    let other = row.errors.saturating_sub(row.restricted)
+    if row.restricted > 0 { out.push("${row.restricted} access denied") }
+    if other > 0 { out.push("${if out.is_empty() { "" } else { " · " }}$other unreadable") }
+    if skipped > 0 { out.push("${if out.is_empty() { "" } else { " · " }}$skipped on other volumes or special") }
+    move out
+}
+
+priv fn level_status(data: Snapshot) -> u8 {
+    if !data.done || !data.issue.is_empty() || (data.rows.any { row => row_gaps(row) > 0 }) { 1 } else { 0 }
+}
+
+priv fn file_count(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
+
+priv fn child_path(path: str, name: str) -> str { if path == "/" { "/$name" } else { "$path/$name" } }
+
+priv fn parent_path(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 2 { return "/" }
+    path[0..(path.len() - parts[parts.len() - 1].len() - 1)].clone()
+}
+
+priv struct Level {
+    folders: Vec<str> = [],
+    files: Vec<Row> = [],
+    other: Row,
+}
+
+priv fn read_level(dir: std.os.DirFd, path: str, policy: Policy, mut level: Level, mut seen: Set<u64>)
+    needs { std.os.Libc, Progress } fails { std.os.Errno } {
+    let buffer = std.bytes.Bytes.new()
+    let cursor = std.os.DirCursor.new()
+    while !Progress.stopped() && cursor.read_chunk(dir, mut buffer, CHUNK)? {
+        while cursor.next_in_chunk(buffer)? is .Some(item) {
+            let raw = buffer.view_range(item.name_off, item.name_off + item.name_len)
+            let name = try { std.text.from_utf8_slice(raw)? } catch {
+                std.Malformed { .. } => { level.other.skipped += 1; continue },
+            }
+            if name == "." || name == ".." { continue }
+            let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+                std.os.Errno { code } => {
+                    // The entry can disappear between listing and lookup.
+                    if code == std.os.ENOENT { continue }
+                    if denied(code) { level.other.restricted += 1 }
+                    level.other.errors += 1
+                    continue
+                },
+            }
+            let meta = std.sys.stat_meta(st)
+            let row = Row { path: child_path(path, name), name: name.clone(), folder: meta.kind == .Dir }
+            if meta.kind == .Dir {
+                if meta.dev == policy.dev { level.folders.push(move name); continue }
+                row.issue = "Separate volume · Enter to measure it"
+                Progress.finish(row)
+            } else if meta.kind == .File {
+                let blocks = std.sys.stat_blocks(st)
+                let part = Part {}
+                if blocks < 0 || blocks.to_u64() > std.u64.MAX / 512 { part.errors += 1 }
+                else {
+                    account(mut part, FileSize {
+                        inode: meta.inode, disk: blocks.to_u64() * 512, logical: meta.len, modified: meta.modified.ns,
+                    }, std.sys.stat_nlink(st), policy.cutoff)
+                }
+                row.measured = true
+                merge(mut row, part, policy.cutoff, mut seen)
+                level.files.push(move row)
+            } else {
+                level.other.symlinks += 1
+                level.other.skipped += 1
+            }
+        }
+    }
+}
+
+priv fn fold(mut total: Row, row: Row) {
+    total.bytes = total.bytes.saturating_add(row.bytes)
+    total.logical = total.logical.saturating_add(row.logical)
+    total.older = total.older.saturating_add(row.older)
+    total.linked = total.linked.saturating_add(row.linked)
+    total.files += row.files
+    total.duplicates += row.duplicates
+    total.errors += row.errors
+    total.skipped += row.skipped
+    total.symlinks += row.symlinks
+    total.restricted += row.restricted
+}
+
+// Publish every immediate child of one folder. Each child is measured in turn
+// and its subtree is shared between workers, so finished rows are always exact.
+priv fn scan_level(path: str, now: i64)
+    needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks, Progress, Board } {
+    try {
+        let dir = open_root(path, "", 0)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let policy = Policy { dev: std.sys.stat_dev(dir.borrow().fstat()?), cutoff: now - MONTH_NS }
+        let seen: Set<u64> = Set.new()
+        let level = Level { other: Row { path: "", name: "Links and special items", measured: true } }
+        read_level(dir, path, policy, mut level, mut seen)?
+        Board.expect(level.folders.len())
+        sort_rows(mut level.files)
+        let rest = Row { path: "", name: "", measured: true }
+        for i in 0..level.files.len() {
+            if i < FILE_ROWS { Progress.finish(level.files[i]) } else { fold(mut rest, level.files[i]) }
+        }
+        if rest.files > 0 { rest.name = "${rest.files} smaller files"; Progress.finish(rest) }
+        if level.other.skipped + level.other.errors > 0 { Progress.finish(level.other) }
+        level.folders.sort()
+        for i in 0..level.folders.len() {
+            if Progress.stopped() { break }
+            Progress.start(i)
+            let name = level.folders[i]
+            let row = Row { path: child_path(path, name), name: name.clone(), folder: true }
+            try { measure(path, name, policy.dev, policy.cutoff, mut row, mut seen)? } catch {
+                std.os.Errno { code } => {
+                    if code == EDEADLK { row.skipped += 1; row.issue = "Online only · not downloaded" }
+                    else {
+                        row.errors += 1
+                        if denied(code) { row.restricted += 1; row.issue = "Access denied" }
+                        else { row.issue = "Could not be read (errno $code)" }
+                    }
+                },
+            }
+            if !Progress.stopped() { Progress.finish(row) }
+        }
+    } catch {
+        std.os.Errno { code } => Board.unavailable(if code == EDEADLK { "Online only · not downloaded" }
+            else if denied(code) { "Access denied · run purge-mac access" } else { "Could not be read (errno $code)" }),
+    }
+    if !Progress.stopped() { Board.complete() }
+}
+
+priv struct View {
+    // Rows move while a scan runs, so follow a name rather than a position.
+    picked: str = "",
+    filter: str = "",
+    typing: bool = false,
+}
+
+priv enum Step { Stay, Quit, Rescan, Up, Open { path: str }, Reveal { path: str } }
+
+priv fn visible(data: Snapshot, view: View) -> Vec<u64> {
+    let want = std.text.ascii_lower_str(view.filter)
+    let at: Vec<u64> = []
+    for i in 0..data.rows.len() {
+        if want.is_empty() || std.text.ascii_lower_str(data.rows[i].name).contains(want) { at.push(i) }
+    }
+    if !data.done {
+        at.sort_by { a, b => data.rows[b].bytes.cmp(data.rows[a].bytes).then(data.rows[a].path.cmp(data.rows[b].path)) }
+    }
+    move at
+}
+
+priv fn position(data: Snapshot, view: View, shown: Vec<u64>) -> u64 {
+    for i in 0..shown.len() {
+        if data.rows[shown[i]].name == view.picked { return i }
+    }
+    0
+}
+
+priv fn step(mut view: View, event: terminal.Event, data: Snapshot) -> Step {
+    let .Key { code, mods, kind, .. } = event else { return .Stay }
+    if kind == terminal.KEY_RELEASE { return .Stay }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return .Quit }
+    if code == terminal.KEY_ESCAPE {
+        if !view.typing && view.filter.is_empty() { return .Quit }
+        view.typing = false
+        view.filter = ""
+        return .Stay
+    }
+    let text = code >= 32 && code < 127 && !chord
+    if view.typing {
+        if code == terminal.KEY_ENTER { view.typing = false; return .Stay }
+        if code == terminal.KEY_BACKSPACE {
+            if view.filter.is_empty() { view.typing = false }
+            else { view.filter = view.filter[0..(view.filter.len() - 1)].clone() }
+            return .Stay
+        }
+        if text {
+            // Filters are ASCII, so removing one byte always removes one character.
+            if view.filter.len() < 64 { view.filter.push(std.text.from_utf8([code.to_u8()]) ?? "") }
+            return .Stay
+        }
+    } else {
+        if event.types('q') { return .Quit }
+        if event.types('/') { view.typing = true; return .Stay }
+        if event.types('r') { return .Rescan }
+        if code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE || event.types('h') { return .Up }
+    }
+    let shown = visible(data, view)
+    if shown.is_empty() { return .Stay }
+    let at = position(data, view, shown)
+    let last = shown.len() - 1
+    let row = data.rows[shown[at]]
+    if !view.typing {
+        if (code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT || event.types('l')) && row.folder { return .Open(row.path.clone()) }
+        if event.types('o') && !row.path.is_empty() { return .Reveal(row.path.clone()) }
+    }
+    let letters = !view.typing
+    let next = if code == terminal.KEY_DOWN || (letters && event.types('j')) { if at == last { 0 } else { at + 1 } }
+        else if code == terminal.KEY_UP || (letters && event.types('k')) { if at == 0 { last } else { at - 1 } }
+        else if code == terminal.KEY_PAGE_DOWN { std.num.min(last, at + 10) }
+        else if code == terminal.KEY_PAGE_UP { at.saturating_sub(10) }
+        else if code == terminal.KEY_HOME { 0u64 }
+        else if code == terminal.KEY_END { last }
+        else { return .Stay }
+    view.picked = data.rows[shown[next]].name.clone()
+    .Stay
+}
+
+priv fn safe_label(name: str) -> str {
+    if printable(name) { name.clone() } else { "(name with hidden characters)" }
+}
+
+priv fn percent(part: u64, whole: u64) -> u64 {
+    if whole == 0 { return 0 }
+    if whole > std.u64.MAX / 100 { return part / (whole / 100) }
+    part * 100 / whole
+}
+
+priv fn level_hint(home: str, row: Row) -> str {
+    if !row.path.starts_with("$home/") { return "" }
+    let hint = cleanup_hint(row.path[(home.len() + 1)..row.path.len()])
+    if hint.starts_with("Preview: ") { move hint } else { "" }
+}
+
+priv fn row_info(home: str, row: Row) -> str {
+    if !row.issue.is_empty() { return row.issue.clone() }
+    let out = "${file_count(row.files)}  ·  ${size(row.older)} unchanged 30+ days"
+    if row_gaps(row) > 0 { out.push("  ·  Partial: ${gap_text(row)}") }
+    let hint = level_hint(home, row)
+    if !hint.is_empty() { out.push("  ·  $hint") }
+    move out
+}
+
+priv fn paint_level(mut screen: terminal.Screen, path: str, home: str, data: Snapshot, view: View, note: str, tick: u64) {
+    terminal.clear(mut screen.grid)
+    let cols = screen.cols.to_u64()
+    let height = screen.rows.to_u64()
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
+    let selected = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_REVERSE }
+    if cols < 28 || height < 10 {
+        line(mut screen, 0, "q quit · Resize to 28×10", warn)
+        return
+    }
+    line(mut screen, 0, if cols >= 44 { "◆ Purge  /  Explore disk   read-only" } else { "◆ Purge   read-only" }, accent)
+    let shown_path = if path == home { "~" } else if path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+    line(mut screen, 1, safe_label(shown_path), plain)
+    let frames: [str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
+    let totals = "${size(data.disk)}  ·  ${file_count(data.files)}"
+    if !data.done {
+        let place = if data.total == 0 { "" } else { "  ${std.num.min(data.index + 1, data.total)}/${data.total}" }
+        line(mut screen, 2, "${frames[tick % 8]} Measuring$place  ·  $totals", accent)
+    } else if !data.issue.is_empty() { line(mut screen, 2, data.issue, warn) }
+    else if level_status(data) == 1 { line(mut screen, 2, "Partial · $totals", warn) }
+    else { line(mut screen, 2, totals, plain) }
+    let shown = visible(data, view)
+    if view.typing || !view.filter.is_empty() {
+        line(mut screen, 3, "/${view.filter}${if view.typing { "▏" } else { "" }}  ${shown.len()} of ${data.rows.len()}", accent)
+    }
+    let help = if view.typing { "Type to filter   Enter keep   Esc clear" }
+        else if cols < 72 { "↑↓ ↵ open  ← up  / filter  q" }
+        else { "↑↓ move   Enter open   ← up   / filter   o Finder   r rescan   q quit" }
+    line(mut screen, height - 1, help, accent)
+    if shown.is_empty() {
+        if data.done && data.issue.is_empty() { line(mut screen, 5, if view.filter.is_empty() { "Empty folder." } else { "No matches." }, muted) }
+        return
+    }
+    let at = position(data, view, shown)
+    let capacity = height - 8
+    let start = (at + 1).saturating_sub(capacity)
+    let largest = data.rows[shown[0]].bytes
+    for i in start..std.num.min(shown.len(), start + capacity) {
+        let row = data.rows[shown[i]]
+        let marker = if i == at { "›" } else { " " }
+        let flag = if row_gaps(row) > 0 { "!" } else { " " }
+        let amount = if row.measured { size(row.bytes) } else { "—" }
+        let share = if cols >= 60 { "  ${bar(Screen {}, row.bytes, largest)}  ${pad("${percent(row.bytes, data.disk)}%", 4)}" } else { "" }
+        let name = "${safe_label(row.name)}${if row.folder { "/" } else { "" }}"
+        let style = if i == at { selected } else if row_gaps(row) > 0 || !row.issue.is_empty() { warn } else if row.path.is_empty() { muted } else { plain }
+        line(mut screen, 5 + i - start, "$marker$flag${pad(amount, 10)}$share  $name", style)
+    }
+    let row = data.rows[shown[at]]
+    if note.is_empty() { line(mut screen, height - 2, row_info(home, row), if row_gaps(row) > 0 || !row.issue.is_empty() { warn } else { muted }) }
+    else { line(mut screen, height - 2, note, warn) }
+}
+
+priv fn review_level(mut host: terminal.Host, mut screen: terminal.Screen, path: str, home: str, mut view: View) -> Step
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Board, std.sys.Process } {
+    let tick: u64 = 0
+    let note = ""
+    let input: [u8; 4096] = [0u8; 4096]
+    loop {
+        let data = Board.snapshot()
+        tick += 1
+        paint_level(mut screen, path, home, data, view, note, tick)
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return .Quit }
+        let deadline = if data.done { 0u64 } else { host.now() + 50_000_000 }
+        let n = host.read(screen.wait_deadline(deadline), mut input)
+        if n < 0 { return .Quit }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            if event is .Key { .. } { note = "" }
+            match step(mut view, event, data) {
+                .Stay => {},
+                // -R selects the item in Finder. It never opens or runs it.
+                .Reveal(target) => {
+                    note = if capture("/usr/bin/open", ["-R", target]) is .Some(_) { "Shown in Finder" } else { "Finder could not show this item" }
+                },
+                .Up => { if path != "/" { return .Up } },
+                .Open(target) => return .Open(target),
+                .Rescan => return .Rescan,
+                .Quit => return .Quit,
+            }
+        }
+    }
+}
+
+priv fn explore(start: str, home: str, color: bool) -> u8
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks,
+            std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() {
+        std.sys.Stdio.eprintln("Cannot open the interactive terminal. Use purge-mac explore --json.")
+        return 2
+    }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let path = start.clone()
+    // Finished levels stay in memory, so going back does not scan again.
+    let finished: Map<str, Snapshot> = Map.new()
+    let picks: Map<str, str> = Map.new()
+    loop {
+        let now = std.sys.Clock.wall().ns
+        let view = View { picked: picks.lookup(path) ?? "" }
+        screen.dirty = true
+        let known = finished.lookup(path)
+        let result = provide { BoardProgress } {
+            if known is .Some(data) {
+                Board.load(data)
+                (review_level(mut host, mut screen, path, home, mut view), Board.snapshot())
+            } else {
+                scope {
+                    let task = fork { scan_level(path, now) }
+                    let action = review_level(mut host, mut screen, path, home, mut view)
+                    let data = Board.snapshot()
+                    Board.stop()
+                    std.tasks.Task.join_ok(move task)
+                    (action, data)
+                }
+            }
+        }
+        picks.insert(path.clone(), view.picked.clone())
+        if result.1.done { finished.insert(path.clone(), result.1.clone()) }
+        match result.0 {
+            .Quit => return if result.1.done { 0 } else { 130 },
+            .Rescan => finished = Map.new(),
+            .Open(target) => {
+                let parts = target.split("/")
+                picks.insert(path.clone(), parts[parts.len() - 1].clone())
+                path = target.clone()
+            },
+            .Up => {
+                let parts = path.split("/")
+                let parent = parent_path(path)
+                picks.insert(parent.clone(), parts[parts.len() - 1].clone())
+                path = move parent
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn json_text(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, value)
+    out.to_str() ?? "\"\""
+}
+
+priv fn level_json(path: str, data: Snapshot) -> str {
+    let items = ""
+    let logical: u64 = 0
+    for row in data.rows {
+        logical = logical.saturating_add(row.logical)
+        if !items.is_empty() { items.push(",") }
+        let kind = if row.folder { "folder" } else if row.path.is_empty() { "group" } else { "file" }
+        items.push("{\"name\":${json_text(row.name)},\"kind\":\"$kind\",\"measured\":${row.measured},\"allocated_bytes\":${row.bytes},\"logical_bytes\":${row.logical},\"unchanged_30d_bytes\":${row.older},\"files\":${row.files},\"links\":${row.symlinks},\"skipped\":${row.skipped.saturating_sub(row.symlinks)},\"errors\":${row.errors},\"access_denied\":${row.restricted},\"issue\":${json_text(row.issue)}}")
+    }
+    let status = if level_status(data) == 0 { "complete" } else { "partial" }
+    "{\"scan_status\":\"$status\",\"read_only\":true,\"path\":${json_text(path)},\"issue\":${json_text(data.issue)},\"allocated_bytes\":${data.disk},\"logical_bytes\":$logical,\"files\":${data.files},\"entries\":[$items]}\n"
+}
+
+priv fn level_text(path: str, home: str, data: Snapshot, ui: Screen) -> str {
+    let out = title(ui, "Explore disk")
+    out.push("  ${safe_label(path)}\n  ${size(data.disk)}  ·  ${file_count(data.files)}\n\n")
+    if !data.issue.is_empty() { out.push("  ${data.issue}\n") }
+    for i in 0..data.rows.len() {
+        if i >= 40 { out.push("\n  ${data.rows.len() - i} more. Use --json for the full list.\n"); break }
+        let row = data.rows[i]
+        let amount = if row.measured { size(row.bytes) } else { "—" }
+        out.push("  ${pad(amount, 10)}  ${safe_label(row.name)}${if row.folder { "/" } else { "" }}\n")
+        let hint = level_hint(home, row)
+        if !hint.is_empty() { out.push("              $hint\n") }
+        if !row.issue.is_empty() { out.push(ink(ui, "33", "              ${row.issue}\n")) }
+        else if row_gaps(row) > 0 { out.push(ink(ui, "33", "              Partial · ${gap_text(row)}\n")) }
+    }
+    out.push("\n  Allocated size. Shared blocks and snapshots can limit what you would recover.\n\n")
+    move out
+}
+
+priv fn explore_command(start: str, home: str, ui: Screen, json: bool, full: bool) -> u8
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys,
+            std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let path = try {
+        let found = std.sys.Fs.resolve(start)?
+        if std.sys.Fs.lstat(found)?.kind != .Dir {
+            std.sys.Stdio.eprintln("Not a folder.")
+            return 2
+        }
+        move found
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Cannot open this folder: ${kind.message()}")
+            return 2
+        },
+    }
+    if !offline_only() {
+        std.sys.Stdio.eprintln("Cannot turn off iCloud downloads for this scan. Stopped.")
+        return 1
+    }
+    if full { return explore(path, home, ui.color) }
+    let screen = if json { Screen {} } else { ui }
+    show_status(screen, "Measuring…")
+    let now = std.sys.Clock.wall().ns
+    let data = provide { BoardProgress } { scan_level(path, now); Board.snapshot() }
+    clear_status(screen)
+    std.sys.Stdio.write_out(if json { level_json(path, data) } else { level_text(path, home, data, ui) })?
+    level_status(data)
+}

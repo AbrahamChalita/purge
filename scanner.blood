@@ -1,6 +1,7 @@
 namespace purge
 
 priv const CHUNK: u64 = 128 * 1024
+priv const EDEADLK: i32 = 11
 
 @derive(Copy)
 priv struct FileSize {
@@ -140,8 +141,13 @@ priv fn decode(dir: std.os.DirFd, raw: [u8], count: u64, policy: Policy, mut chi
                 if entry_err != 0 || !has_objtype || objtype == 0 || (kind == .File &&
                     (!has_fileid || (ret_file & required) != required || (ret_cmn & walk.DARWIN_ATTR_CMN_MODTIME) == 0)) {
                     stat_entry(dir, name, policy, mut children, mut part)
-                } else if dev != policy.dev || mnt_status != 0 || !std.bytes.is_valid_utf8(name) {
+                } else if mnt_status != 0 || !std.bytes.is_valid_utf8(name) {
+                    // Also keeps /System/Volumes/Data from counting /Users twice.
                     part.skipped += 1
+                } else if dev != policy.dev {
+                    // The sealed system volume reports its own device here but
+                    // the shared volume group device through stat.
+                    stat_entry(dir, name, policy, mut children, mut part)
                 } else if kind == .Dir {
                     child_name(name, mut children, mut part)
                 } else if kind == .File {
@@ -210,6 +216,8 @@ priv fn descend(parent: std.os.BorrowedDirFd, name: str, depth: u64, policy: Pol
             descend(dir.borrow_dir(), child, depth + 1, policy, mut buffer, mut part)
         }
     } catch { std.os.Errno { code } => {
+        // explore refuses to download online-only folders; see offline_only.
+        if code == EDEADLK { part.skipped += 1; return }
         part.errors += 1
         if denied(code) { part.restricted += 1 }
     } }
