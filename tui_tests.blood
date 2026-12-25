@@ -189,3 +189,35 @@ test "app_layout_ok and admin_owned check bundle structure without subprocesses"
         assert !app_layout_ok(blocked)
     }
 }
+
+test "tui_multi_step_ex supports inspect in normal and blocked views and tui_uninstall_step gates actions" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "k1", name: "Dia", bytes: 900, group: "Apps" },
+        TuiItem { key: "", name: "Phi", blocked: "Background items", group: "Apps" },
+    ]
+    let tabs: Vec<str> = ["Apps", "Leftovers"]
+    let s0 = MultiState {}
+    tui_multi_step_ex(mut s0, key_ev('i', 0), items, tabs, false, false, false, "")
+    assert !s0.inspect && !s0.done
+
+    let s1 = MultiState {}
+    tui_multi_step_ex(mut s1, key_ev('i', 0), items, tabs, false, false, true, "")
+    assert s1.inspect && s1.done && !s1.show_blocked
+
+    let s2 = MultiState { show_blocked: true }
+    tui_multi_step_ex(mut s2, key_ev('I', 0), items, tabs, false, false, true, "")
+    assert s2.inspect && s2.done && s2.show_blocked
+
+    let scroll: u64 = 0
+    assert tui_uninstall_step(mut scroll, key_ev('l', 0), true, false, 3).is_empty()
+    assert tui_uninstall_step(mut scroll, key_ev('l', 0), true, true, 3) == "clean_caches"
+    assert tui_uninstall_step(mut scroll, key_ev('u', 0), false, false, 0).is_empty()
+    assert tui_uninstall_step(mut scroll, key_ev('u', 0), true, true, 3) == "undo"
+    assert tui_uninstall_step(mut scroll, key_ev('t', 0), true, true, 3) == "trash"
+    assert tui_uninstall_step(mut scroll, key_ev('j', 0), true, true, 2).is_empty() && scroll == 1
+    assert tui_uninstall_step(mut scroll, key_ev('j', 0), true, true, 2).is_empty() && scroll == 1
+    assert tui_uninstall_step(mut scroll, key_ev('k', 0), true, true, 2).is_empty() && scroll == 0
+    assert tui_uninstall_step(mut scroll, key_ev(terminal.KEY_ENTER, 0), true, true, 2) == "done"
+    assert tui_uninstall_step(mut scroll, key_ev(terminal.KEY_ESCAPE, 0), true, true, 2) == "done"
+    assert tui_uninstall_step(mut scroll, key_ev('c', terminal.MOD_CTRL), true, true, 2) == "done"
+}

@@ -568,21 +568,21 @@ priv fn collect_product_items(home: str, dev: u64, ui: Screen) -> (Vec<TuiItem>,
             .Present => {},
             .Missing => continue,
             .Error(reason) | .Skipped(reason) => {
-                items.push(TuiItem { key: "", name: cache.leaf.clone(), blocked: reason })
+                items.push(TuiItem { key: "", name: cache.leaf.clone(), detail: declared_ids[i].clone(), blocked: reason })
                 continue
             },
         }
         let reason = generic_picker_reason(home, path, declared_ids[i], declared_ids, ps)
         if !reason.is_empty() {
-            items.push(TuiItem { key: "", name: cache.leaf.clone(), blocked: reason })
+            items.push(TuiItem { key: "", name: cache.leaf.clone(), detail: declared_ids[i].clone(), blocked: reason })
             continue
         }
         if registers_services(path) {
-            items.push(TuiItem { key: "", name: cache.leaf.clone(), blocked: "Installs background items · guided removal only" })
+            items.push(TuiItem { key: "", name: cache.leaf.clone(), detail: declared_ids[i].clone(), blocked: "Installs background items · guided removal only" })
             continue
         }
         if !app_layout_ok(path) {
-            items.push(TuiItem { key: "", name: cache.leaf.clone(), blocked: "Unsupported layout or blocked helper" })
+            items.push(TuiItem { key: "", name: cache.leaf.clone(), detail: declared_ids[i].clone(), blocked: "Unsupported layout or blocked helper" })
             continue
         }
         let sz = if mdls_sizes.lookup(path) is .Some(raw_sz) { std.text.parse_u64(raw_sz) ?? 0 } else { 0 }
@@ -1137,9 +1137,120 @@ priv fn clean_custom(home: str, dev: u64, ui: Screen) -> str
     else { "! Clean stopped early · Press R to inspect" }
 }
 
+priv fn inspect_uninstall_item(home: str, dev: u64, item: TuiItem, ui: Screen)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if item.group == "Services" {
+        let rows: Vec<(str, str)> = [
+            ("accent", "Service: ${item.name}"),
+            ("plain", "Scope & state: ${item.detail}"),
+        ]
+        if !item.badge.is_empty() { rows.push(("warn", "Note: ${item.badge}")) }
+        if !item.blocked.is_empty() { rows.push(("warn", "Kept in place: ${item.blocked}")) }
+        else { rows.push(("ok", "Eligible to unload and stage with Undo.")) }
+        tui_view_lines("Inspect service", item.key, rows, ui.color)
+        return
+    }
+    let stem = if std.text.ascii_lower_str(item.name).ends_with(".app") {
+        item.name[0..(item.name.len() - 4)].clone()
+    } else { item.name.clone() }
+    let target: Option<Browser> = if item.group == "Leftovers" {
+        target_for(item.name)
+    } else if !item.key.is_empty() && product_key(item.key) is .Some(p) {
+        target_for(p.id)
+    } else if !item.detail.is_empty() {
+        generic_target(item.detail, stem)
+    } else {
+        review_target(home, item.name)
+    }
+    let .Some(selected) = target else {
+        let rows: Vec<(str, str)> = [
+            ("warn", "Could not resolve a bundle identifier for ${item.name}."),
+        ]
+        if !item.blocked.is_empty() { rows.push(("muted", "Status: ${item.blocked}")) }
+        rows.push(("muted", "Try guided removal: purge-mac uninstall \"${item.name}\""))
+        tui_view_lines("Inspect ${item.name}", "", rows, ui.color)
+        return
+    }
+    show_status(ui, "Inspecting ${item.name}…")
+    let r = investigate(home, dev, .Some(selected), false, Screen {}, Set.new())
+    clear_status(ui)
+    let rows: Vec<(str, str)> = []
+    if !item.blocked.is_empty() {
+        rows.push(("warn", "Kept in place: ${item.blocked}"))
+        rows.push(("muted", "Guided command: purge-mac uninstall \"${item.name}\""))
+        rows.push(("plain", ""))
+    }
+    for f in r.findings {
+        let style = match f.kind {
+            "Running" | "Loaded" | "Service" | "Missing" | "Unknown" | "Shared" => "warn",
+            "Bundle" => "ok",
+            "Personal" | "Settings" => "plain",
+            _ => "muted",
+        }
+        rows.push((style, "${tui_pad_right(f.kind, 14)}  ${f.path}"))
+        if !f.note.is_empty() { rows.push(("muted", "                ${f.note}")) }
+    }
+    if !r.gaps.is_empty() {
+        rows.push(("plain", ""))
+        rows.push(("warn", "Coverage warnings (${r.gaps.len()})"))
+        for g in r.gaps { rows.push(("muted", "  · $g")) }
+    }
+    let sub = "${r.id}  ·  ${r.checked} data checks  ·  ${r.findings.len()} finding${if r.findings.len() == 1 { "" } else { "s" }}"
+    tui_view_lines("Inspect ${item.name}", sub, rows, ui.color)
+}
+
+priv fn app_followup_caches(home: str, dev: u64, ready: Vec<VerifiedApp>) -> Vec<TuiItem>
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } {
+    let candidates: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for app in ready {
+        let stem = if std.text.ascii_lower_str(app.label).ends_with(".app") {
+            app.label[0..(app.label.len() - 4)].clone()
+        } else { app.label.clone() }
+        if product_key(app.key) is .Some(p) {
+            let ck = "cache.${p.alias}"
+            let lk = "logs.${p.alias}"
+            if !seen.contains(ck) { let _ = seen.insert(ck.clone()); candidates.push(ck) }
+            if !seen.contains(lk) { let _ = seen.insert(lk.clone()); candidates.push(lk) }
+            for leaf in WEB_LEAVES {
+                if desk_item(0, "${p.name}/$leaf") is .Some(it) {
+                    if !seen.contains(it.key) { let _ = seen.insert(it.key.clone()); candidates.push(it.key) }
+                }
+            }
+        }
+        if desk_item(1, app.id) is .Some(it) {
+            if !seen.contains(it.key) { let _ = seen.insert(it.key.clone()); candidates.push(it.key) }
+        }
+        if desk_item(2, app.id) is .Some(it) {
+            if !seen.contains(it.key) { let _ = seen.insert(it.key.clone()); candidates.push(it.key) }
+        }
+        if desk_item(2, stem) is .Some(it) {
+            if !seen.contains(it.key) { let _ = seen.insert(it.key.clone()); candidates.push(it.key) }
+        }
+        for leaf in WEB_LEAVES {
+            if desk_item(0, "$stem/$leaf") is .Some(it) {
+                if !seen.contains(it.key) { let _ = seen.insert(it.key.clone()); candidates.push(it.key) }
+            }
+        }
+    }
+    let out: Vec<TuiItem> = []
+    for key in candidates {
+        let .Some(c) = cache_for(key) else { continue }
+        let gate = Gate { apply: false, quiet: true }
+        if recover_item(home, dev, "clean", key, true, mut gate) == 0 && !gate.digest.is_empty() {
+            out.push(TuiItem {
+                key: key.clone(), name: batch_label(key, "clean"),
+                bytes: gate.bytes, detail: original("~", c), group: "Caches",
+            })
+        }
+    }
+    move out
+}
+
 priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) -> str
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
-            terminal.HostSys, std.os.ExitCleanup } {
+            terminal.HostSys, std.os.ExitCleanup }
+    fails { std.sys.IoError } {
     if picked.is_empty() { return "" }
     let ready: Vec<VerifiedApp> = []
     let lines: Vec<(str, str)> = []
@@ -1213,6 +1324,9 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
     let note = "Moves to ~/.purge-mac (staging frees no space). Personal data kept. Restore with R."
     if !tui_confirm("Review $action", lines, note, action, ui.color) { return "" }
     let moved: u64 = 0
+    let staged_ids: Vec<str> = []
+    let staged_items: Vec<TuiItem> = []
+    let kept_data_paths: u64 = 0
     for app in ready {
         for sk in app.svc_keys {
             let sgate = Gate { apply: false, quiet: true }
@@ -1223,12 +1337,50 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
             if recover_item(home, dev, "clean", sk, true, mut srun) != 0 {
                 return "! Stopped before ${app.label}: ${srun.reason}"
             }
+            if !srun.staged_id.is_empty() {
+                staged_ids.push(srun.staged_id.clone())
+                staged_items.push(TuiItem { key: sk.clone(), name: batch_label(sk, "clean"), bytes: sgate.bytes, detail: "launch job" })
+            }
         }
         let ag = Gate { apply: true, quiet: true, approved: app.digest.clone() }
         if recover_item(home, dev, "clean", app.key, true, mut ag) != 0 {
             return "! Stopped at ${app.label} ($moved moved) · Press R to inspect"
         }
+        if !ag.staged_id.is_empty() {
+            staged_ids.push(ag.staged_id.clone())
+            staged_items.push(TuiItem { key: app.key.clone(), name: app.label.clone(), bytes: app.bytes, detail: app.id.clone() })
+        }
+        kept_data_paths += app.data_count
         moved += 1
+    }
+    show_status(ui, "Checking safe caches & logs…")
+    let followup = app_followup_caches(home, dev, ready)
+    clear_status(ui)
+    let followup_bytes: u64 = 0
+    for f in followup { followup_bytes = followup_bytes.saturating_add(f.bytes) }
+    let act = tui_uninstall_summary(staged_items, followup, total, followup_bytes, kept_data_paths, ui.color)
+    if act == "undo" {
+        let (ok_n, ok_b, bad_n) = undo_ids_direct(home, dev, staged_ids, ui)
+        if bad_n > 0 {
+            return "! Restored $ok_n item${if ok_n == 1 { "" } else { "s" }} (${size(ok_b)}) · $bad_n stayed · Press R"
+        }
+        return "✓ Undid uninstall · restored $ok_n item${if ok_n == 1 { "" } else { "s" }} (${size(ok_b)})"
+    }
+    if act == "trash" {
+        let rc = recover_batch_tui_result(home, dev, "trash", staged_ids, ui)?
+        if rc == 0 { return "✓ Sent ${staged_ids.len()} item${if staged_ids.len() == 1 { "" } else { "s" }} (${size(total)}) to Trash" }
+        if rc == 2 { return "✓ Staged $count (${size(total)}) · Press R to undo or trash" }
+        return "! Trash stopped early · Press R to inspect"
+    }
+    if act == "clean_caches" {
+        let fkeys: Vec<str> = []
+        for f in followup { fkeys.push(f.key.clone()) }
+        let fc = recover_batch_tui_result(home, dev, "clean", fkeys, ui)?
+        if fc == 0 {
+            return "✓ Staged $count + ${fkeys.len()} safe cache/log folder${if fkeys.len() == 1 { "" } else { "s" }} · Press R to undo or trash"
+        }
+        if fc == 2 { return "✓ Staged $count (${size(total)}) · Press R to undo or trash" }
+        return "! App staged · some caches stayed in place · Press R"
     }
     "✓ Staged $count (${size(total)}) · Press R to undo or trash"
 }
@@ -1249,15 +1401,24 @@ priv fn uninstall_unified(home: str, dev: u64, ui: Screen) -> str
     let _ = unloaded.insert("Services")
     let cur_tab: u64 = 0
     let cur_sel: Set<str> = Set.new()
+    let cur_cursor: u64 = 0
+    let cur_blocked = false
     let picked: Vec<str> = []
     loop {
-        let res = tui_multi_select_tabbed_lazy(
-            "Uninstall", "Signatures verified after selection · Tab for Leftovers & Services",
-            items, tabs, false, "", "", cur_tab, cur_sel, unloaded, ui.color
+        let res = tui_multi_select_tabbed_ex(
+            "Uninstall", "i inspect · Signatures verified after selection",
+            items, tabs, false, "", "", cur_tab, cur_sel, unloaded,
+            cur_cursor, cur_blocked, true, ui.color
         )
-        cur_tab = res.2
-        cur_sel = res.3
-        if res.4 {
+        cur_tab = res.tab
+        cur_sel = res.selected
+        cur_cursor = res.cursor
+        cur_blocked = res.show_blocked
+        if res.inspect_idx is .Some(idx) {
+            if idx < items.len() { inspect_uninstall_item(home, dev, items[idx], ui) }
+            continue
+        }
+        if res.needs_load {
             let tab_name = tabs[cur_tab]
             let _ = unloaded.remove(tab_name)
             if tab_name == "Leftovers" {
@@ -1289,7 +1450,7 @@ priv fn uninstall_unified(home: str, dev: u64, ui: Screen) -> str
             }
             continue
         }
-        picked = res.0
+        picked = res.picked
         break
     }
     if picked.is_empty() { return "" }
@@ -1306,7 +1467,7 @@ priv fn uninstall_unified(home: str, dev: u64, ui: Screen) -> str
             else { "! Some items stayed in place" }
     }
     if !app_keys.is_empty() {
-        msg = remove_verified_keys(home, dev, app_keys, ui)
+        msg = remove_verified_keys(home, dev, app_keys, ui)?
     }
     move msg
 }

@@ -56,8 +56,36 @@ priv service SlimSys {
     fn remove_work(path: str) -> bool
 }
 
-priv layer LiveSlim: SlimSys needs { std.sys.Process, std.sys.Fs } {
+priv fn is_macho_fat_magic(m: [u8; 4]) -> bool {
+    (m[0] == 0xcau8 && m[1] == 0xfeu8 && m[2] == 0xbau8 && (m[3] == 0xbeu8 || m[3] == 0xbfu8)) ||
+        (m[0] == 0xbeu8 && m[1] == 0xbau8 && m[2] == 0xfeu8 && m[3] == 0xcau8) ||
+        (m[0] == 0xbfu8 && m[1] == 0xbau8 && m[2] == 0xfeu8 && m[3] == 0xcau8)
+}
+
+priv fn is_fat_macho_file(path: str) -> bool needs { std.os.Libc } {
+    if !path.starts_with("/") { return false }
+    let leaf = tail_after(path, "/")
+    if leaf.is_empty() || leaf.len() + 1 >= path.len() { return false }
+    let parent = path[0..(path.len() - leaf.len() - 1)].clone()
+    let dir_fd = try { std.os.DirFd.open_dir_nofollow(parent)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let file = try { dir_fd.open_at_bytes(leaf, flags, 0)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    defer std.os.close_quiet(move file)
+    let buf: [u8; 4] = [0u8; 4]
+    let n = try { file.read(mut buf)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    n == 4 && is_macho_fat_magic(buf)
+}
+
+priv layer LiveSlim: SlimSys needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     fn lipo_info(path: str) -> Option<str> {
+        if !is_fat_macho_file(path) { return .None }
         capture("/usr/bin/lipo", ["-detailed_info", path.clone()])
     }
     fn thin_arm64(src: str, dst: str) -> bool {

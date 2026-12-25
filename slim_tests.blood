@@ -125,3 +125,25 @@ test "slim rejects App Store apps, failed thinning leaves original untouched, an
         assert recover_command(home, dev, "undo", id3, true) == 1
     }
 }
+
+test "is_macho_fat_magic and is_fat_macho_file filter non-fat binaries in-process" {
+    assert is_macho_fat_magic([0xcau8, 0xfeu8, 0xbau8, 0xbeu8])
+    assert is_macho_fat_magic([0xbeu8, 0xbau8, 0xfeu8, 0xcau8])
+    assert is_macho_fat_magic([0xcau8, 0xfeu8, 0xbau8, 0xbfu8])
+    assert is_macho_fat_magic([0xbfu8, 0xbau8, 0xfeu8, 0xcau8])
+    assert !is_macho_fat_magic([0xcfu8, 0xfau8, 0xedu8, 0xfeu8])
+    assert !is_macho_fat_magic([0x7fu8, 0x45u8, 0x4cu8, 0x46u8])
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-fat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.write("$root/fat", std.text.from_hex("cafebabe")?)?
+        std.sys.Fs.write("$root/thin", std.text.from_hex("cffaedfe")?)?
+        std.sys.Fs.write("$root/short", std.text.from_hex("cafe")?)?
+        assert is_fat_macho_file("$root/fat")
+        assert !is_fat_macho_file("$root/thin")
+        assert !is_fat_macho_file("$root/short")
+        assert !is_fat_macho_file("$root/missing")
+    }
+}

@@ -30,13 +30,15 @@ Binaries are signed ad hoc, not notarized. macOS may block one that you download
 
 ## Start here
 
-Run **`./purge-mac`** in a terminal to open the streamlined 5-item home menu (**Clean**, **Uninstall**, **Explore**, **Optimize**, **Status**) with live footer hotkeys (`R` Recovery with staged count, `P` Protect, `U` Update, `Q` Quit).
+Run **`./purge-mac`** in a terminal to open the streamlined 5-item home menu (**Clean**, **Uninstall**, **Explore**, **Optimize**, **Status**) with live footer hotkeys (`C` Custom Clean, `R` Recovery with staged count, `P` Protect, `U` Update, `Q` Quit).
 
-Each area opens a single full-screen tabbed picker with proportional size bars (`Tab` / `←→` switches views, `Space` toggles items, `/` filters live, `s` sorts by size or name, `b` shows items kept in place, and `Enter` opens a one-screen review where a single `Enter` confirms or `Esc` cancels):
-- **Clean**: `All`, `Dev`, `Apps`, `Browsers`, `Projects`, `Installers`
-- **Uninstall**: `Apps`, `Leftovers`, `Services`
-- **Optimize**: `Upkeep`, `Slim apps` (with live health check summary)
-- **Recovery (`R`)**: `Active` (`Enter` undo, `t` send to Trash) and `History`
+- **Clean (`1` / `Enter`)**: Zero-prompt **Quick Clean** for safe user-owned developer, app and browser caches (never touches `Desktop`/`Documents`/`Downloads` or asks for `sudo`). Stages everything into `~/.purge-mac` and finishes with a summary screen (`u` undo all, `t` Trash all, `c` Custom Clean, `b` kept items).
+- **Custom Clean (`C`)**: Full-screen tabbed picker (`All`, `Dev`, `Apps` including third-party system caches marked `password`, `Browsers`, plus lazy-loaded `Projects` and `Installers` scanned only when you tab to them).
+- **Uninstall (`2`)**: Fast batched app listing (`mdls` + in-process layout/ownership checks; `Leftovers` and `Services` lazy-loaded on `Tab`). Press **`i`** on any app (including blocked apps) to inspect its full audit inside the TUI. Full Apple-anchored `codesign --verify --strict --deep` runs on selection. After staging, a summary screen lets you press **`u`** to undo, **`t`** to send to Trash, or **`l`** to also stage eligible safe caches and logs while keeping personal data and settings.
+- **Optimize (`4`)**: Health summary and 15 upkeep tasks (`Slim apps` lazy-loads on `Tab` and skips non-fat Mach-O binaries in-process before calling `lipo`).
+- **Recovery (`R`)**: `Active` (`Enter` undo, `t` send to Trash) and `History`.
+
+Every tabbed picker uses proportional size bars (`Tab` / `←→` switches views, `Space` toggles items, `/` filters live, `s` sorts by size or name, `b` shows items kept in place, and `Enter` opens a one-screen review where a single `Enter` confirms or `Esc` cancels).
 
 Explicit CLI commands with `--apply` (e.g. `./purge-mac remove bruno --apply`) still require typed confirmation, and administrator-owned items add `--admin`. Redirected output or a dumb terminal shows help by default. There is no unattended write mode.
 
@@ -482,10 +484,10 @@ The comparison below uses [Mole's public README at `1ca807b`](https://github.com
 | Task | Purge | Mole |
 | --- | --- | --- |
 | Find large files | Explorer for any folder with filter, Finder reveal, multiple selection and JSON; 25 developer cache locations with age and sizes | Interactive disk explorer, arbitrary directories, large files and JSON |
-| Clean up | 26 developer targets (including Go modules, Maven, pnpm store, simulators and Docker logs), ten kinds of rebuildable project folder, caches of 14 browsers, caches and logs of installed apps and third-party system caches/logs, background launch jobs, and leftover cache or log folders with no owner found. Several items per confirmation and a protection list | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
-| Recover | Private history and `undo` picker for verified staged or trashed items (including services and slimmed apps) with companion restore ordering checks | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
-| Uninstall | Ten pinned products plus other signed apps (including App Store apps with `--admin` and apps with removable launch jobs), guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
-| Maintain the Mac | Status dashboard, 10 health checks, 15 upkeep tasks, self-update with SHA-256 + codesign verification, recoverable universal binary slimming, and launch job checks | System health dashboard, optimization, universal binary slimming, self-update and other maintenance commands |
+| Clean up | Zero-prompt **Quick Clean** (with `u` undo / `t` Trash summary and zero TCC prompts) plus Custom Clean across 26 developer targets (Go modules, Maven, pnpm store, simulators, Docker logs), ten kinds of rebuildable project folder, 14 browsers, installed app caches/logs, third-party system caches/logs, launch jobs, and leftover caches/logs. Lazy-loaded tabs and protection list | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
+| Recover | Private history and `undo` picker for verified staged or trashed items (including Quick Clean batches, services and slimmed apps) with companion restore ordering checks | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
+| Uninstall | Fast `mdls`-batched app list with lazy `Leftovers`/`Services`, in-TUI `i` audit inspector, ten pinned products plus signed Developer ID & App Store apps (`--admin`) and removable launch jobs, post-uninstall summary (`u` undo, `t` Trash, `l` safe caches/logs), and guided manual removal | Remove installed apps and associated items, review data choices, check for leftovers after removal |
+| Maintain the Mac | Status dashboard, 10 health checks, 15 upkeep tasks, self-update with SHA-256 + codesign verification, recoverable universal binary slimming with in-process Mach-O fat header pre-filtering, and launch job checks | System health dashboard, optimization, universal binary slimming, self-update and other maintenance commands |
 
 For a known cache, Purge adds a recovery path to try before giving up the old copy. For general cleaning or automated uninstall, Mole covers more tasks. No benchmark here measures whether either tool finds more real app leftovers or makes fewer ownership mistakes.
 
