@@ -1317,12 +1317,12 @@ priv fn optimize_unified(home: str, dev: u64, ui: Screen) -> str
     fails { std.sys.IoError } {
     let quiet = Tuner.quiet_finder()
     let tasks = upkeep(quiet)
-    show_status(ui, "Checking health & universal apps…")
+    show_status(ui, "Checking system health…")
     let checks = health(home)
     let ok_n: u64 = 0
     let note_n: u64 = 0
     for c in checks { match c.grade { .Good => ok_n += 1, .Note => note_n += 1, _ => {} } }
-    let sub = "✓ $ok_n ok · ! $note_n attention"
+    let sub = "✓ $ok_n ok · ! $note_n attention · Tab for Slim apps"
     let items: Vec<TuiItem> = []
     for task in tasks {
         items.push(TuiItem {
@@ -1330,14 +1330,34 @@ priv fn optimize_unified(home: str, dev: u64, ui: Screen) -> str
             badge: if task.admin { "password" } else { "" }, group: "Upkeep",
         })
     }
-    for a in slim_scan(home, Screen {}) {
-        items.push(TuiItem {
-            key: "slim:${a.key}", name: a.name.clone(), bytes: a.reclaimable,
-            detail: "${a.binaries} universal", blocked: a.reason.clone(), group: "Slim apps",
-        })
-    }
     clear_status(ui)
-    let picked = tui_multi_select_tabbed_sub("Optimize", sub, items, ["Upkeep", "Slim apps"], false, "", "", ui.color).0
+    let tabs: Vec<str> = ["Upkeep", "Slim apps"]
+    let unloaded: Set<str> = Set.new()
+    let _ = unloaded.insert("Slim apps")
+    let cur_tab: u64 = 0
+    let cur_sel: Set<str> = Set.new()
+    let picked: Vec<str> = []
+    loop {
+        let res = tui_multi_select_tabbed_lazy(
+            "Optimize", sub, items, tabs, false, "", "", cur_tab, cur_sel, unloaded, ui.color
+        )
+        cur_tab = res.2
+        cur_sel = res.3
+        if res.4 {
+            let _ = unloaded.remove(tabs[cur_tab])
+            show_status(ui, "Scanning universal app binaries…")
+            for a in slim_scan(home, ui) {
+                items.push(TuiItem {
+                    key: "slim:${a.key}", name: a.name.clone(), bytes: a.reclaimable,
+                    detail: "${a.binaries} universal", blocked: a.reason.clone(), group: "Slim apps",
+                })
+            }
+            clear_status(ui)
+            continue
+        }
+        picked = res.0
+        break
+    }
     if picked.is_empty() { return "" }
     let first = picked[0]
     if first.starts_with("task:") {
