@@ -86,3 +86,34 @@ test "tui_confirm_step and tui_select_step handle Enter, jumps and cancel" {
     assert tui_select_step(mut c, key_ev(terminal.KEY_ESCAPE, 0), 5) == -2
     assert tui_select_step(mut c, key_ev('q', 0), 5) == -2
 }
+
+test "tui_bar, tab switching, secondary action and home hotkeys work cleanly" {
+    assert tui_bar(0, 100, 8) == "░░░░░░░░"
+    assert tui_bar(50, 100, 8) == "████░░░░"
+    assert tui_bar(100, 100, 8) == "████████"
+    assert tui_bar(200, 100, 8) == "████████"
+    assert tui_bar(1, 0, 8).is_empty()
+
+    let tabs: Vec<str> = ["All", "Dev", "Apps"]
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "g", name: "go", bytes: 500, group: "Dev" },
+        TuiItem { key: "c", name: "ChatGPT", bytes: 900, group: "Apps" },
+    ]
+    let s = MultiState {}
+    assert tui_visible_tabbed(items, s, tabs) == [1u64, 0u64]
+    tui_multi_step_tabbed(mut s, key_ev(terminal.KEY_TAB, 0), items, tabs, true, true, "")
+    assert s.tab == 1 && tui_visible_tabbed(items, s, tabs) == [0u64]
+    tui_multi_step_tabbed(mut s, key_ev(terminal.KEY_RIGHT, 0), items, tabs, true, true, "")
+    assert s.tab == 2 && tui_visible_tabbed(items, s, tabs) == [1u64]
+    tui_multi_step_tabbed(mut s, key_ev('t', 0), items, tabs, true, true, "")
+    assert s.done && s.secondary && tui_multi_result(items, s) == ["c"]
+
+    let hc: u64 = 0
+    assert tui_home_step(mut hc, key_ev(terminal.KEY_DOWN, 0)).is_empty() && hc == 1
+    assert tui_home_step(mut hc, key_ev(terminal.KEY_ENTER, 0)) == "uninstall"
+    assert tui_home_step(mut hc, key_ev('1', 0)) == "clean"
+    assert tui_home_step(mut hc, key_ev('r', 0)) == "recovery"
+    assert tui_home_step(mut hc, key_ev('P', 0)) == "protect"
+    assert tui_home_step(mut hc, key_ev('u', 0)) == "update"
+    assert tui_home_step(mut hc, key_ev('q', 0)) == "quit"
+}

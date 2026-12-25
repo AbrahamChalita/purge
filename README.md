@@ -30,9 +30,15 @@ Binaries are signed ad hoc, not notarized. macOS may block one that you download
 
 ## Start here
 
-Run **`./purge-mac`** in a terminal to open the arrow-key menu (**Clean**, **Uninstall**, **Explore**, **Optimize**, **Status**, **Recovery** and **More tools**). Navigate with `↑↓` or `j`/`k`, jump with `1`–`7`, open with Enter, and press `q` or `Esc` to go back or quit. Redirected output or a dumb terminal shows help by default.
+Run **`./purge-mac`** in a terminal to open the streamlined 5-item home menu (**Clean**, **Uninstall**, **Explore**, **Optimize**, **Status**) with live footer hotkeys (`R` Recovery with staged count, `P` Protect, `U` Update, `Q` Quit).
 
-Interactive pickers (`remove`, `clean`, `undo`, `trash`, `projects`, `browsers`, `caches`, `installers`, `services` and `slim`) open a full-screen multi-select list: `Space` toggles items, `/` filters live, `s` sorts by size or name, `b` shows items kept in place and why, and `Enter` opens a concise review screen where one `Enter` confirms (or `Esc` cancels). Explicit CLI commands with `--apply` (e.g. `./purge-mac remove bruno --apply`) still require typed confirmation, and administrator-owned items add `--admin`. There is no unattended write mode.
+Each area opens a single full-screen tabbed picker with proportional size bars (`Tab` / `←→` switches views, `Space` toggles items, `/` filters live, `s` sorts by size or name, `b` shows items kept in place, and `Enter` opens a one-screen review where a single `Enter` confirms or `Esc` cancels):
+- **Clean**: `All`, `Dev`, `Apps`, `Browsers`, `Projects`, `Installers`
+- **Uninstall**: `Apps`, `Leftovers`, `Services`
+- **Optimize**: `Upkeep`, `Slim apps` (with live health check summary)
+- **Recovery (`R`)**: `Active` (`Enter` undo, `t` send to Trash) and `History`
+
+Explicit CLI commands with `--apply` (e.g. `./purge-mac remove bruno --apply`) still require typed confirmation, and administrator-owned items add `--admin`. Redirected output or a dumb terminal shows help by default. There is no unattended write mode.
 
 `clean` shows allocated size and flags folders that are busy, empty, unreadable or protected. `remove` lists installed catalog apps plus eligible generic apps, with publisher and running checks. Both lists are preliminary: selecting an item starts the full checks. With redirected input or output, `clean` and `remove` only print the lists.
 
