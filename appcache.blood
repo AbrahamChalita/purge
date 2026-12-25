@@ -1,0 +1,298 @@
+namespace purge
+
+// Caches and logs of installed desktop apps. Each folder must match a known
+// cache layout, so an app that keeps other data there stays untouched.
+//   desk.e.<App/leaf>  Chromium caches of an Electron app
+//   desk.c.<bundle id> macOS web and update caches
+//   desk.l.<name>      a folder that holds only log files
+priv struct DeskKind { tag: str, parent: str, label: str }
+
+priv const DESK_KINDS: [DeskKind; 3] = [
+    DeskKind { tag: "e", parent: "Library/Application Support", label: "page caches" },
+    DeskKind { tag: "c", parent: "Library/Caches", label: "app cache" },
+    DeskKind { tag: "l", parent: "Library/Logs", label: "logs" },
+]
+priv const DESK_SMALL: u64 = 1_048_576
+// Managed by macOS or an administrator. Measured only.
+priv const SYSTEM_ROOTS: [str; 3] = ["Library/Caches", "Library/Logs", "private/var/log"]
+
+priv fn desk_key(key: str) -> bool { key.starts_with("desk.") }
+
+priv fn web_owner(name: str) -> bool {
+    for b in WEB_BROWSERS { if std.text.eq_ignore_ascii_case(b.root.split("/")[0], name) { return true } }
+    false
+}
+
+priv fn desk_name(kind: u64, name: str) -> bool {
+    if name.starts_with(".") || name.contains("/") || !canonical_path("/$name") { return false }
+    if kind == 1 { return valid_id(name) }
+    let lower = std.text.ascii_lower_str(name)
+    !lower.starts_with("com.apple.") && lower != "diagnosticreports" && !(kind == 0 && web_owner(name))
+}
+
+priv fn desk_item(kind: u64, rel: str) -> Option<Cache> {
+    if rel.len() > ITEM_PATH_MAX { return .None }
+    let parts = rel.split("/")
+    if parts.len() != (if kind == 0 { 2u64 } else { 1 }) || !desk_name(kind, parts[0]) { return .None }
+    if kind == 0 && !web_leaf("", parts[1]) { return .None }
+    let k = DESK_KINDS[kind]
+    let code = std.enc.base64_str(std.bytes.of_str(rel), .UrlNoPad)
+    let parent = if kind == 0 { "${k.parent}/${parts[0]}" } else { k.parent.clone() }
+    .Some(Cache { key: "desk.${k.tag}.$code", parent: move parent, leaf: parts[parts.len() - 1].clone() })
+}
+
+priv fn desk_kind(key: str) -> Option<u64> {
+    let parts = key.split(".")
+    if parts.len() != 3 || parts[0] != "desk" { return .None }
+    for i in 0..DESK_KINDS.len() { if DESK_KINDS[i].tag == parts[1] { return .Some(i) } }
+    .None
+}
+
+priv fn desk_owner(key: str) -> str {
+    if desk_kind(key) is .None { return "" }
+    (decode_path(key.split(".")[2]) ?? "").split("/")[0].clone()
+}
+
+priv fn desk_cache(key: str) -> Option<Cache> {
+    let .Some(kind) = desk_kind(key) else { return .None }
+    let .Some(rel) = decode_path(key.split(".")[2]) else { return .None }
+    let .Some(item) = desk_item(kind, rel) else { return .None }
+    if item.key != key { return .None }
+    .Some(move item)
+}
+
+// Electron stores compiled preload scripts as <sha256>-<sha256>.cache.
+priv fn preload_file(name: str) -> bool {
+    if name.len() != 135 || !std.text.is_ascii(name) || name.byte(64) != '-' || !name.ends_with(".cache") { return false }
+    let lower = std.text.ascii_lower_str(name)
+    std.enc.is_lower_hex(lower[0..64]) && std.enc.is_lower_hex(lower[65..129])
+}
+
+priv fn uuid_name(name: str) -> bool {
+    if name.len() != 36 || !std.text.is_ascii(name) { return false }
+    for at in [8u64, 13, 18, 23] { if name.byte(at) != '-' { return false } }
+    let hex = std.text.ascii_lower_str(name.replace("-", ""))
+    hex.len() == 32 && std.enc.is_lower_hex(hex)
+}
+
+priv fn log_file(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for suffix in [".gz", ".old", ".zst", ".zip", ".bz2"] {
+        if lower.ends_with(suffix) { lower = lower[0..(lower.len() - suffix.len())].clone(); break }
+    }
+    let tail = tail_after(lower, ".")
+    if all_digits(tail) { lower = lower[0..(lower.len() - tail.len() - 1)].clone() }
+    lower.ends_with(".log")
+}
+
+priv fn desk_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
+    let .Some(kind) = desk_kind(key) else { return false }
+    // Finder adds this to any folder it opens.
+    if name == ".DS_Store" { return !folder }
+    if kind == 0 {
+        if section == "electron-preload" { return depth == 1 && !folder && preload_file(name) }
+        if depth == 0 && folder && name == "electron-preload" { return desk_cache(key) is .Some(item) && item.leaf == "Code Cache" }
+        return desk_cache(key) is .Some(item) && chromium_entry(item.leaf, name, depth, folder)
+    }
+    if kind == 2 { return if folder { depth < 6 && orphan_entry(name, true) } else { log_file(name) && orphan_entry(name, false) } }
+    if depth == 0 {
+        if !folder { return name == "Cache.db" || name == "Cache.db-shm" || name == "Cache.db-wal" }
+        return name == "fsCachedData" || name == "WebKit" || name == "org.sparkle-project.Sparkle" ||
+            name == "com.apple.metal" || name == "com.apple.metalfe"
+    }
+    if section == "fsCachedData" { return depth == 1 && !folder && uuid_name(name) }
+    // Sites keep offline data in the other WebKit folders.
+    if section == "WebKit" { return depth > 1 || (folder && (name == "NetworkCache" || name == "AlternativeServices" || name == "HSTS")) }
+    // Sparkle keeps downloaded updates here, including whole apps.
+    std.text.ascii_lower_str(name) != ".git"
+}
+
+// A running app can keep its cache in memory without holding a file open.
+priv fn desk_busy(key: str, line: str) -> bool {
+    let owner = std.text.ascii_lower_str(desk_owner(key))
+    if owner.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(line)
+    lower.contains("/$owner.app/") || (valid_id(owner) && lower.contains(owner))
+}
+
+priv fn check_desk(home: str, key: str, path: str, staging: bool, files: Option<str>) -> str {
+    let .Some(item) = desk_cache(key) else { return "Unsupported app cache key." }
+    if !staging { return if recovery_path(home, item, path) { "" } else { "Unexpected app cache path." } }
+    if path != original(home, item) { return "Unexpected app cache path." }
+    let .Some(open) = files else { return "Cannot check whether the app is running." }
+    let user = desk_user(home, key, open, desk_active(home, open))
+    if user.is_empty() { "" } else { "$user is running. Quit it first." }
+}
+
+// Codex and com.openai.codex are one app. Two apps that share a last name part
+// only make the check stricter.
+priv fn desk_short(name: str) -> str {
+    let parts = std.text.ascii_lower_str(name).split(".")
+    parts[parts.len() - 1].clone()
+}
+
+// Apps with a file open in any of their Library folders, by short name.
+priv fn desk_active(home: str, open: str) -> Map<str, str> {
+    let active: Map<str, str> = Map.new()
+    let command = ""
+    for row in open.lines() {
+        if row.is_empty() { continue }
+        let tag = row.byte(0)
+        if tag == 'p' { command = "" }
+        else if tag == 'c' { command = row[1..row.len()].clone() }
+        else if tag == 'n' && command != "NotificationCenter" {
+            for base in ["Application Support", "Caches", "Logs", "Containers", "HTTPStorages", "WebKit"] {
+                let root = "n$home/Library/$base/"
+                if !row.starts_with(root) { continue }
+                let rest = row[root.len()..row.len()].clone()
+                let name = desk_short(rest.split("/")[0])
+                active.insert(name, if command.is_empty() || !printable(command) { "A program" } else { command.clone() })
+            }
+        }
+    }
+    move active
+}
+
+// Any open file in the app's own folders means that the app is running.
+priv fn desk_user(home: str, key: str, open: str, active: Map<str, str>) -> str {
+    let .Some(kind) = desk_kind(key) else { return "" }
+    if active.lookup(desk_short(desk_owner(key))) is .Some(name) { return name.clone() }
+    let root = "$home/${DESK_KINDS[kind].parent}/${desk_owner(key)}"
+    project_user(open, root, root)
+}
+
+priv fn desk_note(key: str) -> str {
+    match desk_kind(key) {
+        .Some(2) => "Moves the whole log folder. Keep any logs you need for troubleshooting.",
+        _ => "The app rebuilds these when it next opens. Sign-ins, settings and documents stay in place.",
+    }
+}
+
+priv struct DeskGroup {
+    owner: str,
+    kind: u64,
+    keys: Vec<str> = [],
+    bytes: u64 = 0,
+    files: u64 = 0,
+    partial: bool = false,
+    reason: str = "",
+}
+
+// A quick look at the top levels. The full layout check runs before any move.
+priv fn desk_shape(home: str, key: str) -> bool needs { std.sys.Fs } {
+    let .Some(item) = desk_cache(key) else { return false }
+    let root = original(home, item)
+    // WebKit can hold offline site data, so look inside it too.
+    for section in ["", "WebKit"] {
+        let listing = try { std.sys.Fs.list_lossless(if section.is_empty() { "$root" } else { "$root/$section" })? } catch { std.sys.IoError { .. } => continue }
+        for entry in listing.entries {
+            if !desk_entry(key, section, entry.name, if section.is_empty() { 0 } else { 1 }, entry.kind == .Dir) { return false }
+        }
+    }
+    true
+}
+
+priv fn desk_groups(home: str, dev: u64, ui: Screen, open: Option<str>, ps: str) -> Vec<DeskGroup>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, Progress, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let cutoff = std.sys.Clock.wall().ns - MONTH_NS
+    let groups: Vec<DeskGroup> = []
+    let active = if open is .Some(list) { desk_active(home, list) } else { Map.new() }
+    for kind in 0..DESK_KINDS.len() {
+        let listing = Review { id: "" }
+        for owner in entries("$home/${DESK_KINDS[kind].parent}", mut listing) {
+            if !desk_name(kind, owner) { continue }
+            let rels: Vec<str> = []
+            if kind == 0 { for leaf in WEB_LEAVES { rels.push("$owner/$leaf") } } else { rels.push(owner.clone()) }
+            let group = DeskGroup { owner: owner.clone(), kind }
+            let seen: Set<u64> = Set.new()
+            for rel in rels {
+                let .Some(item) = desk_item(kind, rel) else { continue }
+                if !(probe(home, dev, "${item.parent}/${item.leaf}", .Dir) is .Present) || !desk_shape(home, item.key) { continue }
+                show_status(ui, "Checking $owner…")
+                let .Some(row) = inspect(home, dev, "${item.parent}/${item.leaf}", cutoff, mut seen) else { continue }
+                if row_gaps(row) > 0 || !row.issue.is_empty() { group.partial = true }
+                if row.files == 0 { continue }
+                group.bytes = group.bytes.saturating_add(row.bytes)
+                group.files += row.files
+                group.keys.push(item.key.clone())
+            }
+            if group.keys.is_empty() { continue }
+            group.reason = if open is .Some(list) { if desk_user(home, group.keys[0], list, active).is_empty() { "" } else { "Running · quit it first" } }
+                else { "Process check unavailable" }
+            if group.reason.is_empty() && busy(group.keys[0], ps) { group.reason = "Running · quit it first" }
+            groups.push(move group)
+        }
+    }
+    clear_status(ui)
+    groups.sort_by { a, b => b.bytes.cmp(a.bytes).then(a.owner.cmp(b.owner)) }
+    move groups
+}
+
+priv fn system_rows(dev: u64, ui: Screen) -> Vec<Row>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, Progress, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let cutoff = std.sys.Clock.wall().ns - MONTH_NS
+    let rows: Vec<Row> = []
+    let seen: Set<u64> = Set.new()
+    for rel in SYSTEM_ROOTS {
+        show_status(ui, "Measuring /$rel…")
+        if inspect("", dev, rel, cutoff, mut seen) is .Some(row) { rows.push(move row) }
+    }
+    clear_status(ui)
+    move rows
+}
+
+priv fn desk_status(groups: Vec<DeskGroup>) -> u8 { if (groups.any { g => g.partial }) { 1 } else { 0 } }
+
+priv fn desk_json(groups: Vec<DeskGroup>, system: Vec<Row>) -> str {
+    let items = ""
+    for g in groups {
+        if !items.is_empty() { items.push(",") }
+        items.push("{\"name\":${json_text(g.owner)},\"kind\":\"${DESK_KINDS[g.kind].label}\",\"allocated_bytes\":${g.bytes},\"files\":${g.files},\"folders\":${g.keys.len()},\"partial\":${g.partial},\"eligible\":${g.reason.is_empty()},\"reason\":${json_text(g.reason)}}")
+    }
+    let roots = ""
+    for row in system {
+        if !roots.is_empty() { roots.push(",") }
+        roots.push("{\"path\":\"/${row.path}\",\"allocated_bytes\":${row.bytes},\"partial\":${row_gaps(row) > 0 || !row.issue.is_empty()}}")
+    }
+    "{\"scan_status\":\"${if desk_status(groups) == 0 { "complete" } else { "partial" }}\",\"read_only\":true,\"apps\":[$items],\"system\":[$roots]}\n"
+}
+
+priv fn app_caches(home: str, dev: u64, ui: Screen, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let screen = if json { Screen {} } else { ui }
+    let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
+    let groups = desk_groups(home, dev, screen, if ps.trim().is_empty() { .None } else { open_files() }, ps)
+    let system = system_rows(dev, screen)
+    if json { std.sys.Stdio.write_out(desk_json(groups, system))?; return desk_status(groups) }
+    std.sys.Stdio.write_out(heading(ui, "App caches and logs"))?
+    let options: Vec<str> = []
+    let blocked = ""
+    let small: u64 = 0
+    let small_bytes: u64 = 0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if g.bytes < DESK_SMALL { small += 1; small_bytes += g.bytes; continue }
+        let label = "${g.owner} ${DESK_KINDS[g.kind].label}  ·  ${size(g.bytes)}"
+        if !g.reason.is_empty() { blocked.push("  · $label  ·  ${g.reason}\n"); continue }
+        options.push("$i")
+        std.sys.Stdio.write_out("  ${options.len()}. ${ink(ui, "1", label)}\n")?
+    }
+    if options.is_empty() { std.sys.Stdio.write_out("  Nothing to stage.\n")? }
+    if !blocked.is_empty() { std.sys.Stdio.write_out("\n  ${ink(ui, "33", "Kept in place")}\n$blocked")? }
+    if small > 0 { std.sys.Stdio.write_out("\n  $small more under 1 MiB each, ${size(small_bytes)} in all. Not listed.\n")? }
+    std.sys.Stdio.write_out("\n  ${ink(ui, "1", "Managed by macOS")}  ·  measured only\n")?
+    for row in system {
+        let gaps = if row_gaps(row) > 0 || !row.issue.is_empty() { "  ·  partly unreadable" } else { "" }
+        std.sys.Stdio.write_out("  ${pad(size(row.bytes), 10)}  /${row.path}$gaps\n")?
+    }
+    std.sys.Stdio.write_out("  These need administrator rights, which Purge never uses.\n")?
+    if !console() { std.sys.Stdio.write_out("\n  Run in a terminal to choose. No files moved.\n\n")?; return desk_status(groups) }
+    std.sys.Stdio.write_out("\n")?
+    let keys: Vec<str> = []
+    for choice in pick_many(options)? {
+        for i in 0..groups.len() { if choice == "$i" { for key in groups[i].keys { keys.push(key.clone()) } } }
+    }
+    if keys.is_empty() { return desk_status(groups) }
+    recover_batch(home, dev, "clean", keys)?
+}

@@ -25,7 +25,8 @@ valid_json() { printf '%s' "$out" | plutil -convert json -o /dev/null -- - || fa
 
 app=$HOME/code/app
 mkdir -p "$app/node_modules/left/lib" "$app/src" "$HOME/Library/Caches/pip" "$HOME/Library/Logs" \
-    "$HOME/Library/Caches/Google/Chrome/Default/Cache/Cache_Data"
+    "$HOME/Library/Caches/Google/Chrome/Default/Cache/Cache_Data" "$HOME/Library/Logs/Fixture"
+echo 'line' > "$HOME/Library/Logs/Fixture/main.log"
 echo 'page' > "$HOME/Library/Caches/Google/Chrome/Default/Cache/Cache_Data/index"
 echo '{}' > "$app/package.json"
 echo '{}' > "$app/package-lock.json"
@@ -48,6 +49,7 @@ run 0; has "Usage: purge-mac"
 run 0 scan --json; has "\"name\":\"pip\",\"measured\":true"; valid_json
 run 0 explore "$HOME" --json; valid_json
 run 0 browsers --json; has '"browser":"Chrome"'; valid_json
+run 0 caches --json; has '"name":"Fixture"'; has '"path":"/Library/Logs"'; valid_json
 run 0 projects --json; has '"path":"code/app/node_modules"'; has '"eligible":true'; valid_json
 run 0 clean "$app/node_modules"; has "Preview only"
 run 0 history
@@ -60,4 +62,13 @@ run 2 unknown
 run 2 --version extra
 
 [ "$before" = "$(state)" ] || fail "a read-only command changed the home folder"
+
+# The protection list is the only file these commands write.
+run 0 protect; has "Nothing yet"
+run 0 protect "$HOME/code"; has "Protected: ~/code"
+run 1 clean "$app/node_modules"; has "Protected by your list: ~/code"
+run 1 protect relative/missing
+run 0 unprotect "$HOME/code"
+run 0 clean "$app/node_modules"; has "Preview only"
+run 2 unprotect
 echo "Smoke test passed: purge-mac $version"

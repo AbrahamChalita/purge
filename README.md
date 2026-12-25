@@ -4,7 +4,7 @@ A Mac cleanup prototype written in [Blood 0.0.21](https://github.com/anomalyco/b
 
 ## Build from source
 
-**Experimental · Apple Silicon macOS · source only.** There is no published installer, Homebrew formula or signed binary yet. Install Xcode Command Line Tools and [Blood](https://github.com/anomalyco/blood/blob/v0.0.21/README.md#get-started) first. The compiler targets Apple Silicon macOS 15+; Purge has only been exercised on a limited set of systems.
+**Experimental · Apple Silicon macOS · source only.** There is no published release yet; the [installer and Homebrew formula](#install-from-a-release) are ready for the first one. Install Xcode Command Line Tools and [Blood](https://github.com/anomalyco/blood/blob/v0.0.21/README.md#get-started) first. The compiler targets Apple Silicon macOS 15+; Purge has only been exercised on a limited set of systems.
 
 ```sh
 git clone https://github.com/AbrahamChalita/purge.git
@@ -16,11 +16,23 @@ blood build purge.main -o ./purge-mac
 
 Start with a read-only command such as `./purge-mac scan` or `./purge-mac orphans`. Back up important files before trying a move. Staging alone frees no space. See [recovery limits](#stage-a-developer-cache-and-undo-a-move).
 
+### Install from a release
+
+**Not available yet.** These commands work once the first release is published.
+
+```sh
+curl -fsSL https://github.com/AbrahamChalita/purge/releases/latest/download/install.sh | sh
+```
+
+The script installs to `~/.local/bin` for your user only. It never uses `sudo` or edits shell settings. Each release has its own copy, which accepts only the archive with the SHA-256 written inside it. `--dir DIR` picks another folder you own, `--archive FILE` installs offline, and an upgrade keeps the old binary as `purge-mac.previous`. `--uninstall` removes the command, but refuses while items are still staged. Recovery records and your protection list always stay.
+
+Binaries are signed ad hoc, not notarized. macOS may block one that you download with a browser; the script and Homebrew are not affected. To check where a release was built, run `gh attestation verify FILE --repo AbrahamChalita/purge`.
+
 ## Start here
 
-Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically), **11** to [explore any folder](#explore-any-folder), **12** to [clean project folders](#clean-rebuildable-project-folders), **13** to [clean browser caches](#clean-browser-caches) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
+Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically), **11** to [explore any folder](#explore-any-folder), **12** to [clean project folders](#clean-rebuildable-project-folders), **13** to [clean browser caches](#clean-browser-caches), **14** to [clean app caches](#clean-app-caches-and-logs), **15** to [protect items](#protect-files-and-folders) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
 
-Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbered picker. No need to copy an operation ID. `clean`, `undo`, `trash`, `projects` and `browsers` accept several numbers, such as `1 3 5-7` or `all`. Purge reviews every item first, asks once, and moves only what still matches that review. It stops at the first problem. With an explicit target, such as `./purge-mac remove bruno` or `./purge-mac remove "App Name"`, the command previews only unless you add `--apply`. There is no unattended write mode.
+Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbered picker. No need to copy an operation ID. `clean`, `undo`, `trash`, `projects`, `browsers` and `caches` accept several numbers, such as `1 3 5-7` or `all`. Purge reviews every item first, asks once, and moves only what still matches that review. It stops at the first problem. With an explicit target, such as `./purge-mac remove bruno` or `./purge-mac remove "App Name"`, the command previews only unless you add `--apply`. There is no unattended write mode.
 
 `clean` shows allocated size and flags folders that are busy, empty, unreadable or protected. `remove` lists installed catalog apps plus eligible generic apps, with publisher and running checks. Both lists are preliminary: selecting an item starts the full checks. With redirected input or output, `clean` and `remove` only print the lists.
 
@@ -29,6 +41,18 @@ Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbere
 `./purge-mac access` checks access to the main folders as the current user. `access --trash` also checks Trash. Folder access is an estimate: individual files, protected app data and app management can have additional restrictions. A scan marks unreadable paths as partial (`access_denied` counts per cache in JSON). An incomplete app review blocks automatic removal. Purge checks directory write access before confirmation and reports permission failures at the move.
 
 Run as yourself. Purge never requests a password, runs `sudo`, grants itself access or changes privacy settings. macOS may prompt on first access. If appropriate, check **System Settings → Privacy & Security** for the app hosting your terminal. Review Files & Folders or App Management first. Full Disk Access is a broad grant and is optional. It does not override file ownership. Use the vendor uninstaller or Finder for administrator-owned apps. If a move reports an error, check both locations and `history` before retrying.
+
+## Protect files and folders
+
+```sh
+./purge-mac protect                   # List protected items
+./purge-mac protect ~/work/client     # Never move this, anything inside it, or a folder that contains it
+./purge-mac unprotect ~/work/client
+```
+
+The list applies to every command that stages an item or sends it to Trash. Purge checks it during the review and again just before each move. If you protect something already staged, `trash` refuses it and `undo` still works.
+
+It is a plain text file, `~/.config/purge-mac/protected`, with one full path per line. You can edit it yourself: `~/` means your home folder, `#` starts a comment, and wildcards are not supported. Different capitalization and links to the same folder are recognized. If the file cannot be read or a line is not a full path, nothing moves until you fix it.
 
 ## Stage a developer cache and undo a move
 
@@ -122,6 +146,23 @@ Exit codes for `projects`: `0` complete, `1` partial or a refused move, `2` inva
 - Quit the browser first. Purge refuses while it has any file open in its profile or cache.
 - The rules were checked against real caches from Helium, Ardia, Dia, Phi, Ask and Radian. The other Chromium browsers share that format. Firefox is untested on real data.
 - Safari is not covered, because macOS protects its cache.
+
+## Clean app caches and logs
+
+```sh
+./purge-mac caches        # Choose app caches and logs
+./purge-mac caches --json
+```
+
+`caches`, or menu **14**, finds three kinds of folder in your Library:
+
+- **Page caches** of Electron apps, with the same folders and file name rules as browsers.
+- **App caches** in `~/Library/Caches`, only when everything at the top level is a known web, graphics or update cache. A folder with anything else in it stays, and so does one with offline site data (`CacheStorage`, `ServiceWorkers`).
+- **Logs** in `~/Library/Logs`, only when the folder holds nothing but log files.
+
+Quit the app first. An open file in any of an app's Library folders blocks all of its caches. Folders under 1 MiB are counted but not listed. Apple's own folders are never offered.
+
+The command also shows the size of `/Library/Caches`, `/Library/Logs` and `/private/var/log`. These need administrator rights, which Purge never uses, so it only measures them.
 
 ## Explore any folder
 
@@ -313,7 +354,7 @@ The comparison below uses [Mole's public README at `1ca807b`](https://github.com
 | Task | Purge | Mole |
 | --- | --- | --- |
 | Find large files | Explorer for any folder with filter, Finder reveal, multiple selection and JSON; 20 developer cache locations with age and sizes | Interactive disk explorer, arbitrary directories, large files and JSON |
-| Clean up | 21 developer targets, ten kinds of rebuildable project folder, caches of 14 browsers, limited app logs and caches, and leftover cache or log folders with no owner found. Several items per confirmation | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
+| Clean up | 21 developer targets, ten kinds of rebuildable project folder, caches of 14 browsers, caches and logs of installed apps, and leftover cache or log folders with no owner found. Several items per confirmation and a protection list. No administrator-owned caches | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
 | Recover | Private history and `undo` picker for verified staged or trashed items when the original path is free | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
 | Uninstall | Ten pinned products plus other Developer ID-signed apps without background items, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
 | Maintain the Mac | Read-only checks for unusual apps and background services | System health dashboard, optimization, universal binary slimming and other maintenance commands |
@@ -369,9 +410,13 @@ blood check
 blood lint
 blood build purge.main -o ./purge-mac
 ci/smoke.sh ./purge-mac
+ci/package.sh ./purge-mac dist        # Release files, in an ignored folder
+ci/install-test.sh dist               # Test the installer offline
 ```
 
 [CI](.github/workflows/ci.yml) runs the same steps on macOS 15 and 26 (Apple Silicon) with the Blood archive pinned by SHA-256. It also fails on lint advisories in Purge's own code. The [smoke test](ci/smoke.sh) runs read-only commands in a disposable home and checks that nothing there changed. When you change the version, edit both `package.blood` and `VERSION` in `main.blood`; a test compares them, and a release tag must be `v` plus that version.
+
+To release, push a tag such as `v0.1.0`. When every check passes on both systems, CI drafts a GitHub release with the tested macOS 15 binary, `install.sh`, the Homebrew formula, checksums and build attestations. Review and publish the draft by hand, then copy `purge-mac.rb` into the `Formula` folder of a tap.
 
 Run these commands sequentially; concurrent compiler jobs can supersede one another. Follow the [official Blood agent guide](https://github.com/anomalyco/blood/blob/v0.0.21/skills/blood/SKILL.md): iterate with `blood test`, then run check, lint and build. Scanner and recovery tests create isolated temporary directories. Audit tests use Blood's in-memory filesystem.
 

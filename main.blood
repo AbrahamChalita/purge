@@ -2,7 +2,7 @@ namespace purge
 
 // Keep equal to the version in package.blood. A test and CI compare them.
 priv const VERSION: str = "0.1.0"
-priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  explore [PATH] [--json]  See what fills any folder; stage items.\n  projects [PATH] [--json] Find rebuildable project folders to stage.\n  browsers [--json]        Choose browser caches to stage.\n  clean [KEY | FOLDER]     Choose caches, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  doctor                   Inspect services and unusual app paths.\n  --version                Print the version.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move. All moves require typed confirmation.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP,\norphan.cache.ID, orphan.logs.ID, golangci, homebrew, uv, npx, playwright,\npuppeteer, yarn, bun.packages, cargo.sources, gradle, cocoapods, xcode.derived,\nxcode.devices.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
+priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  explore [PATH] [--json]  See what fills any folder; stage items.\n  projects [PATH] [--json] Find rebuildable project folders to stage.\n  browsers [--json]        Choose browser caches to stage.\n  caches [--json]          Choose app caches and logs to stage.\n  clean [KEY | FOLDER]     Choose caches, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  protect [PATH]           List protected items, or protect one.\n  unprotect PATH           Remove an item from that list.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  doctor                   Inspect services and unusual app paths.\n  --version                Print the version.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move. All moves require typed confirmation.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP,\norphan.cache.ID, orphan.logs.ID, golangci, homebrew, uv, npx, playwright,\npuppeteer, yarn, bun.packages, cargo.sources, gradle, cocoapods, xcode.derived,\nxcode.devices.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
 priv const MONTH_NS: i64 = 2_592_000_000_000_000
 
 priv struct Row {
@@ -179,9 +179,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     let change = cmd == "clean" || cmd == "undo" || cmd == "trash" || cmd == "remove"
     let apply = extra == .Some("--apply")
     let valid = (cmd == "scan" && (arg is .None || interactive || json)) || (cmd == "audit" && target is .Some(_)) ||
-        ((cmd == "orphans" || cmd == "browsers") && (arg is .None || json)) ||
+        ((cmd == "orphans" || cmd == "browsers" || cmd == "caches") && (arg is .None || json)) ||
         ((cmd == "explore" || cmd == "projects") && (json || !(arg ?? "").starts_with("-"))) ||
         (review && review_name(arg ?? "")) || ((cmd == "doctor" || cmd == "history") && arg is .None) ||
+        ((cmd == "protect" || cmd == "unprotect") && printable(arg ?? "") && !(arg ?? "-").starts_with("-")) || (cmd == "protect" && arg is .None) ||
         (cmd == "menu" && arg is .None && console()) || (cmd == "access" && (arg is .None || arg == .Some("--trash"))) ||
         (change && arg is .None) || (cmd == "remove" && arg is .Some(value) && review_name(value)) ||
         (cmd == "clean" && (arg ?? "").contains("/")) ||
@@ -216,6 +217,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     if cmd == "access" { return provide { std.os.Libc } { access_report(home, dev, arg == .Some("--trash"), ui)? } }
     if cmd == "orphans" { return orphan_status(orphans(home, dev, ui, json, false)?) }
+    if cmd == "protect" || cmd == "unprotect" {
+        return provide { std.os.Libc } { protect(home, dev, arg ?? "", cmd == "protect", false, ui)? }
+    }
+    if cmd == "caches" {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+            app_caches(home, dev, ui, json)?
+        }
+    }
     if cmd == "browsers" {
         return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
             browsers(home, dev, ui, json)?

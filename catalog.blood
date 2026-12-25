@@ -108,7 +108,7 @@ priv fn dev_entry(key: str, section: str, name: str, depth: u64, folder: bool) -
 priv fn linked_tree(key: str) -> bool { project_key(key) || item_key(key) || dev_index(key) is .Some(_) }
 
 // Paths below home whose every component is opened and checked in turn.
-priv fn walked_key(key: str) -> bool { linked_tree(key) || web_key(key) }
+priv fn walked_key(key: str) -> bool { linked_tree(key) || web_key(key) || desk_key(key) }
 
 priv fn check_open(key: str, path: str, staging: bool, files: Option<str>) -> str {
     if !staging { return "" }

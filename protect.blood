@@ -1,0 +1,212 @@
+namespace purge
+
+// Paths the person never wants moved, one per line in a plain text file. A
+// protected folder covers everything inside it, and blocks moving any folder
+// that contains it. A list that cannot be read in full blocks every move.
+priv const PROTECT_DIR: str = ".config/purge-mac"
+priv const PROTECT_REL: str = ".config/purge-mac/protected"
+priv const PROTECT_MAX: u64 = 65_536
+
+priv fn protected_line(root: str, line: str) -> Option<str> {
+    let path = if line == "~" { root.clone() }
+        else if line.starts_with("~/") { "$root/${line[2..line.len()]}" }
+        else { line.clone() }
+    if path.len() > 1 && path.ends_with("/") { path = path[0..(path.len() - 1)].clone() }
+    if canonical_path(path) { .Some(move path) } else { .None }
+}
+
+priv fn parse_protected(root: str, text: str) -> Option<Vec<str>> {
+    let paths: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Some(path) = protected_line(root, line) else { return .None }
+        paths.push(move path)
+    }
+    .Some(move paths)
+}
+
+priv fn protected_text(home: std.os.DirFd) -> str needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let opened = try { Option.Some(home.open_at_bytes(PROTECT_REL, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK, 0)?) } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { fail Refusal.Blocked("Cannot read your protection list (errno $code). Nothing can move until it is readable.") }
+            .None
+        },
+    }
+    let .Some(file) = move opened else { return "" }
+    defer std.os.close_quiet(move file)
+    if std.sys.stat_meta(file.fstat()?).kind != .File { fail Refusal.Blocked("Your protection list is not a regular file.") }
+    let all = std.bytes.Bytes.new()
+    let part: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = file.read(mut part)?
+        if n == 0 { break }
+        all.push_bytes(part[0..n])
+        if all.len() > PROTECT_MAX { fail Refusal.Blocked("Your protection list is too large.") }
+    }
+    try { std.text.from_utf8_slice(all.view_of())? } catch { std.Malformed { .. } => fail Refusal.Blocked("Your protection list is not valid text.") }
+}
+
+priv fn protected_paths(home: std.os.DirFd, root: str) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let .Some(paths) = parse_protected(root, protected_text(home)?) else {
+        fail Refusal.Blocked("A line in ~/$PROTECT_REL is not a full path. Fix it before moving anything.")
+    }
+    move paths
+}
+
+// macOS ignores case in names, so compare folded text.
+priv fn overlaps(a: str, b: str) -> bool {
+    let x = std.text.lower(a)
+    let y = std.text.lower(b)
+    x == y || x.starts_with("$y/") || y.starts_with("$x/")
+}
+
+// The item and every real folder above it. This also catches links and other
+// spellings of one name that a text comparison would miss.
+priv fn ancestry(at: std.os.DirFd, path: str) -> Vec<(u64, u64)> needs { std.os.Libc } {
+    let out: Vec<(u64, u64)> = []
+    let route = path.clone()
+    try {
+        let first = std.sys.stat_meta(at.fstatat(path, 0)?)
+        out.push((first.dev, first.inode))
+        if first.kind != .Dir {
+            let parts = path.split("/")
+            route = path[0..(path.len() - parts[parts.len() - 1].len())].clone()
+            let above = std.sys.stat_meta(at.fstatat(route, 0)?)
+            out.push((above.dev, above.inode))
+        }
+        for _ in 0..128 {
+            route.push("/..")
+            let m = std.sys.stat_meta(at.fstatat(route, 0)?)
+            if out[out.len() - 1] == (m.dev, m.inode) { break }
+            out.push((m.dev, m.inode))
+        }
+    } catch {
+        // Keep what was reachable. The text comparison still applies.
+        std.os.Errno { .. } => return out.clone(),
+    }
+    move out
+}
+
+priv fn protected_hit(home: std.os.DirFd, root: str, paths: Vec<str>, target: str) -> str needs { std.os.Libc } {
+    if paths.is_empty() { return "" }
+    let chain = ancestry(home, target)
+    for path in paths {
+        if overlaps(path, target) { return path.clone() }
+        let other = ancestry(home, path)
+        if other.is_empty() || chain.is_empty() { continue }
+        if chain.contains(other[0]) || other.contains(chain[0]) { return path.clone() }
+    }
+    ""
+}
+
+// Two spellings of one item, such as a different case.
+priv fn same_item(home: std.os.DirFd, a: str, b: str) -> bool needs { std.os.Libc } {
+    if std.text.lower(a) == std.text.lower(b) { return true }
+    let x = ancestry(home, a)
+    let y = ancestry(home, b)
+    !x.is_empty() && !y.is_empty() && x[0] == y[0]
+}
+
+priv fn home_label(root: str, path: str) -> str {
+    if path == root { return "~" }
+    if path.starts_with("$root/") { "~/${path[(root.len() + 1)..path.len()]}" } else { path.clone() }
+}
+
+priv fn check_protected(home: std.os.DirFd, root: str, target: str) needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let hit = protected_hit(home, root, protected_paths(home, root)?, target)
+    if !hit.is_empty() { fail Refusal.Blocked("Protected by your list: ${home_label(root, hit)}.") }
+}
+
+// Accept an existing path in any spelling, or a full path that is gone.
+priv fn protect_target(root: str, value: str) -> Option<str> needs { std.sys.Fs } {
+    let typed = if value == "~" || value.starts_with("~/") { protected_line(root, value) ?? "" } else { value.clone() }
+    if typed.is_empty() { return .None }
+    if !(std.sys.Fs.exists(typed) ?? false) { return protected_line(root, typed) }
+    let found = try { std.sys.Fs.resolve(typed)? } catch { std.sys.IoError { .. } => return protected_line(root, typed) }
+    if canonical_path(found) { .Some(move found) } else { .None }
+}
+
+priv fn save_protected(root: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/$PROTECT_DIR")?
+    // Keep a linked settings file linked: replace what it points to.
+    let path = "$root/$PROTECT_REL"
+    let real = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    std.sys.Fs.write_atomic(real, std.bytes.of_str(text))?
+}
+
+priv const PROTECT_HEAD: str = "# Purge never moves these paths, anything inside them, or a folder that contains them.\n# One full path per line. ~ means your home folder.\n"
+
+priv fn protected_list(root: str, dev: u64) -> (str, Vec<str>) needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let home = open_root(root, "", dev)?
+    defer std.os.DirFd.close_quiet(move home)
+    let paths = protected_paths(home, root)?
+    (protected_text(home)?, move paths)
+}
+
+priv fn change_protected(root: str, dev: u64, value: str, add: bool) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, Refusal, std.sys.IoError } {
+    let (text, paths) = protected_list(root, dev)?
+    let home = open_root(root, "", dev)?
+    defer std.os.DirFd.close_quiet(move home)
+    let target = protect_target(root, value)
+    if add {
+        let .Some(path) = target else { fail Refusal.Blocked("Give an existing path, or a full path that starts with / or ~/.") }
+        if (paths.any { p => same_item(home, p, path) }) { std.sys.Stdio.write_out("  Already protected: ${home_label(root, path)}\n")?; return 0 }
+        if text.is_empty() { text = PROTECT_HEAD.clone() }
+        if !text.ends_with("\n") { text.push("\n") }
+        text.push("${home_label(root, path)}\n")
+        if text.len() > PROTECT_MAX { fail Refusal.Blocked("Your protection list is full.") }
+        save_protected(root, text)?
+        let missing = if std.sys.Fs.exists(path) ?? false { "" } else { "  (nothing there right now, check the spelling)" }
+        std.sys.Stdio.write_out("  Protected: ${home_label(root, path)}$missing\n")?
+        return 0
+    }
+    // A path that no longer resolves the same way can still be removed as written.
+    let wanted: Vec<str> = []
+    if target is .Some(path) { wanted.push(path) }
+    if protected_line(root, value) is .Some(path) { wanted.push(path) }
+    let kept = ""
+    let removed = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        let path = if line.is_empty() || line.starts_with("#") { "" } else { protected_line(root, line) ?? "" }
+        if !path.is_empty() && (wanted.any { w => same_item(home, w, path) }) { removed = move path } else { kept.push("$raw\n") }
+    }
+    if removed.is_empty() { fail Refusal.Blocked("Not on your list. Run purge-mac protect to see it.") }
+    save_protected(root, kept)?
+    std.sys.Stdio.write_out("  No longer protected: ${home_label(root, removed)}\n")?
+    0
+}
+
+priv fn show_protected(root: str, dev: u64, ui: Screen) -> Vec<str>
+    needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, Refusal, std.sys.IoError } {
+    let paths = protected_list(root, dev)?.1
+    std.sys.Stdio.write_out(heading(ui, "Protected items"))?
+    if paths.is_empty() { std.sys.Stdio.write_out("  Nothing yet. Add a file or folder with purge-mac protect PATH.\n")? }
+    for i in 0..paths.len() { std.sys.Stdio.write_out("  ${i + 1}. ${home_label(root, paths[i])}\n")? }
+    std.sys.Stdio.write_out("\n  Purge won't move these, anything inside them, or a folder that contains them.\n  Undo always works. Saved in ~/$PROTECT_REL\n\n")?
+    move paths
+}
+
+// Empty value lists. In the menu, a number removes an entry and a path adds one.
+priv fn protect(root: str, dev: u64, value: str, add: bool, asking: bool, ui: Screen) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        if !value.is_empty() { return change_protected(root, dev, value, add)? }
+        let paths = show_protected(root, dev, ui)?
+        if !asking { return 0 }
+        let answer = prompt("Path to protect, number to remove, or Enter to go back")?
+        if answer.is_empty() { return 0 }
+        if digits(answer) {
+            for i in 0..paths.len() { if answer == "${i + 1}" { return change_protected(root, dev, paths[i], false)? } }
+            std.sys.Stdio.write_out("  Invalid choice. Nothing changed.\n")?
+            return 0
+        }
+        change_protected(root, dev, answer, true)?
+    } catch {
+        Refusal.Blocked(reason) => { std.sys.Stdio.eprintln("  Stopped: $reason"); 1 },
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("  Stopped: ${fs_reason(code)} (errno $code)."); 1 },
+        _ => ?,
+    }
+}

@@ -13,6 +13,7 @@ priv fn cache_for(key: str) -> Option<Cache> {
     if project_key(key) { return project_cache(key) }
     if item_key(key) { return item_cache(key) }
     if web_key(key) { return web_cache(key) }
+    if desk_key(key) { return desk_cache(key) }
     if dev_index(key) is .Some(_) { return dev_cache(key) }
     match key {
         "go" => .Some(Cache { key: "go", parent: "Library/Caches", leaf: "go-build" }),
@@ -197,6 +198,7 @@ priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool)
     // The person chose this item, so its contents need no known layout.
     if item_key(key) { return true }
     if web_key(key) { return web_entry(key, section, name, depth, folder) }
+    if desk_key(key) { return desk_entry(key, section, name, depth, folder) }
     if dev_index(key) is .Some(_) { return dev_entry(key, section, name, depth, folder) }
     // A repository inside generated files can hold work that exists nowhere else.
     if project_key(key) { return std.text.ascii_lower_str(name) != ".git" }

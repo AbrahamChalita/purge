@@ -101,7 +101,7 @@ priv fn busy(key: str, processes: str) -> bool {
         if key == "node-gyp" && (name == "make" || name == "ninja" || name.starts_with("clang")) { return true }
         if key == "modules" && (name.starts_with("xcode") || name.starts_with("swift") ||
             name.starts_with("clang") || name.contains("sourcekit") || name == "xcbuildservice") { return true }
-        if dev_busy(key, name) { return true }
+        if dev_busy(key, name) || desk_busy(key, line) { return true }
         if key == "pip" && (name.starts_with("pip") || name.starts_with("python")) { return true }
     }
     false
@@ -282,6 +282,7 @@ priv fn transfer(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirFd, 
     if name == cache.leaf {
         let home = open_root(route.home, "", user.dev)?
         defer std.os.DirFd.close_quiet(move home)
+        check_protected(home, route.home, original(route.home, cache))?
         companion(route.home, home, user, cache.key)?
     }
     let block = Tools.authorize(cache.key, endpoint_path(route, cache, name), name == cache.leaf)
@@ -331,6 +332,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     let label = original("~", cache)
     let leaf = payload(cache.key)
     say(gate, "\n  ◆ Purge  /  Stage ${key_label(cache.key)}\n\n  Inspecting $label…\n")?
+    check_protected(home, path, original(path, cache))?
     writable(parent, cache.parent)?
     if node_at(home, VAULT)? is .None { writable(home, "your home directory")? }
     else {
@@ -352,6 +354,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     let warning = if bundle_key(cache.key) { "Moves only the signed app. Keep personal data, settings and services. Prefer a vendor uninstaller if available." }
         else if project_key(cache.key) { project_note(cache.key) }
         else if item_key(cache.key) { item_note(cache.key) }
+        else if desk_key(cache.key) { desk_note(cache.key) }
         else if web_key(cache.key) { "Moves one cache folder. Sign-ins, history and site data stay in place." }
         else if dev_index(cache.key) is .Some(i) { DEV_CACHES[i].note.clone() }
         else if orphan_key(cache.key) { "Last change: ${if age / DAY_NS == 1 { "1 day" } else { "${age / DAY_NS} days" }} ago. Moves only this folder. Profiles, settings and other data stay in place." }
@@ -398,6 +401,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     let staged = node_at(op, leaf)? is .Some(_)
     let trash_name = trash_leaf(id, cache.key)
     let action = if undo { "undo" } else { "trash" }
+    if !undo { check_protected(home, path, original(path, cache))? }
     if !undo && (!staged || node_at(op, "trashed")? is .Some(_)) { fail Refusal.Blocked("No staged item for this ID.") }
     if !staged && node_at(op, "sending")? is .None { fail Refusal.Blocked("Missing payload or interrupted operation. Inspect the original path.") }
     let from = if staged { "~/$VAULT/$id/$leaf" } else { "~/.Trash/$trash_name" }
@@ -459,7 +463,7 @@ priv fn batch_label(key: str, cmd: str) -> str {
 priv fn recover_batch(path: str, dev: u64, cmd: str, keys: Vec<str>) -> u8
     needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if keys.is_empty() { return 0 }
-    if keys.len() == 1 && !item_key(keys[0]) && !web_key(keys[0]) {
+    if keys.len() == 1 && !item_key(keys[0]) && !web_key(keys[0]) && !desk_key(keys[0]) {
         let gate = Gate { apply: true }
         return recover_item(path, dev, cmd, keys[0], cmd != "clean", mut gate)
     }
@@ -479,7 +483,8 @@ priv fn recover_batch(path: str, dev: u64, cmd: str, keys: Vec<str>) -> u8
     let count = "${ready.len()} item${if ready.len() == 1 { "" } else { "s" }}"
     std.sys.Stdio.write_out("\n  ${size(total)} in $count.\n")?
     if cmd == "clean" {
-        let note = if item_key(ready[0].0) { item_note(ready[0].0) } else { "Each folder gets its own recovery record." }
+        let note = if item_key(ready[0].0) { item_note(ready[0].0) } else if desk_key(ready[0].0) { desk_note(ready[0].0) } else { "Each folder gets its own recovery record." }
+        for item in ready { if desk_kind(item.0) == .Some(2) { note = "Log folders move whole. Keep any logs you need for troubleshooting." } }
         std.sys.Stdio.write_out("  $note\n  Staging frees no space. Undo restores it. Trash, then emptying Trash, frees it.\n")?
     } else if cmd == "trash" { std.sys.Stdio.write_out("  Emptying Trash, including automatic emptying, ends recovery.\n")? }
     try { let _ = confirm("$verb $count", true)? } catch {

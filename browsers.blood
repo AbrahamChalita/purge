@@ -93,12 +93,15 @@ priv fn web_entry(key: str, section: str, name: str, depth: u64, folder: bool) -
         if section == "doomed" { return all_digits(name) }
         return name.len() == 40 && std.text.is_ascii(name) && std.enc.is_lower_hex(std.text.ascii_lower_str(name))
     }
+    web_cache(key) is .Some(item) && chromium_entry(item.leaf, name, depth, folder)
+}
+
+priv fn chromium_entry(leaf: str, name: str, depth: u64, folder: bool) -> bool {
     if !folder { return depth <= 2 && cache_file(name) }
     if name == "index-dir" { return depth <= 1 }
-    let .Some(item) = web_cache(key) else { return false }
     if depth != 0 { return false }
-    if item.leaf == "Cache" { return name == "Cache_Data" || name == "No_Vary_Search" }
-    item.leaf == "Code Cache" && (name == "js" || name == "wasm" || name == "webui_js")
+    if leaf == "Cache" { return name == "Cache_Data" || name == "No_Vary_Search" }
+    leaf == "Code Cache" && (name == "js" || name == "wasm" || name == "webui_js")
 }
 
 // A running browser keeps files open in its profile or cache.

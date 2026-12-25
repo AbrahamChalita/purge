@@ -310,6 +310,7 @@ priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, stag
     if project_key(key) { return check_project(home, dev, key, path, staging, open_files()) }
     if item_key(key) { return check_open(key, path, staging, open_files()) }
     if web_key(key) { return check_web(home, key, path, staging, open_files()) }
+    if desk_key(key) { return check_desk(home, key, path, staging, open_files()) }
     if dev_index(key) is .Some(_) { return check_open(key, path, staging, open_files()) }
     let .Some(p) = product_key(key) else { return "" }
     if key.starts_with("app.") {
