@@ -61,6 +61,8 @@ priv fn record_line(base: std.os.DirFd, id: str, user: Account) -> str needs { s
     let state = if restored && !staged { "Restored" }
         else if staged && !restored && !sent && node_at(op, "staged")? is .Some(_) { "Staged" }
         else if !staged && sent { "Sent to Trash" }
+        // The record is written first, so a cancelled password leaves one behind.
+        else if !staged && node_at(op, "staged")? is .None && node_at(op, "sending")? is .None { "Nothing moved" }
         else { "Interrupted · inspect" }
     "  $id  ${pad(size(bytes), 10)}   $state\n    ${original("~", item)}\n"
 }
@@ -112,9 +114,13 @@ priv service Tools {
     fn authorize(key: str, path: str, staging: bool) -> str
     fn sealed(key: str, path: str) -> bool
     fn identity(path: str) -> Option<AppIdentity>
+    // Why an administrator move cannot start. fresh asks for the opt-in too;
+    // undo and Trash only finish what an earlier opt-in began.
+    fn admin_ready(fresh: bool) -> str
+    fn admin_move(from: str, to: str) -> bool
 }
 
-priv layer LiveTools(home: str, dev: u64, ui: Screen): Tools needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     fn idle(key: str) -> bool {
         let .Some(ps) = capture("/bin/ps", ["-xww", "-o", "comm="]) else { return false }
         !ps.trim().is_empty() && !busy(key, ps)
@@ -130,6 +136,8 @@ priv layer LiveTools(home: str, dev: u64, ui: Screen): Tools needs { std.sys.Pro
     fn identity(path: str) -> Option<AppIdentity> {
         generic_identity(path)
     }
+    fn admin_ready(fresh: bool) -> str { admin_block(admin || !fresh) }
+    fn admin_move(from: str, to: str) -> bool { run_admin(.Move { from: from.clone(), to: to.clone() }) }
 }
 
 priv fn require_idle(key: str) needs { Tools } fails { Refusal } {
@@ -209,7 +217,7 @@ priv fn companion(path: str, home: std.os.DirFd, user: Account, key: str)
         let op = child_dir(base, id, user, true)?
         defer std.os.DirFd.close_quiet(move op)
         if node_at(op, "payload.app")? is .None || node_at(op, "staged")? is .None { continue }
-        let bundle = child_dir(op, "payload.app", user, false)?
+        let bundle = open_item(op, "payload.app", app.key, user)?
         defer std.os.DirFd.close_quiet(move bundle)
         let parent = cache_parent(home, app, user)?
         defer std.os.DirFd.close_quiet(move parent)
@@ -274,6 +282,16 @@ priv fn recheck(src: std.os.DirFd, name: str, cache: Cache, user: Account, plan:
     }
 }
 
+priv const NOT_MOVED: str = "The password was cancelled or macOS refused the move. Nothing was moved."
+
+// sudo waits for a password here. transfer repeats its checks afterwards, so
+// this only has to tell a move from a cancelled one.
+priv fn admin_hop(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, cache: Cache)
+    needs { std.os.Libc, Tools } fails { std.os.Errno, Refusal } {
+    let _ = Tools.admin_move(endpoint_path(route, cache, name), endpoint_path(route, cache, dest))
+    if node_at(dst, dest)? is .None && node_at(src, name)? is .Some(_) { fail Refusal.Blocked(NOT_MOVED) }
+}
+
 priv fn transfer(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str,
                  pinned: std.os.DirFd, op: std.os.DirFd, cache: Cache, user: Account, plan: Plan)
     needs { std.os.Libc, MoveSys, Tools } fails { std.os.Errno, Refusal } {
@@ -293,7 +311,9 @@ priv fn transfer(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirFd, 
     if pinned_stat.inode != plan.inode || pinned_stat.changed.ns != plan.changed {
         fail Refusal.Blocked("Pinned source changed.")
     }
-    move_once(src, name, dst, dest, pinned_stat)?
+    if holder(pinned.borrow().fstat()?, user, cache.key).uid != user.uid {
+        admin_hop(route, src, name, dst, dest, cache)?
+    } else { move_once(src, name, dst, dest, pinned_stat)? }
     verify_item(dst, dest, pinned, cache.key, user)?
     dst.sync()?
     src.sync()?
@@ -321,7 +341,7 @@ priv fn review_move(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirF
         make_private(op, marker)?
     } catch {
         std.os.Errno { code } => fail Refusal.Blocked("${fs_reason(code)} (errno $code). Check both paths and history."),
-        Refusal.Blocked(reason) => fail Refusal.Blocked("$reason Check both paths and history."),
+        Refusal.Blocked(reason) => fail Refusal.Blocked(if reason == NOT_MOVED { reason.clone() } else { "$reason Check both paths and history." }),
     }
 }
 
@@ -364,7 +384,12 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     if bundle_key(cache.key) && product_key(cache.key) is .Some(p) {
         say(gate, "  Verified ${p.id} · Developer ID team ${p.team}\n")?
     } else if generic_key(cache.key) && Tools.identity(original(path, cache)) is .Some(identity) {
-        say(gate, "  Verified ${identity.id} · Developer ID team ${identity.team}\n")?
+        say(gate, "  Verified ${identity.id} · ${identity.source} team ${identity.team}\n")?
+    }
+    if holder(source.borrow().fstat()?, user, cache.key).uid != user.uid {
+        say(gate, "  Owned by the administrator. $ADMIN_NOTE\n${if gate.apply { "" } else { "  Needs --admin as well as --apply.\n" }}")?
+        let reason = if gate.apply || gate.quiet { Tools.admin_ready(true) } else { "" }
+        if !reason.is_empty() { fail Refusal.Blocked(reason) }
     }
     if gate.apply || gate.quiet { require_idle(cache.key)? }
     if !allow("stage ${key_label(cache.key)}", mut gate, plan)? { return }
@@ -426,6 +451,12 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     let block = Tools.authorize(cache.key, endpoint_path(route, cache, name), false)
     if !block.is_empty() { fail Refusal.Blocked(block) }
     say(gate, "  ${plan.files} files · ${size(plan.allocated)} allocated\n")?
+    if holder(source.borrow().fstat()?, user, cache.key).uid != user.uid {
+        say(gate, "  Owned by the administrator. $ADMIN_NOTE\n")?
+        let reason = if gate.apply || gate.quiet { Tools.admin_ready(false) } else { "" }
+        if !reason.is_empty() { fail Refusal.Blocked(reason) }
+        if !undo { say(gate, "  Finder will also ask for a password when you empty Trash.\n")? }
+    }
     if !undo { say(gate, "  Emptying Trash, including automatic emptying, ends recovery.\n")? }
     if !allow(if picked || project_key(cache.key) { "$action ${key_label(cache.key)}" } else { "$action $id" }, mut gate, plan)? { return }
     verify_location(home, VAULT, base, user)?

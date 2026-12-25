@@ -1,6 +1,8 @@
 namespace purge
 
 priv layer TestTools(ok: bool): Tools {
+    fn admin_ready(_fresh: bool) -> str { "Not in tests." }
+    fn admin_move(_from: str, _to: str) -> bool { false }
     fn idle(_key: str) -> bool { ok }
     fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
     fn sealed(_key: str, _path: str) -> bool { ok }

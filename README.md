@@ -30,9 +30,9 @@ Binaries are signed ad hoc, not notarized. macOS may block one that you download
 
 ## Start here
 
-Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically), **11** to [explore any folder](#explore-any-folder), **12** to [clean project folders](#clean-rebuildable-project-folders), **13** to [clean browser caches](#clean-browser-caches), **14** to [clean app caches](#clean-app-caches-and-logs), **15** to [protect items](#protect-files-and-folders) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
+Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically), **11** to [explore any folder](#explore-any-folder), **12** to [clean project folders](#clean-rebuildable-project-folders), **13** to [clean browser caches](#clean-browser-caches), **14** to [clean app caches](#clean-app-caches-and-logs), **15** to [protect items](#protect-files-and-folders), **16** to [find installers](#find-downloaded-installers), **17** to [watch system status](#watch-system-status), **18** to [check and tune this Mac](#check-and-tune-this-mac) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
 
-Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbered picker. No need to copy an operation ID. `clean`, `undo`, `trash`, `projects`, `browsers` and `caches` accept several numbers, such as `1 3 5-7` or `all`. Purge reviews every item first, asks once, and moves only what still matches that review. It stops at the first problem. With an explicit target, such as `./purge-mac remove bruno` or `./purge-mac remove "App Name"`, the command previews only unless you add `--apply`. There is no unattended write mode.
+Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbered picker. No need to copy an operation ID. `clean`, `undo`, `trash`, `projects`, `browsers`, `caches` and `installers` accept several numbers, such as `1 3 5-7` or `all`. Purge reviews every item first, asks once, and moves only what still matches that review. It stops at the first problem. With an explicit target, such as `./purge-mac remove bruno` or `./purge-mac remove "App Name"`, the command previews only unless you add `--apply`. There is no unattended write mode.
 
 `clean` shows allocated size and flags folders that are busy, empty, unreadable or protected. `remove` lists installed catalog apps plus eligible generic apps, with publisher and running checks. Both lists are preliminary: selecting an item starts the full checks. With redirected input or output, `clean` and `remove` only print the lists.
 
@@ -40,7 +40,7 @@ Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbere
 
 `./purge-mac access` checks access to the main folders as the current user. `access --trash` also checks Trash. Folder access is an estimate: individual files, protected app data and app management can have additional restrictions. A scan marks unreadable paths as partial (`access_denied` counts per cache in JSON). An incomplete app review blocks automatic removal. Purge checks directory write access before confirmation and reports permission failures at the move.
 
-Run as yourself. Purge never requests a password, runs `sudo`, grants itself access or changes privacy settings. macOS may prompt on first access. If appropriate, check **System Settings → Privacy & Security** for the app hosting your terminal. Review Files & Folders or App Management first. Full Disk Access is a broad grant and is optional. It does not override file ownership. Use the vendor uninstaller or Finder for administrator-owned apps. If a move reports an error, check both locations and `history` before retrying.
+Run as yourself, never with `sudo`. Purge does not grant itself access or change privacy settings. Only the two [administrator actions](#administrator-actions) use `sudo`, and only when you allow them. macOS may prompt on first access. If appropriate, check **System Settings → Privacy & Security** for the app hosting your terminal. Review Files & Folders or App Management first. Full Disk Access is a broad grant and is optional. It does not override file ownership. Use the vendor uninstaller or Finder for administrator-owned apps. If a move reports an error, check both locations and `history` before retrying.
 
 ## Protect files and folders
 
@@ -162,7 +162,73 @@ Exit codes for `projects`: `0` complete, `1` partial or a refused move, `2` inva
 
 Quit the app first. An open file in any of an app's Library folders blocks all of its caches. Folders under 1 MiB are counted but not listed. Apple's own folders are never offered.
 
-The command also shows the size of `/Library/Caches`, `/Library/Logs` and `/private/var/log`. These need administrator rights, which Purge never uses, so it only measures them.
+The command also shows the size of `/Library/Caches`, `/Library/Logs` and `/private/var/log`. These need administrator rights, so Purge only measures them.
+
+## Find downloaded installers
+
+```sh
+./purge-mac installers        # Choose installers to stage
+./purge-mac installers --json
+```
+
+`installers`, or menu **16**, looks for `.dmg`, `.iso`, `.pkg`, `.mpkg` and `.xip` files in Downloads, Desktop, Documents and Public, up to three folder levels deep. A `.zip` counts only when everything at its top level is an app or an installer. Purge reads the zip's file list and never unpacks it.
+
+Purge cannot tell whether you installed them, or whether you could download them again. Disk images that are mounted, and files that a program has open, stay in place. Files that exist only in iCloud are counted but never downloaded. Undo and Trash work as they do for [explorer items](#explore-any-folder).
+
+## Watch system status
+
+```sh
+./purge-mac status        # Live view. Press q to quit
+./purge-mac status --json # One reading
+```
+
+`status`, or menu **17**, shows processor, graphics, memory, disk, network and battery use, and the busiest programs. It updates every 2 seconds and changes nothing.
+
+- Memory counts app, wired and compressed memory, but not cached files.
+- Network adds up the physical interfaces, so VPN traffic is not counted twice. Program percentages are recent averages from `ps`, where 100% is one core.
+- Temperatures and fan speeds are not shown, because macOS does not offer them without administrator rights.
+
+## Check and tune this Mac
+
+```sh
+./purge-mac optimize                    # Checks, then a choice of tasks
+./purge-mac optimize --json             # Checks only
+./purge-mac optimize thumbnails         # Preview a task
+./purge-mac optimize thumbnails --apply # Then type: run thumbnails
+```
+
+`optimize`, or menu **18**, checks disk space, memory pressure, uptime, battery, Spotlight, local snapshots, damaged settings files and launch jobs whose program is gone. It only reports what it finds.
+
+| Task | What it runs |
+| --- | --- |
+| `thumbnails` | `qlmanage -r cache` and `qlmanage -r`. Finder makes previews again as you browse. |
+| `openwith` | `lsregister -gc`. Drops entries for missing apps from the Open With menu. |
+| `dns` | `sudo killall -HUP mDNSResponder` and `dscacheutil -flushcache`. Fixes sites that moved but still open at the old address. An [administrator action](#administrator-actions). |
+| `dsstore` | `defaults write com.apple.desktopservices`. Stops `.DS_Store` files on network and USB drives. Run it again to return to the macOS default. |
+
+Tasks have no recovery record, because they only reset data that macOS rebuilds or flip one setting. Purge leaves out Mole's tasks that repair permissions, rebuild Spotlight, edit databases or clear download and usage history.
+
+## Administrator actions
+
+```sh
+./purge-mac optimize dns --apply --admin             # Then type: run dns
+./purge-mac remove "App Name" --apply --admin        # For apps that belong to the administrator
+```
+
+Two actions can use administrator rights. Everything else runs as you.
+
+- **DNS flush:** `sudo killall -HUP mDNSResponder`.
+- **Apps owned by the administrator**, such as those from the App Store: `sudo mv -n -h` between `/Applications`, the recovery folder and Trash. Purge checks both paths before it builds the command. **Not yet tried on a real app:** the move, undo and Trash steps were only tested with a stand-in for `sudo`. Start with an app that is easy to download again.
+
+How it works:
+
+- A command needs `--admin` as well as `--apply` and the typed confirmation. In the menu, such choices say that they ask for your password.
+- Apple's `sudo` asks for the password directly on your terminal. Purge never sees or stores it. `sudo` asks every time and remembers nothing (`-k`).
+- Purge itself never runs as the administrator. It starts one fixed command, without a shell.
+- The app passes the same checks as any other: publisher signature, no running process, no background items, a full file review and a recovery record. Every file inside must belong to `root`. Purge checks the result after the move.
+- `undo` and `trash` for such an app ask for the password again. Finder also asks when you empty Trash.
+- Cancel the password with Ctrl-D and nothing moves. `history` then shows "Nothing moved".
+- While `sudo` waits, another program running as you could still change a folder. Purge detects that after the move, not before.
 
 ## Explore any folder
 
@@ -197,7 +263,7 @@ Exit codes for `--json` and redirected output: `0` complete, `1` partial, `2` in
 ./purge-mac clean                  # Inspect eligible data separately
 ```
 
-`remove` covers **Zed, Bruno, Obsidian, Firefox, Notion, Notion Calendar, Warp, Claude, Darkline and ID4** from the pinned catalog, plus other Developer ID-signed apps in `/Applications` or `~/Applications` that pass the checks below. Catalog names, aliases and IDs resolve to their pinned catalog entry. Generic apps can be named by their on-disk filename (with or without `.app`, matched case-insensitively in both Applications folders) or by a unique third-party bundle ID. Ambiguous names, duplicate bundle IDs, unreadable app listings or `Info.plist` files, fixed catalog IDs in nonstandard apps, unsupported bundle IDs and unverified bundles fail closed. Fixed catalog bundle IDs stay on their pinned product and Team ID; they are never accepted by generic identity even if renamed or moved. Use quotes for names with spaces, e.g. `./purge-mac remove "Notion Calendar"`.
+`remove` covers **Zed, Bruno, Obsidian, Firefox, Notion, Notion Calendar, Warp, Claude, Darkline and ID4** from the pinned catalog, plus other Developer ID-signed and App Store apps in `/Applications` or `~/Applications` that pass the checks below. Catalog names, aliases and IDs resolve to their pinned catalog entry. Generic apps can be named by their on-disk filename (with or without `.app`, matched case-insensitively in both Applications folders) or by a unique third-party bundle ID. Ambiguous names, duplicate bundle IDs, unreadable app listings or `Info.plist` files, fixed catalog IDs in nonstandard apps, unsupported bundle IDs and unverified bundles fail closed. Fixed catalog bundle IDs stay on their pinned product and Team ID; they are never accepted by generic identity even if renamed or moved. Use quotes for names with spaces, e.g. `./purge-mac remove "Notion Calendar"`.
 
 The picker lists catalog apps and eligible generic apps with their bundle ID and Team ID. It checks listing completeness, running processes, duplicate bundle IDs, missing or invalid IDs, catalog IDs in nonstandard locations and basic layout before offering an item. For generic apps the listed Team ID is only declared until the full review verifies the signature. Selecting an item starts the full review, including fingerprinting the full layout; blocked or complex apps are shown under **Kept in place** with a reason. With redirected input or output, `remove` only prints the lists. Interactive choices still require the full review, a fresh check and typed confirmation.
 
@@ -214,9 +280,9 @@ The bundle must be self-contained:
 - Anything that registers with macOS is rejected at every depth: `LoginItems`, `LaunchAgents`, `LaunchDaemons`, `LaunchServices`, `PrivilegedHelperTools`, `SystemExtensions`, `.kext`, `.dext`, `.systemextension`, `.prefPane` and names containing `uninstall`. macOS could otherwise start that code from the recovery folder.
 - Links must be relative and stay inside `Contents`. They are never followed.
 
-Publisher identity is derived from the reviewed bundle, never accepted from the command line or a receipt. Purge requires one valid 10-character Team ID from `codesign -d --verbose=4` and verifies with `codesign --verify --strict --deep` using a Developer ID Application requirement anchored to Apple: matching bundle identifier, intermediate marker OID `1.2.840.113635.100.6.2.6`, leaf marker OID `1.2.840.113635.100.6.1.13`, and `subject.OU` equal to that Team ID. Catalog products instead pin both bundle ID and Team ID in [products.blood](products.blood). Generic reviews display the derived bundle ID and Team ID before confirmation and re-derive them on later checks.
+Publisher identity is derived from the reviewed bundle, never accepted from the command line or a receipt. Purge requires one valid 10-character Team ID from `codesign -d --verbose=4` and verifies with `codesign --verify --strict --deep` using a Developer ID Application requirement anchored to Apple: matching bundle identifier, intermediate marker OID `1.2.840.113635.100.6.2.6`, leaf marker OID `1.2.840.113635.100.6.1.13`, and `subject.OU` equal to that Team ID. Catalog products instead pin both bundle ID and Team ID in [products.blood](products.blood). Apps from the Mac App Store are signed by Apple instead: they need a store receipt and the leaf marker OID `1.2.840.113635.100.6.1.9`, and the Team ID shown comes from the sealed signature. Generic reviews display the derived bundle ID and Team ID before confirmation and re-derive them on later checks.
 
-The bundle and every entry must belong to you on the same volume, be free of group/world write bits and privileged mode bits, and contain no hard-linked files. Global moves require a standard `/Users/<login>` home and the root-owned, admin-group `/Applications` directory on the same volume without world write permission. Local moves use your own `~/Applications` directory. Full review also blocks another installed copy, a running app or helper, related/indexed jobs and incomplete checks. A particular release may fail these checks; prefer the vendor uninstaller when available.
+The bundle and every entry must belong to you, or all of them to `root` for an [administrator-owned app](#administrator-actions). They must be on the same volume, be free of group/world write bits and privileged mode bits, and contain no hard-linked files. Global moves require a standard `/Users/<login>` home and the root-owned, admin-group `/Applications` directory on the same volume without world write permission. Local moves use your own `~/Applications` directory. Full review also blocks another installed copy, a running app or helper, related/indexed jobs and incomplete checks. A particular release may fail these checks; prefer the vendor uninstaller when available.
 
 The bundle moves to `~/.purge-mac/ID/payload.app`; `trash` uses `~/.Trash/Purge-ID.app`. Do not launch either copy. Recovery verifies the private receipt, parent route, payload fingerprint and bundle identity before and after the move. Staging accepts only the derived original application path; recovery accepts only the private payload or Trash endpoint derived from the key and operation ID. Signature and layout are rechecked at the endpoint. Staging moves the bundle out of Applications; macOS may retain registrations or still discover a staged app. Purge does not unload services or modify login items. Generic removal does not offer automatic log or cache cleanup.
 
@@ -356,8 +422,8 @@ The comparison below uses [Mole's public README at `1ca807b`](https://github.com
 | Find large files | Explorer for any folder with filter, Finder reveal, multiple selection and JSON; 20 developer cache locations with age and sizes | Interactive disk explorer, arbitrary directories, large files and JSON |
 | Clean up | 21 developer targets, ten kinds of rebuildable project folder, caches of 14 browsers, caches and logs of installed apps, and leftover cache or log folders with no owner found. Several items per confirmation and a protection list. No administrator-owned caches | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
 | Recover | Private history and `undo` picker for verified staged or trashed items when the original path is free | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
-| Uninstall | Ten pinned products plus other Developer ID-signed apps without background items, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
-| Maintain the Mac | Read-only checks for unusual apps and background services | System health dashboard, optimization, universal binary slimming and other maintenance commands |
+| Uninstall | Ten pinned products plus other signed apps without background items, including App Store apps with your password, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
+| Maintain the Mac | Status dashboard, health checks, four upkeep tasks and read-only checks for unusual apps and background services | System health dashboard, optimization, universal binary slimming and other maintenance commands |
 
 For a known cache, Purge adds a recovery path to try before giving up the old copy. For general cleaning or automated uninstall, Mole covers more tasks. No benchmark here measures whether either tool finds more real app leftovers or makes fewer ownership mistakes.
 

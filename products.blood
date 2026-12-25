@@ -12,6 +12,7 @@ priv struct Product {
 priv struct AppIdentity {
     id: str,
     team: str,
+    source: str = "Developer ID",
 }
 
 // Generic keys encode only a fixed Applications folder and one validated
@@ -140,6 +141,24 @@ priv fn developer_rule(id: str, team: str) -> Option<str> {
     .Some("identifier \"$id\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"")
 }
 
+// Apple signs App Store apps itself, so the certificate names no team. The
+// team then comes from the sealed code directory.
+priv fn store_rule(id: str) -> Option<str> {
+    if !valid_id(id) { return .None }
+    .Some("identifier \"$id\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9] exists")
+}
+
+// Reading every file of a large app can take many seconds on a cold disk.
+priv fn seal_holds(rule: str, path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/codesign")
+    for arg in ["--verify", "--strict", "--deep"] { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, "-R=$rule")
+    std.sys.arg(mut cmd, path)
+    cmd.timeout_ns = 120_000_000_000
+    let result = try { std.sys.run_bytes(cmd, 1_048_576)? } catch { std.sys.IoError { .. } => return false }
+    !result.timed_out && result.status is .Code(0)
+}
+
 // Helpers, frameworks and extensions are sealed inside the bundle and move with
 // it. Login items, launch jobs, privileged tools and system extensions register
 // with macOS, which could start them from the recovery folder.
@@ -161,7 +180,10 @@ priv fn generic_name_blocked(name: str) -> bool {
 priv fn generic_identity(path: str) -> Option<AppIdentity> needs { std.sys.Fs, std.sys.Process } {
     let .Some(found) = declared_identity(path) else { return .None }
     let .Some(rule) = developer_rule(found.id, found.team) else { return .None }
-    if capture("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R=$rule", path.clone()]) is .None { return .None }
+    if seal_holds(rule, path) { return .Some(move found) }
+    let .Some(store) = store_rule(found.id) else { return .None }
+    if !(path_state("$path/Contents/_MASReceipt/receipt", .File) is .Present) || !seal_holds(store, path) { return .None }
+    found.source = "Mac App Store"
     .Some(move found)
 }
 
@@ -229,7 +251,7 @@ priv fn trash_leaf(id: str, key: str) -> str { if bundle_key(key) { "Purge-$id.a
 priv fn signed_product(path: str, p: Product) -> bool needs { std.sys.Fs, std.sys.Process } {
     if plist("$path/Contents/Info.plist", true) != .Some(p.id.clone()) { return false }
     let .Some(rule) = developer_rule(p.id, p.team) else { return false }
-    capture("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R=$rule", path.clone()]) is .Some(_)
+    seal_holds(rule, path)
 }
 
 priv fn removal_block(r: Review, expected: str) -> str {
@@ -288,7 +310,7 @@ priv fn check_generic(home: str, dev: u64, ui: Screen, key: str, path: str, stag
         if home != "/Users/${login.trim()}" { return "Global app moves require your standard login home." }
     }
     let .Some(identity) = generic_identity(path) else {
-        return "Developer ID, bundle metadata, layout or sealed signature verification failed."
+        return "Publisher, bundle metadata, layout or sealed signature verification failed."
     }
     let stem = cache.leaf[0..(cache.leaf.len() - 4)].clone()
     let .Some(target) = generic_target(identity.id, stem) else { return "Unsupported bundle identifier." }
@@ -308,7 +330,7 @@ priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, stag
     if generic_key(key) { return check_generic(home, dev, ui, key, path, staging) }
     if orphan_key(key) { return check_orphan(home, dev, ui, key, path, staging) }
     if project_key(key) { return check_project(home, dev, key, path, staging, open_files()) }
-    if item_key(key) { return check_open(key, path, staging, open_files()) }
+    if item_key(key) { return check_item(key, path, staging, open_files()) }
     if web_key(key) { return check_web(home, key, path, staging, open_files()) }
     if desk_key(key) { return check_desk(home, key, path, staging, open_files()) }
     if dev_index(key) is .Some(_) { return check_open(key, path, staging, open_files()) }

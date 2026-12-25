@@ -1,0 +1,245 @@
+namespace purge
+
+// Health checks and small upkeep tasks. Every task uses a macOS tool. Nothing
+// here deletes a file, and only the DNS flush needs administrator rights.
+priv struct Upkeep {
+    key: str,
+    name: str,
+    detail: str,
+    steps: Vec<(str, Vec<str>)>,
+    // Runs FlushNames through sudo before the steps.
+    admin: bool = false,
+}
+
+priv const LSREGISTER: str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+priv const STORES: str = "com.apple.desktopservices"
+priv const STORE_KEYS: [str; 2] = ["DSDontWriteNetworkStores", "DSDontWriteUSBStores"]
+priv const RESTART_DAYS: u64 = 14
+
+priv fn upkeep_key(name: str) -> bool { name == "thumbnails" || name == "openwith" || name == "dsstore" || name == "dns" }
+
+priv shareable service Tuner {
+    fn run(program: str, args: Vec<str>) -> bool
+    // Whether Finder is told not to leave .DS_Store files on other drives.
+    fn quiet_finder() -> bool
+    fn admin_ready() -> str
+    fn flush_names() -> bool
+}
+
+priv layer LiveTuner(admin: bool): Tuner needs { std.sys.Process } {
+    fn run(program: str, args: Vec<str>) -> bool {
+        let cmd = std.sys.command(program)
+        for arg in args { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 60_000_000_000
+        let result = try { std.sys.run_bytes(cmd, 1_048_576)? } catch { std.sys.IoError { .. } => return false }
+        !result.timed_out && result.status is .Code(0)
+    }
+    fn quiet_finder() -> bool {
+        for key in STORE_KEYS {
+            if (capture("/usr/bin/defaults", ["read", STORES.clone(), key.clone()]) ?? "").trim() != "1" { return false }
+        }
+        true
+    }
+    fn admin_ready() -> str { admin_block(admin) }
+    fn flush_names() -> bool { run_admin(.FlushNames) }
+}
+
+priv fn upkeep(quiet: bool) -> Vec<Upkeep> {
+    let steps: Vec<(str, Vec<str>)> = []
+    for key in STORE_KEYS {
+        steps.push(("/usr/bin/defaults", if quiet { ["delete", STORES.clone(), key.clone()] } else { ["write", STORES.clone(), key.clone(), "-bool", "true"] }))
+    }
+    [
+        Upkeep { key: "thumbnails", name: "Reset Quick Look thumbnails", detail: "Fixes blank or wrong previews. Finder makes them again as you browse.",
+            steps: [("/usr/bin/qlmanage", ["-r", "cache"]), ("/usr/bin/qlmanage", ["-r"])] },
+        Upkeep { key: "openwith", name: "Tidy the Open With menu", detail: "Drops entries for apps that are gone and compacts the list. Your default apps stay.",
+            steps: [(LSREGISTER.clone(), ["-gc"])] },
+        Upkeep { key: "dsstore", name: if quiet { "Allow .DS_Store files on other drives" } else { "Stop .DS_Store files on other drives" },
+            detail: if quiet { "On now for network and USB drives. This returns to the macOS default. Log out to apply." }
+                else { "Finder stops leaving them on network and USB drives. Run again to turn it off. Log out to apply." },
+            steps: move steps },
+        Upkeep { key: "dns", name: "Flush the DNS cache", detail: "Fixes sites that moved but still open at the old address. macOS looks names up again.",
+            steps: [("/usr/bin/dscacheutil", ["-flushcache"])], admin: true },
+    ]
+}
+
+@derive(Copy)
+priv enum Grade { Good, Note, Unknown }
+
+priv struct Check { name: str, grade: Grade, text: str }
+
+priv fn grade_name(grade: Grade) -> str { match grade { .Good => "ok", .Note => "attention", .Unknown => "unknown" } }
+
+priv fn snapshot_count(text: str) -> u64 {
+    let n: u64 = 0
+    for row in text.lines() { if row.trim().starts_with("com.apple.") { n += 1 } }
+    n
+}
+
+// plutil names each file it rejects. A file that is empty or unreadable is not damaged.
+priv fn damaged_settings(home: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$home/Library/Preferences"
+    let listing = Review { id: "" }
+    let names: Vec<str> = []
+    for name in entries(dir, mut listing) { if name.ends_with(".plist") && !name.contains(": ") { names.push(name.clone()) } }
+    if !listing.gaps.is_empty() { return .None }
+    if names.is_empty() { return .Some([]) }
+    let cmd = std.sys.command("/usr/bin/plutil")
+    for arg in ["-lint", "-s", "--"] { std.sys.arg(mut cmd, arg) }
+    for name in names { std.sys.arg(mut cmd, "$dir/$name") }
+    cmd.timeout_ns = 10_000_000_000
+    let result = try { std.sys.run_bytes(cmd, 4_194_304)? } catch { std.sys.IoError { .. } => return .None }
+    if result.timed_out || result.truncated || !(result.status is .Code(_)) { return .None }
+    let text = "${std.text.from_utf8(result.stdout) ?? ""}\n${std.text.from_utf8(result.stderr) ?? ""}"
+    let bad: Vec<str> = []
+    for name in names {
+        if !text.contains("$dir/$name: ") { continue }
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow("$dir/$name", 16_777_216)?.view_of().len() } catch { std.sys.IoError { .. } => 0u64 }
+        if bytes > 0 { bad.push(name.clone()) }
+    }
+    .Some(move bad)
+}
+
+priv fn missing_agents(home: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    let listing = Review { id: "" }
+    let gone: Vec<str> = []
+    for file in launch_files(home, mut listing) {
+        let program = file.1.program
+        if program.is_empty() || program.starts_with("/Volumes/") || program.starts_with("/Network/") { continue }
+        if path_state(program, .File) is .Missing { gone.push(tail_after(file.0, "/")) }
+    }
+    if listing.gaps.is_empty() { .Some(move gone) } else { .None }
+}
+
+priv fn listed(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..std.num.min(3u64, names.len()) { out.push("${if i == 0 { "" } else { ", " }}${safe_label(names[i])}") }
+    if names.len() > 3 { out.push(" and ${names.len() - 3} more") }
+    move out
+}
+
+priv fn health(home: str) -> Vec<Check> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, LoadSys } {
+    let box = machine()
+    let last = Counters {}
+    let r = sample(box, mut last)
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let list: Vec<Check> = []
+    let free = percent(r.disk_free, r.disk_total)
+    list.push(if r.disk_total == 0 { Check { name: "Disk space", grade: .Unknown, text: "Could not be read." } }
+        else if free < 10 { Check { name: "Disk space", grade: .Note, text: "$free% free. macOS needs room for updates and swap. Try purge-mac projects or explore." } }
+        else { Check { name: "Disk space", grade: .Good, text: "$free% free, ${size(r.disk_free)}." } })
+    list.push(if r.pressure == "Unknown" { Check { name: "Memory", grade: .Unknown, text: "Could not be read." } }
+        else if r.pressure == "Normal" { Check { name: "Memory", grade: .Good, text: "Pressure is normal, ${shown_size(r.swap)} in swap." } }
+        else { Check { name: "Memory", grade: .Note, text: "Pressure is ${std.text.ascii_lower_str(r.pressure)}. See purge-mac status for the largest programs." } })
+    let days = if box.booted == 0 || now < box.booted { 0 } else { (now - box.booted) / 86400 }
+    list.push(if box.booted == 0 { Check { name: "Uptime", grade: .Unknown, text: "Could not be read." } }
+        else if days >= RESTART_DAYS { Check { name: "Uptime", grade: .Note, text: "$days days. A restart clears swap and finishes updates." } }
+        else { Check { name: "Uptime", grade: .Good, text: "${uptime(box.booted, now)}." } })
+    if !box.condition.is_empty() {
+        list.push(Check { name: "Battery", grade: if box.condition == "Normal" { .Good } else { .Note }, text: "Condition is ${box.condition}, ${box.cycles} cycles." })
+    }
+    list.push(match capture("/usr/bin/mdutil", ["-s", "/"]) {
+        .Some(text) => if text.contains("Indexing enabled") { Check { name: "Spotlight", grade: .Good, text: "Indexing is on." } }
+            else { Check { name: "Spotlight", grade: .Note, text: "Indexing is off, so search and leftover checks miss apps." } },
+        .None => Check { name: "Spotlight", grade: .Unknown, text: "Could not be read." },
+    })
+    list.push(match capture("/usr/bin/tmutil", ["listlocalsnapshots", "/"]) {
+        .Some(text) => {
+            let n = snapshot_count(text)
+            Check { name: "Snapshots", grade: .Good, text: if n == 0 { "None on this disk." } else { "$n on this disk. They can hold deleted files until macOS removes them." } }
+        },
+        .None => Check { name: "Snapshots", grade: .Unknown, text: "Could not be read." },
+    })
+    list.push(match damaged_settings(home) {
+        .Some(bad) => if bad.is_empty() { Check { name: "Settings files", grade: .Good, text: "All readable files are valid." } }
+            else { Check { name: "Settings files", grade: .Note, text: "Damaged: ${listed(bad)}. That app may lose settings. Kept in place." } },
+        .None => Check { name: "Settings files", grade: .Unknown, text: "Could not be checked." },
+    })
+    list.push(match missing_agents(home) {
+        .Some(gone) => if gone.is_empty() { Check { name: "Services", grade: .Good, text: "Every launch job has its program." } }
+            else { Check { name: "Services", grade: .Note, text: "Program missing: ${listed(gone)}. Review with purge-mac doctor." } },
+        .None => Check { name: "Services", grade: .Unknown, text: "Some could not be read. Try purge-mac doctor." },
+    })
+    move list
+}
+
+priv fn health_json(list: Vec<Check>, tasks: Vec<Upkeep>) -> str {
+    let checks = ""
+    for c in list {
+        if !checks.is_empty() { checks.push(",") }
+        checks.push("{\"name\":\"${c.name}\",\"status\":\"${grade_name(c.grade)}\",\"detail\":${json_text(c.text)}}")
+    }
+    let keys = ""
+    for t in tasks { keys.push("${if keys.is_empty() { "" } else { "," }}{\"task\":\"${t.key}\",\"name\":\"${t.name}\",\"administrator\":${t.admin}}") }
+    "{\"read_only\":true,\"checks\":[$checks],\"tasks\":[$keys]}\n"
+}
+
+priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool) -> u8 needs { Tuner, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\n  ${task.name}\n  ${task.detail}\n\n")?
+    if task.admin { std.sys.Stdio.write_out("    sudo killall -HUP mDNSResponder\n")? }
+    for step in task.steps {
+        let shown = step.0.split("/")
+        std.sys.Stdio.write_out("    ${shown[shown.len() - 1]}")?
+        for arg in step.1 { std.sys.Stdio.write_out(" $arg")? }
+        std.sys.Stdio.write_out("\n")?
+    }
+    std.sys.Stdio.write_out("\n")?
+    if task.admin {
+        std.sys.Stdio.write_out("  Needs administrator rights. $ADMIN_NOTE\n")?
+        let reason = if apply { Tuner.admin_ready() } else { "" }
+        if !reason.is_empty() { std.sys.Stdio.eprintln("  Stopped: $reason"); return 1 }
+        if !apply { std.sys.Stdio.write_out("  Needs --admin as well as --apply.\n")? }
+    }
+    try { if !confirm("run ${task.key}", apply)? { return 0 } } catch {
+        Refusal.Blocked(reason) => { std.sys.Stdio.eprintln("  Stopped: $reason"); return 1 },
+        _ => ?,
+    }
+    if task.admin && !Tuner.flush_names() {
+        std.sys.Stdio.eprintln("  The password was cancelled or macOS refused. Nothing changed.")
+        return 1
+    }
+    for step in task.steps {
+        // One of two settings can already be absent, so the check below decides.
+        if !Tuner.run(step.0, step.1) && task.key != "dsstore" {
+            std.sys.Stdio.eprintln("  The macOS tool reported a failure. No files were deleted by Purge.")
+            return 1
+        }
+    }
+    if task.key == "dsstore" && Tuner.quiet_finder() == quiet {
+        std.sys.Stdio.eprintln("  The setting did not change.")
+        return 1
+    }
+    std.sys.Stdio.write_out("  Done.\n\n")?
+    0
+}
+
+priv fn optimize(home: str, ui: Screen, name: str, apply: bool, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, LoadSys, Tuner } fails { std.sys.IoError } {
+    let quiet = Tuner.quiet_finder()
+    let tasks = upkeep(quiet)
+    if !name.is_empty() {
+        for task in tasks { if task.key == name { return run_upkeep(task, quiet, apply)? } }
+        std.sys.Stdio.eprintln("Unknown task. Choose thumbnails, openwith, dsstore or dns.")
+        return 2
+    }
+    show_status(if json { Screen {} } else { ui }, "Checking this Mac…")
+    let list = health(home)
+    clear_status(if json { Screen {} } else { ui })
+    if json { std.sys.Stdio.write_out(health_json(list, tasks))?; return 0 }
+    std.sys.Stdio.write_out(heading(ui, "Optimize"))?
+    for c in list {
+        let mark = match c.grade { .Good => ink(ui, "32", "✓"), .Note => ink(ui, "33", "!"), .Unknown => ink(ui, "2", "?") }
+        std.sys.Stdio.write_out("  $mark ${c.name}${std.text.repeat(" ", 16u64.saturating_sub(c.name.len()))}${c.text}\n")?
+    }
+    std.sys.Stdio.write_out("\n  ${ink(ui, "1", "Tasks")}  ·  optional\n")?
+    let options: Vec<str> = []
+    for task in tasks {
+        options.push(task.key.clone())
+        std.sys.Stdio.write_out("  ${options.len()}. ${task.name}  ·  ${task.key}${if task.admin { "  ·  asks for your password" } else { "" }}\n     ${task.detail}\n")?
+    }
+    std.sys.Stdio.write_out("\n")?
+    if !console() { std.sys.Stdio.write_out("  Preview one with purge-mac optimize TASK. Nothing changed.\n\n")?; return 0 }
+    let choice = pick(options)?
+    for task in tasks { if task.key == choice { return run_upkeep(task, quiet, true)? } }
+    0
+}

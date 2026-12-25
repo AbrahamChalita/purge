@@ -59,6 +59,14 @@ priv fn move_once(src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, ex
 @derive(Copy)
 priv struct Account { uid: u32, dev: u64, home: u64 }
 
+// Apps from the App Store and from installer packages belong to root. Everything
+// inside such a bundle must then belong to root too. Nothing else may.
+priv fn holder(st: std.sys.CStat, user: Account, key: str) -> Account {
+    if std.sys.stat_uid(st) == 0 && (key.starts_with("app.") || key.starts_with(GENERIC_GLOBAL)) {
+        Account { uid: 0, dev: user.dev, home: user.home }
+    } else { user }
+}
+
 priv fn check_node(st: std.sys.CStat, user: Account, kind: std.sys.FileKind) fails { Refusal } {
     check_entry(st, user, kind, false, false)?
 }
@@ -69,12 +77,14 @@ priv fn check_node(st: std.sys.CStat, user: Account, kind: std.sys.FileKind) fai
 priv fn check_entry(st: std.sys.CStat, user: Account, kind: std.sys.FileKind, shared: bool, loose: bool) fails { Refusal } {
     let m = std.sys.stat_meta(st)
     if std.sys.stat_uid(st) != user.uid {
-        fail Refusal.Blocked("An entry belongs to another account. Use Finder or the vendor uninstaller for admin-owned apps. Do not use sudo.")
+        fail Refusal.Blocked("An entry belongs to another account. Use Finder or the vendor uninstaller. Do not run Purge with sudo.")
     }
     if m.kind != kind || m.dev != user.dev || m.inode == 0 {
         fail Refusal.Blocked("Unexpected volume, link or file type.")
     }
-    if (!loose && (m.mode & 0o022) != 0) || (m.mode & 0o6000) != 0 {
+    // Only root is in group 0, so its write bit gives nobody else access.
+    let open = if user.uid == 0 && std.sys.stat_gid(st) == 0 { 0o002u16 } else { 0o022u16 }
+    if (!loose && (m.mode & open) != 0) || (m.mode & 0o6000) != 0 {
         fail Refusal.Blocked("Group/world writable or privileged entry.")
     }
     if kind == .File && !shared && std.sys.stat_nlink(st) != 1 { fail Refusal.Blocked("Hard-linked file.") }
@@ -104,7 +114,6 @@ priv fn child_dir(dir: std.os.DirFd, name: str, user: Account, private_dir: bool
 // that later steps can compare it with what they find at each path.
 priv fn open_item(dir: std.os.DirFd, name: str, key: str, user: Account) -> std.os.DirFd
     needs { std.os.Libc } fails { std.os.Errno, Refusal } {
-    if !item_key(key) { return child_dir(dir, name, user, false)? }
     if name.is_empty() || name == "." || name == ".." || name.contains("/") { fail Refusal.Blocked("Invalid component.") }
     let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
     let item = if file_item(key) { std.os.DirFd.from_raw(std.os.into_raw(dir.open_at_bytes(name, flags, 0)?)) }
@@ -115,7 +124,7 @@ priv fn open_item(dir: std.os.DirFd, name: str, key: str, user: Account) -> std.
 }
 
 priv fn check_root(st: std.sys.CStat, user: Account, key: str) fails { Refusal } {
-    check_entry(st, user, if file_item(key) { .File } else { .Dir }, false, item_key(key))?
+    check_entry(st, holder(st, user, key), if file_item(key) { .File } else { .Dir }, false, item_key(key))?
 }
 
 priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.DirFd
@@ -352,15 +361,16 @@ priv fn snapshot_cache(dir: std.os.DirFd, key: str, user: Account) -> Plan
     needs { std.os.Libc } fails { Refusal, std.os.Errno } {
     let st = dir.borrow().fstat()?
     check_root(st, user, key)?
+    let owner = holder(st, user, key)
     let m = std.sys.stat_meta(st)
     let tree = TreeCheck { newest: m.modified.ns }
     // Renaming changes the root ctime, but not its descendants' metadata.
-    tree.hash.update("$key:${user.uid}:${user.dev}:${user.home}:${m.inode}:${m.mode}:${m.modified.ns};")
+    tree.hash.update("$key:${owner.uid}:${user.dev}:${user.home}:${m.inode}:${m.mode}:${m.modified.ns};")
     if file_item(key) {
         tree.hash.update("${m.len};")
         tree.files = 1
         tree.allocated = std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512
-    } else { fingerprint(dir, user, key, "", 0, mut tree)? }
+    } else { fingerprint(dir, owner, key, "", 0, mut tree)? }
     if tree.files == 0 && !item_key(key) { fail Refusal.Blocked("Directory is empty.") }
     // A link outside the tree would let another program change the payload.
     for inode in tree.links.keys_view() {

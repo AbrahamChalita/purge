@@ -588,14 +588,14 @@ test "generic preflight binds the key, locations, standard home and signature" {
         let .Some(cache) = cache_for(key) else { assert false; return }
         let path = original(home, cache)
         assert make_plain_bundle(path, "com.example.purgepreflight", "Preflight", "APPL", 0o755)
-        assert check_generic(home, dev, Screen {}, key, path, true).contains("Developer ID")
+        assert check_generic(home, dev, Screen {}, key, path, true).contains("Publisher")
         assert check_generic(home, dev, Screen {}, key, path, false).contains("Unexpected app path.")
         assert check_generic(home, dev, Screen {}, key, "/tmp/elsewhere", false).contains("Unexpected app path.")
         let id = "1798086659027470000-$key"
         let vault = "$home/$VAULT/$id/payload.app"
-        assert check_generic(home, dev, Screen {}, key, vault, false).contains("Developer ID")
+        assert check_generic(home, dev, Screen {}, key, vault, false).contains("Publisher")
         let trash = "$home/.Trash/Purge-$id.app"
-        assert check_generic(home, dev, Screen {}, key, trash, false).contains("Developer ID")
+        assert check_generic(home, dev, Screen {}, key, trash, false).contains("Publisher")
         assert check_generic(home, dev, Screen {}, key, "$home/.purge-mac/payload.app", false).contains("Unexpected app path.")
         assert check_generic(home, dev, Screen {}, key, "$home/.purge-mac//payload.app", false).contains("Unexpected app path.")
         let .Some(other) = generic_key_for(false, "Other Generic Fixture") else { assert false; return }

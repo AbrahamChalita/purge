@@ -25,7 +25,7 @@ valid_json() { printf '%s' "$out" | plutil -convert json -o /dev/null -- - || fa
 
 app=$HOME/code/app
 mkdir -p "$app/node_modules/left/lib" "$app/src" "$HOME/Library/Caches/pip" "$HOME/Library/Logs" \
-    "$HOME/Library/Caches/Google/Chrome/Default/Cache/Cache_Data" "$HOME/Library/Logs/Fixture"
+    "$HOME/Library/Caches/Google/Chrome/Default/Cache/Cache_Data" "$HOME/Library/Logs/Fixture" "$HOME/Downloads"
 echo 'line' > "$HOME/Library/Logs/Fixture/main.log"
 echo 'page' > "$HOME/Library/Caches/Google/Chrome/Default/Cache/Cache_Data/index"
 echo '{}' > "$app/package.json"
@@ -33,6 +33,7 @@ echo '{}' > "$app/package-lock.json"
 echo 'source' > "$app/src/main.js"
 echo 'module' > "$app/node_modules/left/lib/index.js"
 echo 'cache' > "$HOME/Library/Caches/pip/entry"
+echo 'image' > "$HOME/Downloads/Fixture.dmg"
 find "$HOME" -exec touch -h -t 202001010000 {} +
 state() { (cd "$HOME" && find . -exec stat -f '%N %i %p %z %m' {} + | sort); }
 before=$(state)
@@ -50,12 +51,23 @@ run 0 scan --json; has "\"name\":\"pip\",\"measured\":true"; valid_json
 run 0 explore "$HOME" --json; valid_json
 run 0 browsers --json; has '"browser":"Chrome"'; valid_json
 run 0 caches --json; has '"name":"Fixture"'; has '"path":"/Library/Logs"'; valid_json
+run 0 installers --json; has '"path":"Downloads/Fixture.dmg"'; has '"eligible":true'; valid_json
+run 0 status --json; has '"memory_total_bytes":'; valid_json
+run 0 status; has "Memory"
+run 0 optimize --json; has '"name":"Settings files","status":"ok"'; valid_json
+run 0 optimize thumbnails; has "Preview only"
 run 0 projects --json; has '"path":"code/app/node_modules"'; has '"eligible":true'; valid_json
 run 0 clean "$app/node_modules"; has "Preview only"
 run 0 history
 
 # Nothing may move without a terminal to confirm in.
 run 1 clean "$app/node_modules" --apply
+run 1 optimize thumbnails --apply
+run 1 optimize dns --apply; has "Add --admin"
+run 1 optimize dns --apply --admin; has "interactive terminal"
+run 2 optimize dns --admin
+run 2 clean pip --apply --admin
+run 2 optimize unknown
 run 2 clean "$HOME/Library"
 run 2 explore "$HOME/missing"
 run 2 unknown

@@ -1,0 +1,64 @@
+namespace purge
+
+// The only two commands Purge can run as the administrator. sudo is started
+// directly, without a shell. It asks for the password itself on the terminal,
+// and -k makes it ask every time and remember nothing.
+priv enum AdminJob {
+    // Rename one verified app between /Applications and the recovery folders.
+    Move { from: str, to: str },
+    // Tell the macOS name service to drop its cache.
+    FlushNames,
+}
+
+priv const ADMIN_NOTE: str = "sudo asks for your password. Purge never sees or stores it."
+
+priv fn admin_command(job: AdminJob) -> Option<Vec<str>> {
+    match job {
+        .Move { from, to } => {
+            if !canonical_path(from) || !canonical_path(to) || !admin_route(from, to) { return .None }
+            // -n never replaces and -h never follows a link at the destination.
+            .Some(["/bin/mv", "-n", "-h", from.clone(), to.clone()])
+        },
+        .FlushNames => .Some(["/usr/bin/killall", "-HUP", "mDNSResponder"]),
+    }
+}
+
+priv fn admin_app(path: str) -> bool {
+    path.starts_with("/Applications/") && path.ends_with(".app") && path.split("/").len() == 3
+}
+
+priv fn admin_shelf(path: str) -> bool {
+    let parts = path.split("/")
+    let n = parts.len()
+    if n < 4 { return false }
+    let id = if parts[n - 1] == "payload.app" && n > 4 && parts[n - 3] == VAULT { parts[n - 2].clone() }
+        else if parts[n - 2] == ".Trash" && parts[n - 1].starts_with("Purge-") && parts[n - 1].ends_with(".app") {
+            parts[n - 1]["Purge-".len()..(parts[n - 1].len() - 4)].clone()
+        } else { return false }
+    operation_cache(id) is .Some(item) && item.parent == "/Applications"
+}
+
+priv fn admin_route(from: str, to: str) -> bool {
+    (admin_app(from) && admin_shelf(to)) || (admin_shelf(from) && admin_app(to)) || (admin_shelf(from) && admin_shelf(to) && from != to)
+}
+
+priv fn run_admin(job: AdminJob) -> bool needs { std.sys.Process } {
+    let .Some(args) = admin_command(job) else { return false }
+    let cmd = std.sys.command("/usr/bin/sudo")
+    for arg in ["-k", "-p", "  Password for %p, read by sudo: ", "--"] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    // No limit of our own: sudo stops waiting for a password after a few minutes.
+    cmd.timeout_ns = 0
+    let result = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    result.status is .Code(0)
+}
+
+// Empty when this person can and did allow administrator actions.
+priv fn admin_block(allowed: bool) -> str needs { std.sys.Process } {
+    if !allowed { return "Needs administrator rights. Add --admin after --apply to allow it." }
+    let .Some(groups) = capture("/usr/bin/id", ["-Gn"]) else { return "Cannot check whether you are an administrator." }
+    for name in groups.trim().split(" ") { if name == "admin" { return "" } }
+    "Needs an administrator account, and yours is not one."
+}

@@ -286,7 +286,7 @@ priv fn app_caches(home: str, dev: u64, ui: Screen, json: bool) -> u8
         let gaps = if row_gaps(row) > 0 || !row.issue.is_empty() { "  ·  partly unreadable" } else { "" }
         std.sys.Stdio.write_out("  ${pad(size(row.bytes), 10)}  /${row.path}$gaps\n")?
     }
-    std.sys.Stdio.write_out("  These need administrator rights, which Purge never uses.\n")?
+    std.sys.Stdio.write_out("  These need administrator rights, so Purge only measures them.\n")?
     if !console() { std.sys.Stdio.write_out("\n  Run in a terminal to choose. No files moved.\n\n")?; return desk_status(groups) }
     std.sys.Stdio.write_out("\n")?
     let keys: Vec<str> = []

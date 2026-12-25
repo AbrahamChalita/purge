@@ -196,12 +196,16 @@ priv fn generic_picker_reason(home: str, path: str, declared: str, declared_ids:
     ""
 }
 
+priv fn admin_owned(path: str) -> bool needs { std.sys.Process } {
+    (capture("/usr/bin/stat", ["-f", "%u", path.clone()]) ?? "").trim() == "0"
+}
+
 priv fn pick_product(home: str, interactive: bool, ui: Screen) -> str
     needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let options: Vec<str> = []
     let blocked = ""
     let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
-    std.sys.Stdio.write_out("\n  ◆ Purge  /  Remove a Developer ID-signed app\n\n  Initial checks · full review after selection\n\n")?
+    std.sys.Stdio.write_out("\n  ◆ Purge  /  Remove a signed app\n\n  Initial checks · full review after selection\n\n")?
     for p in PRODUCTS {
         show_status(ui, "Checking ${p.name}…")
         let reason = product_status(home, p, ps)
@@ -253,15 +257,15 @@ priv fn pick_product(home: str, interactive: bool, ui: Screen) -> str
         let identity = declared_identity(path)
         clear_status(ui)
         let .Some(identity) = identity else {
-            blocked.push("  · $path  ·  No Developer ID signature or unsupported layout\n")
+            blocked.push("  · $path  ·  No publisher signature or unsupported layout\n")
             continue
         }
         let shown = if path.starts_with("/Applications/") { path.clone() } else { "~/Applications/${cache.leaf}" }
         options.push(cache.key.clone())
-        std.sys.Stdio.write_out("  ${options.len()}. ${cache.leaf}  ·  ${identity.id}  ·  Team ${identity.team}\n     $shown\n")?
+        std.sys.Stdio.write_out("  ${options.len()}. ${cache.leaf}  ·  ${identity.id}  ·  Team ${identity.team}${if admin_owned(path) { "  ·  asks for your password" } else { "" }}\n     $shown\n")?
     }
     if !blocked.is_empty() { std.sys.Stdio.write_out("\n  ${ink(ui, "33", "Kept in place")}\n$blocked")? }
-    std.sys.Stdio.write_out("\n  Signatures are verified after you choose. Unsigned, App Store or administrator-owned apps and apps with background items need guided removal: purge-mac uninstall \"App Name\".\n")?
+    std.sys.Stdio.write_out("\n  Signatures are verified after you choose. Unsigned apps and apps with background items need guided removal: purge-mac uninstall \"App Name\".\n")?
     if !interactive { return "" }
     pick(options)?
 }
@@ -364,7 +368,7 @@ priv fn remove_key(home: str, dev: u64, key: str, apply: bool, ui: Screen) -> u8
 priv fn remove_named(home: str, dev: u64, name: str, apply: bool, ui: Screen) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools } fails { std.sys.IoError } {
     let .Some(key) = resolve_removal_key(home, name) else {
-        std.sys.Stdio.write_out("  Cannot identify one installed removable Developer ID-signed app by that name or bundle ID.\n  Use its app filename or bundle ID, or purge-mac uninstall for guided removal.\n")?
+        std.sys.Stdio.write_out("  Cannot identify one installed removable signed app by that name or bundle ID.\n  Use its app filename or bundle ID, or purge-mac uninstall for guided removal.\n")?
         return 2
     }
     remove_key(home, dev, key, apply, ui)?
@@ -447,10 +451,10 @@ priv fn actions(home: str, dev: u64, cmd: str, arg: str, apply: bool, ui: Screen
 
 priv fn menu(home: str, dev: u64, ui: Screen) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
-        std.os.Libc, MoveSys, Tools, Progress, terminal.HostSys, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys } fails { std.sys.IoError } {
+        std.os.Libc, MoveSys, Tools, Progress, terminal.HostSys, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys, LoadSys, Tuner } fails { std.sys.IoError } {
     loop {
-        std.sys.Stdio.write_out("\n  ${ink(ui, "1;91", "◆ Purge")}  /  Mac cleanup\n\n  1  Analyze storage      Browse developer caches\n  2  Clean up             Stage caches, logs or build files\n  3  Remove an app        Verify publisher and stage the bundle\n  4  Check one app        Inspect copies, services and data\n  5  Background services  Review launch jobs\n  6  History              View past operations\n  7  Undo                 Restore a staged or trashed item\n  8  Send to Trash        Choose a staged item\n  9  Permissions          Check folder access\n  10 Find leftovers       Scan for apps you may have removed\n  11 Explore disk         See what fills any folder and stage items\n  12 Clean projects       Stage node_modules, target and build caches\n  13 Clean browsers       Stage page and script caches\n  14 Clean app caches     Stage desktop app caches and logs\n  15 Protected items      Choose what Purge must never move\n\n  Moves require typed confirmation. Purge never empties Trash.\n\n")?
-        let choice = prompt("Choose 1–15 or q to quit")?
+        std.sys.Stdio.write_out("\n  ${ink(ui, "1;91", "◆ Purge")}  /  Mac cleanup\n\n  1  Analyze storage      Browse developer caches\n  2  Clean up             Stage caches, logs or build files\n  3  Remove an app        Verify publisher and stage the bundle\n  4  Check one app        Inspect copies, services and data\n  5  Background services  Review launch jobs\n  6  History              View past operations\n  7  Undo                 Restore a staged or trashed item\n  8  Send to Trash        Choose a staged item\n  9  Permissions          Check folder access\n  10 Find leftovers       Scan for apps you may have removed\n  11 Explore disk         See what fills any folder and stage items\n  12 Clean projects       Stage node_modules, target and build caches\n  13 Clean browsers       Stage page and script caches\n  14 Clean app caches     Stage desktop app caches and logs\n  15 Protected items      Choose what Purge must never move\n  16 Find installers      Stage downloaded disk images and packages\n  17 Status               Watch processor, memory, disk and network\n  18 Optimize             Check this Mac and run upkeep tasks\n\n  Moves require typed confirmation. Purge never empties Trash.\n\n")?
+        let choice = prompt("Choose 1–18 or q to quit")?
         if choice.is_empty() { return 0 }
         if home_device(home) != .Some(dev) { return 1 }
         if choice == "1" {
@@ -476,10 +480,16 @@ priv fn menu(home: str, dev: u64, ui: Screen) -> u8
             let _ = app_caches(home, dev, ui, false)?
         } else if choice == "15" {
             let _ = protect(home, dev, "", true, true, ui)?
+        } else if choice == "16" {
+            let _ = installers(home, dev, ui, false)?
+        } else if choice == "17" {
+            let _ = watch(ui)
+        } else if choice == "18" {
+            let _ = optimize(home, ui, "", false, false)?
         } else {
             let cmd = match choice {
                 "2" => "clean", "3" => "remove", "6" => "history", "7" => "undo", "8" => "trash",
-                _ => { std.sys.Stdio.write_out("  Choose a number from 1 to 15.\n")?; continue },
+                _ => { std.sys.Stdio.write_out("  Choose a number from 1 to 18.\n")?; continue },
             }
             let _ = actions(home, dev, cmd, "", false, ui)?
         }

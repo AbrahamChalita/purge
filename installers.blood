@@ -1,0 +1,177 @@
+namespace purge
+
+// Downloaded installers in the usual folders. A choice uses the same item keys
+// as the explorer, so every path rule, review and undo step is shared.
+priv const INSTALLER_ROOTS: [str; 4] = ["Downloads", "Desktop", "Documents", "Public"]
+priv const INSTALLER_DEPTH: u64 = 3
+priv const INSTALLER_MAX: u64 = 1000
+
+priv struct Installer {
+    rel: str,
+    kind: str,
+    bytes: u64 = 0,
+    days: u64 = 0,
+    key: str = "",
+    reason: str = "",
+}
+
+priv struct Shelf {
+    items: Vec<Installer> = [],
+    // Zip files that hold something other than an app or installer.
+    other: u64 = 0,
+    offline: u64 = 0,
+    unread: u64 = 0,
+    limited: bool = false,
+}
+
+priv fn installer_kind(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".dmg") || lower.ends_with(".iso") { return "Disk image" }
+    if lower.ends_with(".pkg") || lower.ends_with(".mpkg") { return "Package" }
+    if lower.ends_with(".xip") { return "Signed archive" }
+    if lower.ends_with(".zip") { return "Zip" }
+    ""
+}
+
+// Decide from the file list alone. Nothing is unpacked. Every top-level item
+// must be an app or installer, so a backup that also holds one is left out.
+priv fn zip_kind(list: str) -> str {
+    let kind = ""
+    for name in list.lines() {
+        if name.is_empty() || name.starts_with("__MACOSX/") || name == ".DS_Store" { continue }
+        let top = std.text.ascii_lower_str(name.split("/")[0])
+        if top.ends_with(".app") && name.contains("/") { kind = "Zipped app" }
+        else if !name.contains("/") && (top.ends_with(".dmg") || top.ends_with(".pkg")) { if kind.is_empty() { kind = "Zipped installer" } }
+        else { return "" }
+    }
+    move kind
+}
+
+// hdiutil prints one "image-path : FILE" line per attached image.
+priv fn mounted_image(info: str, path: str) -> bool {
+    for row in info.lines() {
+        if !row.starts_with("image-path") { continue }
+        // The file name itself can contain " : ".
+        let label = row.split(" : ")[0].len() + 3
+        if label < row.len() && std.text.eq_ignore_ascii_case(row[label..row.len()], path) { return true }
+    }
+    false
+}
+
+// Empty when no program or mounted volume uses this file.
+priv fn check_item(key: str, path: str, staging: bool, files: Option<str>) -> str needs { std.sys.Process } {
+    if staging && file_item(key) && installer_kind(path) == "Disk image" {
+        let .Some(info) = capture("/usr/bin/hdiutil", ["info"]) else { return "Cannot check whether this disk image is mounted." }
+        if mounted_image(info, path) { return "This disk image is mounted. Eject it first." }
+    }
+    check_open(key, path, staging, files)
+}
+
+priv fn walk_installers(home: str, dir: std.os.DirFd, rel: str, depth: u64, dev: u64, now: i64, mut shelf: Shelf)
+    needs { std.os.Libc, std.sys.Process, Progress } {
+    let level = Level { other: Row { path: "" } }
+    let seen: Set<u64> = Set.new()
+    try { read_level(dir, rel, Policy { dev, cutoff: now - MONTH_NS }, mut level, mut seen)? } catch {
+        std.os.Errno { code } => { if code != EDEADLK { shelf.unread += 1 }; return },
+    }
+    shelf.unread += level.other.errors
+    for row in level.files {
+        let kind = installer_kind(row.name)
+        if kind.is_empty() || row.name.starts_with(".") { continue }
+        if shelf.items.len() >= INSTALLER_MAX { shelf.limited = true; return }
+        // Reading an online-only file would download it.
+        if row.bytes == 0 && row.logical > 0 { shelf.offline += 1; continue }
+        if row.logical == 0 { continue }
+        if kind == "Zip" {
+            let .Some(list) = capture("/usr/bin/zipinfo", ["-1", "--", "$home/${row.path}"]) else { shelf.other += 1; continue }
+            kind = zip_kind(list)
+            if kind.is_empty() { shelf.other += 1; continue }
+        }
+        let changed = try { std.sys.stat_meta(dir.fstatat(row.name, std.os.AT_SYMLINK_NOFOLLOW)?).modified.ns } catch { std.os.Errno { .. } => now }
+        let item = Installer { rel: row.path.clone(), kind: move kind, bytes: row.bytes,
+            days: if changed >= now { 0 } else { ((now - changed) / DAY_NS).to_u64() } }
+        if item_for(row.path, false) is .Some(cache) { item.key = cache.key.clone() } else { item.reason = item_block(row.path) }
+        shelf.items.push(move item)
+    }
+    if depth + 1 >= INSTALLER_DEPTH { return }
+    level.folders.sort()
+    for name in level.folders {
+        // project_part leaves out hidden folders, bundles and package folders.
+        if !project_part(name) || name == "node_modules" { continue }
+        try {
+            let child = dir.open_dir_at_nofollow(name)?
+            defer std.os.DirFd.close_quiet(move child)
+            walk_installers(home, child, "$rel/$name", depth + 1, dev, now, mut shelf)
+        } catch { std.os.Errno { code } => { if code != EDEADLK { shelf.unread += 1 } } }
+    }
+}
+
+priv fn find_installers(home: str, dev: u64, ui: Screen) -> Shelf
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, Progress } {
+    let now = std.sys.Clock.wall().ns
+    let shelf = Shelf {}
+    for root in INSTALLER_ROOTS {
+        if !(probe(home, dev, root, .Dir) is .Present) { continue }
+        show_status(ui, "Looking in $root…")
+        try {
+            let dir = open_root(home, root, dev)?
+            defer std.os.DirFd.close_quiet(move dir)
+            walk_installers(home, dir, root, 0, dev, now, mut shelf)
+        } catch { std.os.Errno { .. } => shelf.unread += 1 }
+    }
+    if !shelf.items.is_empty() {
+        let open = open_files()
+        for i in 0..shelf.items.len() {
+            if !shelf.items[i].reason.is_empty() { continue }
+            shelf.items[i].reason = check_item(shelf.items[i].key, "$home/${shelf.items[i].rel}", true, open)
+        }
+    }
+    clear_status(ui)
+    shelf.items.sort_by { a, b => b.bytes.cmp(a.bytes).then(a.rel.cmp(b.rel)) }
+    move shelf
+}
+
+priv fn shelf_status(shelf: Shelf) -> u8 { if shelf.unread > 0 || shelf.limited { 1 } else { 0 } }
+
+priv fn installers_json(shelf: Shelf) -> str {
+    let items = ""
+    for item in shelf.items {
+        if !items.is_empty() { items.push(",") }
+        items.push("{\"path\":${json_text(item.rel)},\"kind\":\"${item.kind}\",\"allocated_bytes\":${item.bytes},\"age_days\":${item.days},\"eligible\":${item.reason.is_empty()},\"reason\":${json_text(item.reason)}}")
+    }
+    "{\"scan_status\":\"${if shelf_status(shelf) == 0 { "complete" } else { "partial" }}\",\"read_only\":true,\"unread\":${shelf.unread},\"online_only\":${shelf.offline},\"other_zips\":${shelf.other},\"installers\":[$items]}\n"
+}
+
+priv fn installers(home: str, dev: u64, ui: Screen, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools, PolicySys, Progress } fails { std.sys.IoError } {
+    if !offline_only() {
+        std.sys.Stdio.eprintln("Cannot turn off iCloud downloads for this scan. Stopped.")
+        return 1
+    }
+    let shelf = find_installers(home, dev, if json { Screen {} } else { ui })
+    if json { std.sys.Stdio.write_out(installers_json(shelf))?; return shelf_status(shelf) }
+    std.sys.Stdio.write_out(heading(ui, "Installers"))?
+    let options: Vec<str> = []
+    let blocked = ""
+    let total: u64 = 0
+    for item in shelf.items {
+        let place = safe_label("~/${item.rel}")
+        if !item.reason.is_empty() { blocked.push("  · $place  (${size(item.bytes)})\n    ${item.reason}\n"); continue }
+        options.push(item.key.clone())
+        total = total.saturating_add(item.bytes)
+        let age = if item.days == 0 { "today" } else if item.days == 1 { "1 day old" } else { "${item.days} days old" }
+        std.sys.Stdio.write_out("  ${options.len()}. ${ink(ui, "1", size(item.bytes))}  ·  ${item.kind}  ·  $age\n     $place\n")?
+    }
+    if options.is_empty() { std.sys.Stdio.write_out("  Nothing to stage in Downloads, Desktop, Documents or Public.\n")? }
+    else { std.sys.Stdio.write_out("\n  ${size(total)} in ${file_count(options.len())}. Purge cannot tell whether you installed them.\n")? }
+    if !blocked.is_empty() { std.sys.Stdio.write_out("\n  ${ink(ui, "33", "Kept in place")}\n$blocked")? }
+    if shelf.other > 0 { std.sys.Stdio.write_out("\n  ${shelf.other} zip file${if shelf.other == 1 { "" } else { "s" }} without only an app or installer inside. Not listed.\n")? }
+    if shelf.offline > 0 { std.sys.Stdio.write_out("\n  ${file_count(shelf.offline)} online only in iCloud. Not downloaded or listed.\n")? }
+    if shelf_status(shelf) == 1 { std.sys.Stdio.write_out(ink(ui, "33", "\n  Partial scan. Some folders could not be read or a limit was reached.\n"))? }
+    if !console() { std.sys.Stdio.write_out("\n  Run in a terminal to choose. No files moved.\n\n")?; return shelf_status(shelf) }
+    if options.is_empty() { return shelf_status(shelf) }
+    std.sys.Stdio.write_out("\n")?
+    let keys = pick_many(options)?
+    if keys.is_empty() { return shelf_status(shelf) }
+    recover_batch(home, dev, "clean", keys)?
+}
