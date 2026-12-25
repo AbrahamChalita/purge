@@ -242,7 +242,8 @@ priv fn percent(part: u64, whole: u64) -> u64 {
 priv fn level_hint(home: str, row: Row) -> str {
     if !row.path.starts_with("$home/") { return "" }
     let hint = cleanup_hint(row.path[(home.len() + 1)..row.path.len()])
-    if hint.starts_with("Preview: ") { move hint } else { "" }
+    if hint.starts_with("Preview: ") { return move hint }
+    if row.folder && project_key_for(home, row.path) is .Some(_) { "Review: purge-mac projects" } else { "" }
 }
 
 priv fn row_info(home: str, row: Row) -> str {

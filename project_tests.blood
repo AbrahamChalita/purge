@@ -1,0 +1,190 @@
+namespace purge
+
+priv fn project_home(path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let home = std.sys.Fs.resolve(path)?
+    let app = "$home/code/my app"
+    std.sys.Fs.make_dir_all("$app/node_modules/.bin")?
+    std.sys.Fs.make_dir_all("$app/node_modules/left/lib")?
+    std.sys.Fs.make_dir_all("$app/src")?
+    std.sys.write_text("$app/package.json", "{}")?
+    std.sys.write_text("$app/bun.lock", "")?
+    std.sys.write_text("$app/src/main.js", "source")?
+    std.sys.write_text("$app/node_modules/left/lib/index.js", "module")?
+    std.sys.Fs.symlink("../left/lib/index.js", "$app/node_modules/.bin/left")?
+    // Workspace links can point back into the project. They must never be followed.
+    std.sys.Fs.symlink("../src", "$app/node_modules/self")?
+    move home
+}
+
+test "project keys decode only to supported folders inside home" {
+    let .Some(key) = project_key_for("/Users/me", "/Users/me/code/My Café/node_modules") else { assert false; return }
+    let .Some(item) = cache_for(key) else { assert false; return }
+    assert original("/Users/me", item) == "/Users/me/code/My Café/node_modules"
+    assert operation_cache("1798086659027470000-$key") is .Some(_)
+    assert key_label(key) == "My Café/node_modules" && key_label("go") == "go"
+    for path in ["/Users/me/node_modules", "/Users/me/code/node_modules/x/node_modules", "/Users/me/Library/a/node_modules",
+                 "/Users/me/library/a/node_modules", "/Users/me/.vscode/x/node_modules", "/Users/me/A.app/x/node_modules",
+                 "/Users/me/a/../b/node_modules", "/Users/me//a/node_modules", "/Users/me2/a/node_modules", "/tmp/a/target",
+                 "/Users/me/a/dist", "/Users/me/a/Target", "/Users/me/a/.git", "/Users/me/a/.venv"] {
+        assert project_key_for("/Users/me", path) is .None
+    }
+    // Hand-made keys go through the same rules.
+    for rel in ["../etc", "Library/x", "/abs", "a//b", ".ssh", "a/node_modules", ""] {
+        assert cache_for("project.node.${std.enc.base64_str(std.bytes.of_str(rel), .UrlNoPad)}") is .None
+    }
+    for bad in ["project.", "project.node", "project.node.", "project.git.YQ", "project.node.YQ==", "project.node.YR", "project.node.YQ.x", "project.node.!!"] {
+        assert cache_for(bad) is .None
+    }
+    assert cache_for("project.node.YQ") is .Some(_)
+    let long = std.text.repeat("a", PROJECT_PATH_MAX)
+    for kind in PROJECT_KINDS {
+        let .Some(max) = project_key_for("/h", "/h/$long/${kind.leaf}") else { assert false; return }
+        assert trash_leaf("1798086659027470000-$max", max).len() <= 255
+    }
+    assert project_key_for("/h", "/h/${long}a/target") is .None
+}
+
+test "a folder qualifies only with proof that it can be rebuilt" {
+    provide { std.sys.MemFs } {
+        for dir in ["mono/packages/ui/node_modules", "loose/node_modules", "vendored/node_modules", "rust/target", "shooting/target", "plain/target"] {
+            std.sys.Fs.make_dir_all("/home/$dir")?
+        }
+        for file in ["mono/pnpm-lock.yaml", "mono/packages/ui/package.json", "loose/package.json", "rust/Cargo.toml", "rust/target/CACHEDIR.TAG", "plain/Cargo.toml"] {
+            std.sys.write_text("/home/$file", "")?
+        }
+        let cases: Vec<(str, str)> = [("mono/packages/ui/node_modules", ""), ("loose/node_modules", "No lockfile"), ("vendored/node_modules", "No package.json"),
+            ("rust/target", ""), ("shooting/target", "No Cargo.toml"), ("plain/target", "Not marked")]
+        for c in cases {
+            let .Some(key) = project_key_for("/home", "/home/${c.0}") else { assert false; return }
+            let .Some(item) = cache_for(key) else { assert false; return }
+            let reason = project_evidence("/home", 0, item)
+            assert if c.1.is_empty() { reason.is_empty() } else { reason.contains(c.1) }
+        }
+        // A lockfile directly in home belongs to no project.
+        std.sys.write_text("/home/yarn.lock", "")?
+        let .Some(key) = project_key_for("/home", "/home/loose/node_modules") else { assert false; return }
+        let .Some(item) = cache_for(key) else { assert false; return }
+        assert project_evidence("/home", 0, item).contains("No lockfile")
+    }
+}
+
+test "open files and working directories mark a project as in use, idle shells do not" {
+    let dir = "/h/app/node_modules"
+    assert project_user("p1\ncnode\nfcwd\nn/h/app\n", dir, "/h/app") == "node"
+    assert project_user("p1\ncnode\nfcwd\nn/h/app/packages/a\n", dir, "/h/app") == "node"
+    assert project_user("p1\nczsh\nfcwd\nn/h/app\n", dir, "/h/app").is_empty()
+    assert project_user("p1\nczsh\nfcwd\nn/h/app/node_modules/x\n", dir, "/h/app") == "zsh"
+    assert project_user("p1\nceditor\nf12\nn/h/app/src/main.js\n", dir, "/h/app").is_empty()
+    assert project_user("p1\ncesbuild\nftxt\nn/h/app/node_modules/esbuild/bin\n", dir, "/h/app") == "esbuild"
+    assert project_user("p1\ncnode\nfcwd\nn/h/app2\nf3\nn/h/app/node_modules2/x\n", dir, "/h/app").is_empty()
+    // Only the visible prefix of a non-ASCII path is comparable, so match broadly.
+    assert project_user("p1\ncnode\nfcwd\nn/h/Caf\\xc3\\xa9\n", "/h/Café/target", "/h/Café") == "node"
+    let .Some(key) = project_key_for("/h", "/h/app/node_modules") else { assert false; return }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/app/node_modules")?
+        std.sys.write_text("/h/app/package.json", "")?
+        std.sys.write_text("/h/app/yarn.lock", "")?
+        assert check_project("/h", 0, key, dir, true, .None).contains("Cannot check")
+        assert check_project("/h", 0, key, dir, true, .Some("")).is_empty()
+        assert check_project("/h", 0, key, dir, true, .Some("p1\ncvite\nfcwd\nn/h/app\n")).contains("vite is using")
+        assert check_project("/h", 0, key, "/h/other", true, .Some("")).contains("Unexpected")
+        // Restoring never depends on the project's current state.
+        let id = "1798086659027470000-$key"
+        assert check_project("/h", 0, key, "/h/$VAULT/$id/payload", false, .None).is_empty()
+        assert !check_project("/h", 0, key, dir, false, .None).is_empty()
+    }
+}
+
+test "the live open-file check sees other programs but not this process" {
+    provide { std.sys.SystemProcess } {
+        let .Some(list) = open_files() else { assert false; return }
+        assert !list.contains("p${std.sys.Process.pid()}\n") && list.contains("\nfcwd\n")
+    }
+}
+
+test "node_modules round trips with its links and leaves the project alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = project_home(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let app = "$home/code/my app"
+        let .Some(key) = project_key_for(home, "$app/node_modules") else { assert false; return }
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        assert recover_command(home, dev, "clean", key, true) == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("last 24 hours")
+        assert age_tree("$app/node_modules")
+        std.sys.Stdio.CaptureControl.feed_text("stage my app/node_modules\n")
+        assert recover_command(home, dev, "clean", key, true) == 0
+        assert probe(home, dev, "code/my app/node_modules", .Dir) is .Missing
+        assert std.sys.Fs.read_text("$app/src/main.js")? == "source"
+        let list = std.sys.Fs.list_lossless("$home/$VAULT")?
+        assert list.entries.len() == 1
+        std.sys.Stdio.CaptureControl.feed_text("undo my app/node_modules\n")
+        assert recover_command(home, dev, "undo", list.entries[0].name, true) == 0
+        assert std.sys.Fs.read_text("$app/node_modules/left/lib/index.js")? == "module"
+        assert std.sys.Fs.read_link("$app/node_modules/.bin/left")? == "../left/lib/index.js"
+        assert std.sys.Fs.read_link("$app/node_modules/self")? == "../src"
+    }
+}
+
+test "internal hard links move, outside links and nested repositories block" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-project-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let target = "$home/rust/target"
+        std.sys.Fs.make_dir_all("$target/debug/deps")?
+        std.sys.write_text("$target/debug/deps/app-1", std.text.repeat("x", 5000))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$target/debug/deps/app-1"), std.path.OsPath.from_str("$target/debug/app"))?
+        assert age_tree(target)
+        let .Some(key) = project_key_for(home, target) else { assert false; return }
+        assert recover_command(home, dev, "clean", key, false) == 0
+        let fd = open_root(home, "", dev)?
+        defer std.os.DirFd.close_quiet(move fd)
+        let user = account_for(fd, dev)?
+        let tree = open_root(home, "rust/target", dev)?
+        defer std.os.DirFd.close_quiet(move tree)
+        let plan = snapshot_cache(tree, key, user)?
+        assert plan.files == 2 && plan.allocated < 10_000
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$target/debug/app"), std.path.OsPath.from_str("$home/installed"))?
+        assert recover_command(home, dev, "clean", key, false) == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("hard-linked outside")
+        std.sys.Fs.remove("$home/installed")?
+        assert recover_command(home, dev, "clean", key, false) == 0
+        std.sys.Fs.make_dir_all("$target/debug/patched/.git")?
+        assert age_tree(target)
+        assert recover_command(home, dev, "clean", key, false) == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains(".git")
+        // Other catalog entries keep the strict rule for every hard link.
+        let strict: Option<Plan> = try snapshot_cache(tree, "orphan.cache.io.vendor.App", user)
+        assert strict is .None
+    }
+}
+
+test "discovery finds projects without entering generated, hidden or media folders" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, walk.DarwinBulkSys, QuietProgress } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-project-walk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = project_home(tmp.path())?
+        for dir in ["code/my app/node_modules/dep", "Movies/clip", ".tool/ext", "Library/x"] {
+            std.sys.Fs.make_dir_all("$home/$dir/node_modules")?
+            std.sys.write_text("$home/$dir/package.json", "{}")?
+        }
+        std.sys.Fs.symlink("$home/code", "$home/alias")?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let root = open_root(home, "", dev)?
+        defer std.os.DirFd.close_quiet(move root)
+        let buffer = std.bytes.Bytes.new()
+        let found = Found {}
+        walk_projects(root, "", 0, true, Policy { dev, cutoff: 0 }, mut buffer, mut found)
+        assert found.items.len() == 1 && found.items[0].parent == "code/my app" && projects_status(found) == 0
+        // A directory handle keeps its read position, so each walk needs a new one.
+        let again = open_root(home, "", dev)?
+        defer std.os.DirFd.close_quiet(move again)
+        let wide = Found {}
+        walk_projects(again, "", 0, false, Policy { dev, cutoff: 0 }, mut buffer, mut wide)
+        assert wide.items.len() == 2
+    }
+}

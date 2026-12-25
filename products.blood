@@ -298,6 +298,7 @@ priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, stag
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if generic_key(key) { return check_generic(home, dev, ui, key, path, staging) }
     if orphan_key(key) { return check_orphan(home, dev, ui, key, path, staging) }
+    if project_key(key) { return check_project(home, dev, key, path, staging, open_files()) }
     let .Some(p) = product_key(key) else { return "" }
     if key.starts_with("app.") {
         let .Some(login) = capture("/usr/bin/id", ["-un"]) else { return "Login unavailable." }

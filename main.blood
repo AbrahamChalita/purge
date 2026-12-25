@@ -1,6 +1,6 @@
 namespace purge
 
-priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  explore [PATH] [--json]  See what fills any folder; read-only.\n  clean [KEY]              Choose a cache, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  doctor                   Inspect services and unusual app paths.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move. All moves require typed confirmation.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP,\norphan.cache.ID, orphan.logs.ID.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
+priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  explore [PATH] [--json]  See what fills any folder; read-only.\n  projects [PATH] [--json] Find rebuildable project folders to stage.\n  clean [KEY | FOLDER]     Choose a cache, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  doctor                   Inspect services and unusual app paths.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move. All moves require typed confirmation.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP,\norphan.cache.ID, orphan.logs.ID.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
 priv const MONTH_NS: i64 = 2_592_000_000_000_000
 
 priv struct Row {
@@ -168,14 +168,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     let apply = extra == .Some("--apply")
     let valid = (cmd == "scan" && (arg is .None || interactive || json)) || (cmd == "audit" && target is .Some(_)) ||
         (cmd == "orphans" && (arg is .None || json)) ||
-        (cmd == "explore" && (json || !(arg ?? "").starts_with("-"))) ||
+        ((cmd == "explore" || cmd == "projects") && (json || !(arg ?? "").starts_with("-"))) ||
         (review && review_name(arg ?? "")) || ((cmd == "doctor" || cmd == "history") && arg is .None) ||
         (cmd == "menu" && arg is .None && console()) || (cmd == "access" && (arg is .None || arg == .Some("--trash"))) ||
         (change && arg is .None) || (cmd == "remove" && arg is .Some(value) && review_name(value)) ||
+        (cmd == "clean" && (arg ?? "").contains("/")) ||
         (cmd == "clean" && !bundle_key(arg ?? "") && cache_for(arg ?? "") is .Some(_)) ||
         ((cmd == "undo" || cmd == "trash") && operation_cache(arg ?? "") is .Some(_))
     if !valid || std.sys.Env.arg(3) is .Some(_) || (extra is .Some(_) && !(review && trash) && !(change && apply) &&
-        !(cmd == "audit" && extra == .Some("--json")) && !(cmd == "explore" && !json && extra == .Some("--json"))) {
+        !(cmd == "audit" && extra == .Some("--json")) && !((cmd == "explore" || cmd == "projects") && !json && extra == .Some("--json"))) {
         std.sys.Stdio.eprintln(HELP)
         return 2
     }
@@ -203,6 +204,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     if cmd == "access" { return provide { std.os.Libc } { access_report(home, dev, arg == .Some("--trash"), ui)? } }
     if cmd == "orphans" { return orphan_status(orphans(home, dev, ui, json, false)?) }
+    if cmd == "projects" {
+        let start = if json { home.clone() } else { arg ?? home }
+        let plain = json || extra == .Some("--json")
+        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+            projects(home, dev, start, ui, plain)?
+        }
+    }
     if change || cmd == "history" {
         return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
             actions(home, dev, cmd, arg ?? "", apply, ui)?

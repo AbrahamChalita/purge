@@ -10,6 +10,7 @@ priv struct Cache {
 priv fn cache_for(key: str) -> Option<Cache> {
     if generic_key(key) { return generic_cache_for(key) }
     if orphan_key(key) { return orphan_cache(key) }
+    if project_key(key) { return project_cache(key) }
     match key {
         "go" => .Some(Cache { key: "go", parent: "Library/Caches", leaf: "go-build" }),
         "npm" => .Some(Cache { key: "npm", parent: ".npm", leaf: "_cacache" }),
@@ -55,6 +56,11 @@ priv fn move_once(src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, ex
 priv struct Account { uid: u32, dev: u64, home: u64 }
 
 priv fn check_node(st: std.sys.CStat, user: Account, kind: std.sys.FileKind) fails { Refusal } {
+    check_entry(st, user, kind, false)?
+}
+
+// shared defers the hard link check to the end of the tree.
+priv fn check_entry(st: std.sys.CStat, user: Account, kind: std.sys.FileKind, shared: bool) fails { Refusal } {
     let m = std.sys.stat_meta(st)
     if std.sys.stat_uid(st) != user.uid {
         fail Refusal.Blocked("An entry belongs to another account. Use Finder or the vendor uninstaller for admin-owned apps. Do not use sudo.")
@@ -65,7 +71,7 @@ priv fn check_node(st: std.sys.CStat, user: Account, kind: std.sys.FileKind) fai
     if (m.mode & 0o022) != 0 || (m.mode & 0o6000) != 0 {
         fail Refusal.Blocked("Group/world writable or privileged entry.")
     }
-    if kind == .File && std.sys.stat_nlink(st) != 1 { fail Refusal.Blocked("Hard-linked file.") }
+    if kind == .File && !shared && std.sys.stat_nlink(st) != 1 { fail Refusal.Blocked("Hard-linked file.") }
 }
 
 priv fn account_for(dir: std.os.DirFd, dev: u64) -> Account needs { std.os.Libc, MoveSys } fails { std.os.Errno, Refusal } {
@@ -98,6 +104,17 @@ priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.
             fail Refusal.Blocked("Unexpected /Applications permissions. Use Finder or the vendor uninstaller.")
         }
         return move apps
+    }
+    if project_key(cache.key) {
+        let parts = cache.parent.split("/")
+        let dir = child_dir(home, parts[0], user, false)?
+        errdefer std.os.DirFd.close_quiet(move dir)
+        for i in 1..parts.len() {
+            let next = child_dir(dir, parts[i], user, false)?
+            std.os.DirFd.close_quiet(move dir)
+            dir = move next
+        }
+        return move dir
     }
     if cache.parent == "Applications" { return child_dir(home, "Applications", user, false)? }
     if cache.parent == ".npm" { return child_dir(home, ".npm", user, false)? }
@@ -153,6 +170,8 @@ priv fn names_in(dir: std.os.DirFd, mut buffer: std.bytes.Bytes) -> Vec<str>
 
 priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
     if orphan_key(key) { return orphan_entry(name, folder) }
+    // A repository inside generated files can hold work that exists nowhere else.
+    if project_key(key) { return std.text.ascii_lower_str(name) != ".git" }
     if key == "bun" { return depth == 0 && !folder && bun_output(name) }
     if key == "pnpm" { return registry_entry(name, depth, folder) }
     if key == "node-gyp" { return header_entry(name, depth, folder) }
@@ -195,6 +214,8 @@ priv struct TreeCheck {
     files: u64 = 0,
     allocated: u64 = 0,
     newest: i64 = 0,
+    // Hard-linked inodes: links on disk, then links seen inside this tree.
+    links: Map<u64, (u64, u64)> = Map.new(),
     hash: std.hash.Blake3 = std.hash.Blake3.new(),
     buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
@@ -229,9 +250,23 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
             tree.hash.update("link:$depth:${name.len()}:$name:${m.inode}:${m.changed.ns}:$link;")
             continue
         }
-        check_node(st, user, if folder { .Dir } else { .File })?
+        // Package managers link commands and workspaces. The links move with the
+        // folder and are never followed, so their targets are not checked.
+        if project_key(key) && m.kind == .Symlink && m.dev == user.dev && std.sys.stat_uid(st) == user.uid &&
+            std.sys.stat_nlink(st) == 1 {
+            if !cache_entry(key, section, name, depth, false) { fail Refusal.Blocked("Contains a linked repository. Kept in place.") }
+            let buf: [u8; 1024] = [0u8; 1024]
+            let n = std.os.readlinkat(dir, name, mut buf)?
+            if n >= 1024 { fail Refusal.Blocked("Oversized link.") }
+            let target = ""
+            std.enc.push_hex(mut target, buf[0..n], n)
+            tree.hash.update("link:$depth:${name.len()}:$name:${m.inode}:${m.changed.ns}:$target;")
+            continue
+        }
+        let shared = project_key(key) && !folder
+        check_entry(st, user, if folder { .Dir } else { .File }, shared)?
         if !cache_entry(key, section, name, depth, folder) || (executable && (m.mode & 0o100) == 0) {
-            fail Refusal.Blocked("Unrecognized or protected $key entry: $name. Kept in place.")
+            fail Refusal.Blocked("Unrecognized or protected ${key_label(key)} entry: $name. Kept in place.")
         }
         tree.hash.update("$depth:${name.len()}:$name:${m.inode}:${m.mode}:${m.len}:${m.modified.ns}:${m.changed.ns};")
         if m.modified.ns > tree.newest { tree.newest = m.modified.ns }
@@ -244,8 +279,14 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
         } else {
             let blocks = std.sys.stat_blocks(st)
             if blocks < 0 || blocks.to_u64() > (std.u64.MAX - tree.allocated) / 512 { fail Refusal.Blocked("Invalid disk usage.") }
-            tree.allocated += blocks.to_u64() * 512
             tree.files += 1
+            let links = std.sys.stat_nlink(st)
+            if links > 1 {
+                let before = tree.links.lookup(m.inode) ?? (links, 0u64)
+                tree.links.insert(m.inode, (links, before.1 + 1))
+                if before.1 > 0 { continue }
+            }
+            tree.allocated += blocks.to_u64() * 512
         }
     }
     if std.sys.stat_meta(dir.borrow().fstat()?) != start { fail Refusal.Blocked("Directory changed during review.") }
@@ -270,6 +311,11 @@ priv fn snapshot_cache(dir: std.os.DirFd, key: str, user: Account) -> Plan
     tree.hash.update("$key:${user.uid}:${user.dev}:${user.home}:${m.inode}:${m.mode}:${m.modified.ns};")
     fingerprint(dir, user, key, "", 0, mut tree)?
     if tree.files == 0 { fail Refusal.Blocked("Directory is empty.") }
+    // A link outside the tree would let another program change the payload.
+    for inode in tree.links.keys_view() {
+        let seen = tree.links.lookup(inode) ?? (1u64, 0u64)
+        if seen.0 != seen.1 { fail Refusal.Blocked("A file is hard-linked outside this folder. Kept in place.") }
+    }
     if std.sys.stat_meta(dir.borrow().fstat()?) != m { fail Refusal.Blocked("Cache changed during review.") }
     let digest = ""
     std.enc.push_hex(mut digest, tree.hash.finish(), 32)

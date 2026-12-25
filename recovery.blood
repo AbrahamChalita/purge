@@ -298,7 +298,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     if operation_cache(id) is .None { fail Refusal.Blocked("Invalid operation time.") }
     let label = original("~", cache)
     let leaf = payload(cache.key)
-    std.sys.Stdio.write_out("\n  ◆ Purge  /  Stage ${cache.key}\n\n  Inspecting $label…\n")?
+    std.sys.Stdio.write_out("\n  ◆ Purge  /  Stage ${key_label(cache.key)}\n\n  Inspecting $label…\n")?
     writable(parent, cache.parent)?
     if node_at(home, VAULT)? is .None { writable(home, "your home directory")? }
     else {
@@ -310,7 +310,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     defer std.os.DirFd.close_quiet(move source)
     let plan = snapshot_cache(source, cache.key, user)?
     let age = std.sys.Clock.wall().ns - plan.newest
-    if orphan_key(cache.key) && age < DAY_NS {
+    if (orphan_key(cache.key) || project_key(cache.key)) && age < DAY_NS {
         fail Refusal.Blocked("Something changed this folder in the last 24 hours. It may still be in use.")
     }
     let parent_ino = std.sys.stat_ino(parent.borrow().fstat()?)
@@ -318,6 +318,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     let block = Tools.authorize(cache.key, original(path, cache), true)
     if !block.is_empty() { fail Refusal.Blocked(block) }
     let warning = if bundle_key(cache.key) { "Moves only the signed app. Keep personal data, settings and services. Prefer a vendor uninstaller if available." }
+        else if project_key(cache.key) { project_note(cache.key) }
         else if orphan_key(cache.key) { "Last change: ${if age / DAY_NS == 1 { "1 day" } else { "${age / DAY_NS} days" }} ago. Moves only this folder. Profiles, settings and other data stay in place." }
         else if cache.parent == "Library/Logs" || cache.key == "npm.logs" { "Moves the entire log folder. Keep any logs needed for troubleshooting." }
         else { "Moves the entire cache. Builds may take longer or need downloads." }
@@ -328,7 +329,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
         std.sys.Stdio.write_out("  Verified ${identity.id} · Developer ID team ${identity.team}\n")?
     }
     if apply { require_idle(cache.key)? }
-    if !confirm("stage ${cache.key}", apply)? { return }
+    if !confirm("stage ${key_label(cache.key)}", apply)? { return }
     require_idle(cache.key)?
     let current = cache_parent(home, cache, user)?
     defer std.os.DirFd.close_quiet(move current)
@@ -387,7 +388,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     if !block.is_empty() { fail Refusal.Blocked(block) }
     std.sys.Stdio.write_out("  ${plan.files} files · ${size(plan.allocated)} allocated\n")?
     if !undo { std.sys.Stdio.write_out("  Emptying Trash, including automatic emptying, ends recovery.\n")? }
-    if !confirm(if picked { "$action ${cache.key}" } else { "$action $id" }, apply)? { return }
+    if !confirm(if picked || project_key(cache.key) { "$action ${key_label(cache.key)}" } else { "$action $id" }, apply)? { return }
     verify_location(home, VAULT, base, user)?
     verify_location(base, id, op, user)?
     if staged { verify_location(base, id, src, user)? } else { verify_location(home, ".Trash", src, user)? }

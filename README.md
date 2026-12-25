@@ -18,7 +18,7 @@ Start with a read-only command such as `./purge-mac scan` or `./purge-mac orphan
 
 ## Start here
 
-Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically) **11** to [explore any folder](#explore-any-folder) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
+Run **`./purge-mac`** in a terminal. Choose a number to analyze storage, clean up, remove a verified app, check leftovers, inspect services, view history, undo, send an item to Trash or check permissions. Use **10** to [find possible leftovers](#find-possible-leftovers-automatically), **11** to [explore any folder](#explore-any-folder), **12** to [clean project folders](#clean-rebuildable-project-folders) or **4** to check one application. Press `q` to return from the storage browser or quit the main menu. Redirected output or a dumb terminal shows help by default.
 
 Shortcuts: `./purge-mac clean`, `remove`, `undo` and `trash` each open a numbered picker. No need to copy an operation ID. Check the displayed paths and type the confirmation phrase to move one item. With an explicit target, such as `./purge-mac remove bruno` or `./purge-mac remove "App Name"`, the command previews only unless you add `--apply`. There is no unattended write mode.
 
@@ -60,7 +60,7 @@ Replace `ID` with the complete ID from history. To send a staged cache to Trash 
 | `pnpm` | `~/Library/Caches/pnpm/v11` | Public npm registry metadata only; package store and sibling lockfile stay put |
 | `node-gyp` | `~/Library/Caches/node-gyp` | Versioned Node headers; future builds may need a download |
 
-Each move takes the entire named directory. Unrecognized layouts, partial reads, links, other owners or volumes, group/world-writable entries and busy tools block the move. Keep logs you may need for diagnostics. Other Xcode files, Homebrew, Yarn, uv, npx, Playwright, Puppeteer, projects and services remain read-only. Stop build processes and editors that may start them. Process checks may also block unrelated Node or Python sessions.
+Each move takes the entire named directory. Unrecognized layouts, partial reads, links, other owners or volumes, group/world-writable entries and busy tools block the move. Keep logs you may need for diagnostics. Other Xcode files, Homebrew, Yarn, uv, npx, Playwright, Puppeteer and services remain read-only. Stop build processes and editors that may start them. Process checks may also block unrelated Node or Python sessions.
 
 ### Recovery and limitations
 
@@ -68,6 +68,31 @@ Each move takes the entire named directory. Unrecognized layouts, partial reads,
 - Purge pins directories without following links, rechecks the tree after confirmation, and uses macOS `renameatx_np` with exclusive, no-follow and beneath flags. It verifies the moved directory and rescans after the move. macOS offers no atomic compare-inode-and-rename here. Concurrent changes can still race checks; the process check is a snapshot.
 - `history` shows the last recorded state. After an interruption or verification error inspect both displayed paths and run `undo ID` without `--apply`. The payload may already have moved. An incomplete receipt, changed payload or occupied destination blocks automated recovery. Keep both copies if a tool regenerated the cache. Do not delete the journal directory: it can hold your staged files.
 - macOS can restrict `~/.Trash`. If access fails, the command stops. Check `history` and the printed paths; avoid retrying with elevated privileges. Move commands exit `0` for a successful preview or operation, `1` on refusal or failure and `2` for invalid usage.
+
+## Clean rebuildable project folders
+
+```sh
+./purge-mac projects                              # Find them in your home folder
+./purge-mac projects ~/code --json
+./purge-mac clean ~/code/app/node_modules         # Preview only
+./purge-mac clean ~/code/app/node_modules --apply # Then type: stage app/node_modules
+```
+
+`projects`, or menu **12**, lists folders that your tools can create again, largest first, with the days since the folder, its manifest or the Git index last changed. `history`, `undo` and `trash` work as they do for caches. As with caches, staging frees no space.
+
+| Folder | Required beside it |
+| --- | --- |
+| `node_modules` | `package.json`, plus a lockfile there or in a parent folder below home |
+| `target` | `Cargo.toml`, and Cargo's own `CACHEDIR.TAG` inside |
+| `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` | `package.json` |
+
+- Purge refuses if a program has a file open in the folder or is running from the project, if the folder's contents changed in the last 24 hours, or if it contains a Git repository. An idle shell in the project does not count. The check covers your own processes at one moment, so stop dev servers and editors first.
+- It cannot tell whether you edited files inside `node_modules` by hand. Reinstalling can need network access or private registry credentials. `target` also holds the programs you built.
+- Links move with the folder and are never followed. A file hard-linked to somewhere outside the folder blocks the move, which can include pnpm installs that link to a shared store.
+- Undo before you move, rename or delete the project: files return only to their original path.
+- Python environments, `dist`, `build` and `vendor` are not offered, because they can hold work that nothing regenerates. Projects in `Library`, hidden folders or paths over 156 bytes are not supported. A whole-home scan also skips Applications, Movies, Music, Pictures and Public.
+
+Exit codes for `projects`: `0` complete, `1` partial or a refused move, `2` invalid path.
 
 ## Explore any folder
 

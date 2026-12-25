@@ -91,10 +91,14 @@ priv fn path_state(path: str, expected: std.sys.FileKind) -> Presence needs { st
 // Fixed system tools only, invoked directly without a shell. Never display
 // raw stderr, environment variables, process arguments or plist contents.
 priv fn capture(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    capture_max(program, args, 2_097_152)
+}
+
+priv fn capture_max(program: str, args: Vec<str>, limit: u64) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for arg in args { std.sys.arg(mut cmd, arg) }
     cmd.timeout_ns = 3_000_000_000
-    let result = try { std.sys.run_bytes(cmd, 2_097_152)? } catch { std.sys.IoError { .. } => return .None }
+    let result = try { std.sys.run_bytes(cmd, limit)? } catch { std.sys.IoError { .. } => return .None }
     if result.timed_out || result.truncated || !(result.status is .Code(0)) { return .None }
     let text = try { std.text.from_utf8(result.stdout)? } catch { std.Malformed { .. } => return .None }
     .Some(move text)
