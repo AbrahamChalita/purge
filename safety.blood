@@ -10,6 +10,7 @@ priv struct Cache {
 priv fn cache_for(key: str) -> Option<Cache> {
     if generic_key(key) { return generic_cache_for(key) }
     if svc_key(key) { return svc_cache(key) }
+    if sys_key(key) { return sys_cache(key) }
     if orphan_key(key) { return orphan_cache(key) }
     if project_key(key) { return project_cache(key) }
     if item_key(key) { return item_cache(key) }
@@ -63,7 +64,7 @@ priv struct Account { uid: u32, dev: u64, home: u64 }
 // Apps from the App Store and from installer packages belong to root. Everything
 // inside such a bundle must then belong to root too. Nothing else may.
 priv fn holder(st: std.sys.CStat, user: Account, key: str) -> Account {
-    if std.sys.stat_uid(st) == 0 && (key.starts_with("app.") || key.starts_with(GENERIC_GLOBAL) || svc_admin(key)) {
+    if std.sys.stat_uid(st) == 0 && (key.starts_with("app.") || key.starts_with(GENERIC_GLOBAL) || svc_admin(key) || sys_key(key)) {
         Account { uid: 0, dev: user.dev, home: user.home }
     } else { user }
 }
@@ -130,7 +131,7 @@ priv fn check_root(st: std.sys.CStat, user: Account, key: str) fails { Refusal }
 
 priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.DirFd
     needs { std.os.Libc } fails { std.os.Errno, Refusal } {
-    if svc_admin(cache.key) {
+    if svc_admin(cache.key) || sys_key(cache.key) {
         let sub = cache.parent[1..cache.parent.len()].clone()
         let dir = open_root("/", sub, user.dev)?
         errdefer std.os.DirFd.close_quiet(move dir)
@@ -224,6 +225,7 @@ priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool)
     if item_key(key) { return true }
     if web_key(key) { return web_entry(key, section, name, depth, folder) }
     if desk_key(key) { return desk_entry(key, section, name, depth, folder) }
+    if sys_key(key) { return sys_entry(key, section, name, depth, folder) }
     if dev_index(key) is .Some(_) { return dev_entry(key, section, name, depth, folder) }
     // A repository inside generated files can hold work that exists nowhere else.
     if project_key(key) { return std.text.ascii_lower_str(name) != ".git" }

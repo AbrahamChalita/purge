@@ -84,7 +84,10 @@ test "installers are found, staged and restored" {
 
 priv layer FakeTuner(works: bool): Tuner {
     fn admin_ready() -> str { if works { "" } else { "Not allowed." } }
-    fn flush_names() -> bool { works && on.load(.Relaxed) }
+    fn run_admin_task(key: str) -> bool {
+        if key == "dns" { return works && on.load(.Relaxed) }
+        works && upkeep_admin_job(key) is .Some(_)
+    }
     let on: Atomic<bool> = Atomic.new(false)
     fn run(program: str, args: Vec<str>) -> bool {
         if works && program == "/usr/bin/defaults" { on.store(args[0] == "write", .Relaxed) }
@@ -95,15 +98,20 @@ priv layer FakeTuner(works: bool): Tuner {
 
 test "upkeep tasks run only fixed tools after confirmation" {
     for quiet in [true, false] {
-        for task in upkeep(quiet) {
+        let tasks = upkeep(quiet)
+        assert tasks.len() == 15
+        for task in tasks {
             assert upkeep_key(task.key)
             for step in task.steps {
-                assert step.0 == "/usr/bin/defaults" || step.0 == "/usr/bin/qlmanage" || step.0 == "/usr/bin/dscacheutil" || step.0 == LSREGISTER
-                for arg in step.1 { assert arg != "-delete" && arg != "-seed" && !arg.contains("/") }
+                assert step.0 == "/usr/bin/defaults" || step.0 == "/usr/bin/qlmanage" ||
+                    step.0 == "/usr/bin/dscacheutil" || step.0 == LSREGISTER ||
+                    step.0 == "/usr/bin/atsutil" || step.0 == "/usr/bin/killall" ||
+                    step.0 == "/usr/bin/xcrun" || step.0 == "/opt/homebrew/bin/docker"
+                for arg in step.1 { assert arg != "-delete" && arg != "-seed" && arg != "--volumes" && !arg.contains("/") }
             }
         }
     }
-    provide { FakeTuner(true), std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, FakeTuner(true), std.sys.Stdio.Capture } {
         // A preview and a wrong answer change nothing.
         assert run_upkeep(upkeep(false)[2], false, false)? == 0 && !Tuner.quiet_finder()
         std.sys.Stdio.CaptureControl.set_tty(true)
@@ -116,10 +124,13 @@ test "upkeep tasks run only fixed tools after confirmation" {
         // The fake flush fails while the setting is off, like a cancelled password.
         std.sys.Stdio.CaptureControl.feed_text("run dns\n")
         assert run_upkeep(upkeep(false)[3], false, true)? == 1 && run_upkeep(upkeep(false)[3], false, false)? == 0
+        // Confirm one of the new admin tasks succeeds when allowed.
+        std.sys.Stdio.CaptureControl.feed_text("run audio\n")
+        assert run_upkeep(upkeep(false)[8], false, true)? == 0
     }
-    provide { FakeTuner(false), std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, FakeTuner(false), std.sys.Stdio.Capture } {
         std.sys.Stdio.CaptureControl.set_tty(true)
-        for i in 0u64..4 {
+        for i in 0u64..15 {
             std.sys.Stdio.CaptureControl.feed_text("run ${upkeep(false)[i].key}\n")
             assert run_upkeep(upkeep(false)[i], false, true)? == 1
         }

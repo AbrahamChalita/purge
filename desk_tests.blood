@@ -66,7 +66,7 @@ test "app cache discovery skips unknown layouts and restores what it moves" {
         for g in groups { assert g.reason.is_empty(); for key in g.keys { keys.push(key.clone()) } }
         keys.sort()
         assert keys == [desk_id(1, "org.test.Plain"), desk_id(0, "Fix/Cache"), desk_id(2, "Fix")]
-        let _ = std.json.Value.parse(desk_json(groups, []))?
+        let _ = std.json.Value.parse(desk_json(groups, [], []))?
         std.sys.Stdio.CaptureControl.set_tty(true)
         std.sys.Stdio.CaptureControl.feed_text("stage 3 items\n")
         assert recover_batch(home, dev, "clean", keys)? == 0

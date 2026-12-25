@@ -88,7 +88,7 @@ priv fn history(home: std.os.DirFd, user: Account) -> str needs { std.os.Libc } 
 }
 
 priv fn busy(key: str, processes: str) -> bool {
-    if svc_key(key) { return false }
+    if svc_key(key) || sys_key(key) { return false }
     let owner = if orphan_cache(key) is .Some(item) { std.text.ascii_lower_str(item.leaf) } else { "" }
     for line in processes.lines() {
         if !owner.is_empty() && std.text.ascii_lower_str(line).contains(owner) { return true }
@@ -359,7 +359,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     let leaf = payload(cache.key)
     say(gate, "\n  ◆ Purge  /  Stage ${key_label(cache.key)}\n\n  Inspecting $label…\n")?
     check_protected(home, path, original(path, cache))?
-    if !svc_admin(cache.key) { writable(parent, cache.parent)? }
+    if !svc_admin(cache.key) && !sys_key(cache.key) { writable(parent, cache.parent)? }
     if node_at(home, VAULT)? is .None { writable(home, "your home directory")? }
     else {
         let vault = child_dir(home, VAULT, user, true)?
@@ -379,6 +379,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     if !block.is_empty() { fail Refusal.Blocked(block) }
     let warning = if bundle_key(cache.key) { "Moves only the signed app. Keep personal data, settings and services. Prefer a vendor uninstaller if available." }
         else if svc_key(cache.key) { svc_note(cache.key) }
+        else if sys_key(cache.key) { sys_note(cache.key) }
         else if project_key(cache.key) { project_note(cache.key) }
         else if item_key(cache.key) { item_note(cache.key) }
         else if desk_key(cache.key) { desk_note(cache.key) }
@@ -452,7 +453,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     let dest = if undo { cache.leaf.clone() } else { trash_name.clone() }
     say(gate, "\n  ◆ Purge  /  $action $id\n\n  $from\n  → $to\n")?
     writable(src, from)?
-    if !(undo && svc_admin(cache.key)) { writable(dst, to)? }
+    if !(undo && (svc_admin(cache.key) || sys_key(cache.key))) { writable(dst, to)? }
     writable(op, "the recovery journal")?
     if node_at(dst, dest)? is .Some(_) { fail Refusal.Blocked("Destination occupied. Nothing will be replaced.") }
     let source = open_item(src, name, cache.key, user)?

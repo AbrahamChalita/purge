@@ -329,6 +329,7 @@ priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, stag
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if generic_key(key) { return check_generic(home, dev, ui, key, path, staging) }
     if svc_key(key) { return check_service(home, key, path, staging) }
+    if sys_key(key) { return check_sys(home, key, path, staging) }
     if orphan_key(key) { return check_orphan(home, dev, ui, key, path, staging) }
     if project_key(key) { return check_project(home, dev, key, path, staging, open_files()) }
     if item_key(key) { return check_item(key, path, staging, open_files()) }

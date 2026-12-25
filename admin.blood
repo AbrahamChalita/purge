@@ -4,13 +4,19 @@ namespace purge
 // directly, without a shell. It asks for the password itself on the terminal,
 // and -k makes it ask every time and remember nothing.
 priv enum AdminJob {
-    // Rename one verified app or root-owned launch plist between its origin and recovery folders.
+    // Rename one verified app, launch plist, or system cache/log between its origin and recovery folders.
     Move { from: str, to: str },
     // Tell the macOS name service to drop its cache.
     FlushNames,
     // Unload or reload a validated system launch agent or daemon.
     Bootout { domain: str, path: str },
     Bootstrap { domain: str, path: str },
+    // Fixed upkeep actions with zero user-supplied arguments.
+    ClearFonts,
+    RestartAudio,
+    RestartBluetooth,
+    ReindexSpotlight,
+    ThinSnapshots,
 }
 
 priv const ADMIN_NOTE: str = "sudo asks for your password. Purge never sees or stores it."
@@ -31,6 +37,11 @@ priv fn admin_command(job: AdminJob) -> Option<Vec<str>> {
             if !svc_domain_ok(domain, path) { return .None }
             .Some(["/bin/launchctl", "bootstrap", domain.clone(), path.clone()])
         },
+        .ClearFonts => .Some(["/usr/bin/atsutil", "databases", "-remove"]),
+        .RestartAudio => .Some(["/usr/bin/killall", "coreaudiod"]),
+        .RestartBluetooth => .Some(["/usr/bin/killall", "bluetoothd"]),
+        .ReindexSpotlight => .Some(["/usr/bin/mdutil", "-E", "/"]),
+        .ThinSnapshots => .Some(["/usr/bin/tmutil", "thinlocalsnapshots", "/", "10000000000", "4"]),
     }
 }
 
@@ -48,8 +59,18 @@ priv fn admin_plist(path: str) -> bool {
     false
 }
 
+priv fn admin_sys_cache(path: str) -> bool {
+    for prefix in ["/Library/Caches/", "/Library/Logs/"] {
+        if !path.starts_with(prefix) { continue }
+        let leaf = path[prefix.len()..path.len()]
+        if leaf.is_empty() || leaf.contains("/") { return false }
+        return sys_name(leaf)
+    }
+    false
+}
+
 priv fn admin_shelf_kind(path: str) -> u8 {
-    // 0 = invalid, 1 = /Applications bundle shelf, 2 = /Library/LaunchAgents|Daemons plist shelf
+    // 0 = invalid, 1 = /Applications bundle, 2 = system launch plist, 3 = system cache/log
     let parts = path.split("/")
     let n = parts.len()
     if n < 4 { return 0 }
@@ -59,7 +80,10 @@ priv fn admin_shelf_kind(path: str) -> u8 {
         return 0
     }
     if leaf == "payload" && n > 4 && parts[n - 3] == VAULT {
-        if operation_cache(parts[n - 2]) is .Some(item) && svc_admin(item.key) { return 2 }
+        if operation_cache(parts[n - 2]) is .Some(item) {
+            if svc_admin(item.key) { return 2 }
+            if sys_key(item.key) { return 3 }
+        }
         return 0
     }
     if parts[n - 2] == ".Trash" && leaf.starts_with("Purge-") {
@@ -69,7 +93,10 @@ priv fn admin_shelf_kind(path: str) -> u8 {
             return 0
         }
         let id = leaf["Purge-".len()..leaf.len()].clone()
-        if operation_cache(id) is .Some(item) && svc_admin(item.key) { return 2 }
+        if operation_cache(id) is .Some(item) {
+            if svc_admin(item.key) { return 2 }
+            if sys_key(item.key) { return 3 }
+        }
     }
     0
 }
@@ -79,10 +106,13 @@ priv fn admin_route(from: str, to: str) -> bool {
     let ta = admin_app(to)
     let fp = admin_plist(from)
     let tp = admin_plist(to)
+    let fc = admin_sys_cache(from)
+    let tc = admin_sys_cache(to)
     let fs = admin_shelf_kind(from)
     let ts = admin_shelf_kind(to)
     (fa && ts == 1) || (fs == 1 && ta) || (fs == 1 && ts == 1 && from != to) ||
-        (fp && ts == 2) || (fs == 2 && tp) || (fs == 2 && ts == 2 && from != to)
+        (fp && ts == 2) || (fs == 2 && tp) || (fs == 2 && ts == 2 && from != to) ||
+        (fc && ts == 3) || (fs == 3 && tc) || (fs == 3 && ts == 3 && from != to)
 }
 
 priv fn run_admin(job: AdminJob) -> bool needs { std.sys.Process } {

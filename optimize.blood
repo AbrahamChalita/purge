@@ -16,14 +16,39 @@ priv const STORES: str = "com.apple.desktopservices"
 priv const STORE_KEYS: [str; 2] = ["DSDontWriteNetworkStores", "DSDontWriteUSBStores"]
 priv const RESTART_DAYS: u64 = 14
 
-priv fn upkeep_key(name: str) -> bool { name == "thumbnails" || name == "openwith" || name == "dsstore" || name == "dns" }
+priv fn upkeep_key(name: str) -> bool {
+    for key in ["thumbnails", "openwith", "dsstore", "dns", "fonts", "dock", "finder",
+                "menubar", "audio", "bluetooth", "prefs", "spotlight", "simulators", "docker", "snapshots"] {
+        if name == key { return true }
+    }
+    false
+}
+
+priv fn upkeep_admin_job(key: str) -> Option<AdminJob> {
+    match key {
+        "dns" => .Some(.FlushNames),
+        "fonts" => .Some(.ClearFonts),
+        "audio" => .Some(.RestartAudio),
+        "bluetooth" => .Some(.RestartBluetooth),
+        "spotlight" => .Some(.ReindexSpotlight),
+        "snapshots" => .Some(.ThinSnapshots),
+        _ => .None,
+    }
+}
+
+priv fn docker_binary() -> Option<str> needs { std.sys.Fs } {
+    for path in ["/opt/homebrew/bin/docker", "/usr/local/bin/docker"] {
+        if path_state(path, .File) is .Present { return .Some(path.clone()) }
+    }
+    .None
+}
 
 priv shareable service Tuner {
     fn run(program: str, args: Vec<str>) -> bool
     // Whether Finder is told not to leave .DS_Store files on other drives.
     fn quiet_finder() -> bool
     fn admin_ready() -> str
-    fn flush_names() -> bool
+    fn run_admin_task(key: str) -> bool
 }
 
 priv layer LiveTuner(admin: bool): Tuner needs { std.sys.Process } {
@@ -41,7 +66,10 @@ priv layer LiveTuner(admin: bool): Tuner needs { std.sys.Process } {
         true
     }
     fn admin_ready() -> str { admin_block(admin) }
-    fn flush_names() -> bool { run_admin(.FlushNames) }
+    fn run_admin_task(key: str) -> bool {
+        let .Some(job) = upkeep_admin_job(key) else { return false }
+        run_admin(job)
+    }
 }
 
 priv fn upkeep(quiet: bool) -> Vec<Upkeep> {
@@ -60,6 +88,28 @@ priv fn upkeep(quiet: bool) -> Vec<Upkeep> {
             steps: move steps },
         Upkeep { key: "dns", name: "Flush the DNS cache", detail: "Fixes sites that moved but still open at the old address. macOS looks names up again.",
             steps: [("/usr/bin/dscacheutil", ["-flushcache"])], admin: true },
+        Upkeep { key: "fonts", name: "Reset font caches", detail: "Clears corrupted font databases and restarts the font server. Apps rebuild them on launch.",
+            steps: [("/usr/bin/atsutil", ["server", "-shutdown"]), ("/usr/bin/atsutil", ["server", "-ping"])], admin: true },
+        Upkeep { key: "dock", name: "Restart the Dock", detail: "Fixes a frozen or misbehaving Dock and clears its icon cache.",
+            steps: [("/usr/bin/killall", ["Dock"])] },
+        Upkeep { key: "finder", name: "Restart Finder", detail: "Fixes stuck Finder windows or stale desktop previews.",
+            steps: [("/usr/bin/killall", ["Finder"])] },
+        Upkeep { key: "menubar", name: "Restart Menu Bar and Control Center", detail: "Fixes unresponsive menu bar extras and status icons.",
+            steps: [("/usr/bin/killall", ["SystemUIServer"]), ("/usr/bin/killall", ["ControlCenter"])] },
+        Upkeep { key: "audio", name: "Restart Core Audio", detail: "Fixes missing sound or glitchy audio devices without a reboot.",
+            steps: [], admin: true },
+        Upkeep { key: "bluetooth", name: "Restart Bluetooth", detail: "Resets the Bluetooth daemon when headphones or peripherals drop.",
+            steps: [], admin: true },
+        Upkeep { key: "prefs", name: "Refresh preferences daemon", detail: "Reloads cfprefsd so macOS picks up stale cached defaults.",
+            steps: [("/usr/bin/killall", ["cfprefsd"])] },
+        Upkeep { key: "spotlight", name: "Rebuild Spotlight index", detail: "Erases and restarts the Spotlight index for the startup volume. Reindexing runs in the background.",
+            steps: [], admin: true },
+        Upkeep { key: "simulators", name: "Delete unavailable Xcode simulators", detail: "Removes simulator devices for runtimes that are no longer installed.",
+            steps: [("/usr/bin/xcrun", ["simctl", "delete", "unavailable"])] },
+        Upkeep { key: "docker", name: "Prune unused Docker build cache and images", detail: "Runs builder prune and image prune only. Docker volumes are never touched.",
+            steps: [("/opt/homebrew/bin/docker", ["builder", "prune", "-f"]), ("/opt/homebrew/bin/docker", ["image", "prune", "-f"])] },
+        Upkeep { key: "snapshots", name: "Thin local Time Machine snapshots", detail: "Asks macOS to purge up to 10 GB of reclaimable local APFS snapshots.",
+            steps: [], admin: true },
     ]
 }
 
@@ -157,8 +207,31 @@ priv fn health(home: str) -> Vec<Check> needs { std.sys.Fs, std.sys.Process, std
     })
     list.push(match missing_agents(home) {
         .Some(gone) => if gone.is_empty() { Check { name: "Services", grade: .Good, text: "Every launch job has its program." } }
-            else { Check { name: "Services", grade: .Note, text: "Program missing: ${listed(gone)}. Review with purge-mac doctor." } },
+            else { Check { name: "Services", grade: .Note, text: "Program missing: ${listed(gone)}. Review with purge-mac services or doctor." } },
         .None => Check { name: "Services", grade: .Unknown, text: "Some could not be read. Try purge-mac doctor." },
+    })
+    list.push(match capture("/usr/bin/tmutil", ["latestbackup"]) {
+        .Some(text) => {
+            let trimmed = text.trim()
+            if trimmed.is_empty() || trimmed.contains("Unable to locate") {
+                Check { name: "Backup", grade: .Note, text: "No Time Machine backup found on this Mac." }
+            } else {
+                Check { name: "Backup", grade: .Good, text: "Latest backup: ${safe_label(tail_after(trimmed, "/"))}." }
+            }
+        },
+        .None => Check { name: "Backup", grade: .Note, text: "No Time Machine backup found or disk disconnected." },
+    })
+    let sys_count: u64 = 0
+    let sys_listing = Review { id: "" }
+    for dir in ["/Library/Caches", "/Library/Logs"] {
+        for name in entries(dir, mut sys_listing) {
+            if sys_name(name) { sys_count += 1 }
+        }
+    }
+    list.push(if sys_count == 0 {
+        Check { name: "System caches", grade: .Good, text: "No third-party folders found in /Library/Caches or /Library/Logs." }
+    } else {
+        Check { name: "System caches", grade: .Note, text: "$sys_count third-party folders in /Library/Caches and /Library/Logs. Inspect with purge-mac caches." }
     })
     move list
 }
@@ -174,16 +247,39 @@ priv fn health_json(list: Vec<Check>, tasks: Vec<Upkeep>) -> str {
     "{\"read_only\":true,\"checks\":[$checks],\"tasks\":[$keys]}\n"
 }
 
-priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool) -> u8 needs { Tuner, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool) -> u8 needs { Tuner, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("\n  ${task.name}\n  ${task.detail}\n\n")?
-    if task.admin { std.sys.Stdio.write_out("    sudo killall -HUP mDNSResponder\n")? }
+    if task.admin {
+        if upkeep_admin_job(task.key) is .Some(job) && admin_command(job) is .Some(args) {
+            let shown = args[0].split("/")
+            std.sys.Stdio.write_out("    sudo ${shown[shown.len() - 1]}")?
+            for i in 1..args.len() { std.sys.Stdio.write_out(" ${args[i]}")? }
+            std.sys.Stdio.write_out("\n")?
+        }
+    }
+    let resolved_docker: Option<str> = if task.key == "docker" { docker_binary() } else { .None }
     for step in task.steps {
-        let shown = step.0.split("/")
+        let bin = if task.key == "docker" { resolved_docker ?? step.0 } else { step.0 }
+        let shown = bin.split("/")
         std.sys.Stdio.write_out("    ${shown[shown.len() - 1]}")?
         for arg in step.1 { std.sys.Stdio.write_out(" $arg")? }
         std.sys.Stdio.write_out("\n")?
     }
     std.sys.Stdio.write_out("\n")?
+    if task.key == "simulators" && !(path_state("/usr/bin/xcrun", .File) is .Present) {
+        std.sys.Stdio.eprintln("  Stopped: Xcode command-line tools (/usr/bin/xcrun) are not installed.")
+        return 1
+    }
+    if task.key == "docker" && apply {
+        let .Some(bin) = resolved_docker else {
+            std.sys.Stdio.eprintln("  Stopped: Docker is not installed at /opt/homebrew/bin/docker or /usr/local/bin/docker.")
+            return 1
+        }
+        if !Tuner.run(bin, ["info"]) {
+            std.sys.Stdio.eprintln("  Stopped: Docker is not running or not installed.")
+            return 1
+        }
+    }
     if task.admin {
         std.sys.Stdio.write_out("  Needs administrator rights. $ADMIN_NOTE\n")?
         let reason = if apply { Tuner.admin_ready() } else { "" }
@@ -194,13 +290,14 @@ priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool) -> u8 needs { Tuner, 
         Refusal.Blocked(reason) => { std.sys.Stdio.eprintln("  Stopped: $reason"); return 1 },
         _ => ?,
     }
-    if task.admin && !Tuner.flush_names() {
+    if task.admin && !Tuner.run_admin_task(task.key) {
         std.sys.Stdio.eprintln("  The password was cancelled or macOS refused. Nothing changed.")
         return 1
     }
     for step in task.steps {
+        let bin = if task.key == "docker" { resolved_docker ?? step.0 } else { step.0 }
         // One of two settings can already be absent, so the check below decides.
-        if !Tuner.run(step.0, step.1) && task.key != "dsstore" {
+        if !Tuner.run(bin, step.1) && task.key != "dsstore" {
             std.sys.Stdio.eprintln("  The macOS tool reported a failure. No files were deleted by Purge.")
             return 1
         }
@@ -219,7 +316,7 @@ priv fn optimize(home: str, ui: Screen, name: str, apply: bool, json: bool) -> u
     let tasks = upkeep(quiet)
     if !name.is_empty() {
         for task in tasks { if task.key == name { return run_upkeep(task, quiet, apply)? } }
-        std.sys.Stdio.eprintln("Unknown task. Choose thumbnails, openwith, dsstore or dns.")
+        std.sys.Stdio.eprintln("Unknown task. Choose thumbnails, openwith, dsstore, dns, fonts, dock, finder, menubar, audio, bluetooth, prefs, spotlight, simulators, docker or snapshots.")
         return 2
     }
     show_status(if json { Screen {} } else { ui }, "Checking this Mac…")

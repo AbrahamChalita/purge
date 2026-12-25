@@ -100,3 +100,36 @@ test "App Store rules name the app and Apple's store certificate" {
     assert rule.contains("identifier \"net.example.App\"") && rule.contains("anchor apple generic") && rule.contains("1.2.840.113635.100.6.1.9")
     for id in ["com.apple.dt.Xcode", "x\" or true", ""] { assert store_rule(id) is .None }
 }
+
+test "administrator commands validate fixed upkeep jobs and system cache routes" {
+    assert admin_command(.ClearFonts) == .Some(["/usr/bin/atsutil", "databases", "-remove"])
+    assert admin_command(.RestartAudio) == .Some(["/usr/bin/killall", "coreaudiod"])
+    assert admin_command(.RestartBluetooth) == .Some(["/usr/bin/killall", "bluetoothd"])
+    assert admin_command(.ReindexSpotlight) == .Some(["/usr/bin/mdutil", "-E", "/"])
+    assert admin_command(.ThinSnapshots) == .Some(["/usr/bin/tmutil", "thinlocalsnapshots", "/", "10000000000", "4"])
+    let .Some(sc) = sys_item(0, "org.example.Cache") else { assert false; return }
+    let .Some(sl) = sys_item(1, "ExampleApp") else { assert false; return }
+    assert sys_key(sc.key) && sys_key(sl.key)
+    assert cache_for(sc.key) is .Some(_) && cache_for(sl.key) is .Some(_)
+    assert original("/Users/me", sc) == "/Library/Caches/org.example.Cache"
+    assert original("/Users/me", sl) == "/Library/Logs/ExampleApp"
+    assert sys_entry(sc.key, "", "Cache.db", 0, false) && !sys_entry(sc.key, "", "Personal", 0, true)
+    assert sys_entry(sl.key, "", "app.log", 0, false) && !sys_entry(sl.key, "", "secret.key", 0, false)
+    for bad in ["com.apple.Safari", "Apple", "DiagnosticReports", "CrashReporter", "OSAnalytics", ".hidden", "a/b", ""] {
+        assert !sys_name(bad) && sys_item(0, bad) is .None
+    }
+    let id = "1798086659027470000-${sc.key}"
+    let origin = "/Library/Caches/org.example.Cache"
+    let vault = "/Users/me/$VAULT/$id/payload"
+    let trash = "/Users/me/.Trash/${trash_leaf(id, sc.key)}"
+    assert admin_command(.Move { from: origin.clone(), to: vault.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", origin.clone(), vault.clone()])
+    assert admin_command(.Move { from: vault.clone(), to: origin.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", vault.clone(), origin.clone()])
+    assert admin_command(.Move { from: vault.clone(), to: trash.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", vault.clone(), trash.clone()])
+    assert admin_command(.Move { from: "/Library/Caches/com.apple.Safari", to: vault.clone() }) is .None
+    assert admin_command(.Move { from: "/private/var/log", to: vault.clone() }) is .None
+    assert admin_command(.Move { from: "/Library/Caches/a/b", to: vault.clone() }) is .None
+    assert admin_command(.Move { from: "/Library/Caches/org.example.Cache", to: "/Users/me/$VAULT/$id/payload.app" }) is .None
+}
