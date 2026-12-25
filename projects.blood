@@ -93,6 +93,7 @@ priv fn project_from_path(home: str, value: str) -> Option<str> needs { std.sys.
 // Shown and typed in place of the encoded key.
 priv fn key_label(key: str) -> str {
     if svc_cache(key) is .Some(item) { return item.leaf.clone() }
+    if slim_cache(key) is .Some(item) { return "${item.leaf} (slim)" }
     if sys_cache(key) is .Some(item) {
         return "${item.leaf} ${if sys_kind(key) == .Some(1) { "system logs" } else { "system cache" }}"
     }

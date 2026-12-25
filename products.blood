@@ -62,7 +62,7 @@ priv fn generic_key(key: str) -> bool {
 }
 
 priv fn bundle_key(key: str) -> bool {
-    key.starts_with("app.") || key.starts_with("local.") || generic_key(key)
+    key.starts_with("app.") || key.starts_with("local.") || generic_key(key) || slim_key(key)
 }
 
 priv fn generic_stem_ok(stem: str) -> bool {

@@ -330,7 +330,7 @@ priv fn transfer(route: Route, src: std.os.DirFd, name: str, dst: std.os.DirFd, 
     }
     verify_route(route, src, name, dst, dest, op, cache, user, plan)?
     verify_item(dst, dest, pinned, cache.key, user)?
-    if bundle_key(cache.key) && !Tools.sealed(cache.key, endpoint_path(route, cache, dest)) {
+    if bundle_key(cache.key) && !slim_key(cache.key) && !Tools.sealed(cache.key, endpoint_path(route, cache, dest)) {
         fail Refusal.Blocked("Moved bundle signature could not be verified.")
     }
 }
@@ -441,6 +441,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     let trash_name = trash_leaf(id, cache.key)
     let action = if undo { "undo" } else { "trash" }
     if !undo { check_protected(home, path, original(path, cache))? }
+    if !undo && slim_key(cache.key) { check_protected(home, path, original(path, cache))? }
     if !undo && (!staged || node_at(op, "trashed")? is .Some(_)) { fail Refusal.Blocked("No staged item for this ID.") }
     if !staged && node_at(op, "sending")? is .None { fail Refusal.Blocked("Missing payload or interrupted operation. Inspect the original path.") }
     let from = if staged { "~/$VAULT/$id/$leaf" } else { "~/.Trash/$trash_name" }
@@ -455,6 +456,48 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     writable(src, from)?
     if !(undo && (svc_admin(cache.key) || sys_key(cache.key))) { writable(dst, to)? }
     writable(op, "the recovery journal")?
+    if undo && slim_key(cache.key) {
+        let (thin_ino, thin_digest) = read_thinned(op, user)?
+        if node_at(dst, dest)? is .None { fail Refusal.Blocked("Slimmed app is missing at destination. Inspect manually.") }
+        let current = open_item(dst, dest, cache.key, user)?
+        defer std.os.DirFd.close_quiet(move current)
+        let cur_plan = snapshot_cache(current, cache.key, user)?
+        if cur_plan.inode != thin_ino || cur_plan.digest != thin_digest {
+            fail Refusal.Blocked("The slimmed app changed or was updated after slimming. Keeping both copies.")
+        }
+        let source = open_item(src, name, cache.key, user)?
+        defer std.os.DirFd.close_quiet(move source)
+        let plan = snapshot_cache(source, cache.key, user)?
+        let parent_ino = std.sys.stat_ino(parent.borrow().fstat()?)
+        if receipt(id, parent_ino, plan) != record { fail Refusal.Blocked("Original app differs from the stored receipt.") }
+        if !allow("undo $id", mut gate, plan)? { return }
+        if node_at(op, "replaced.app")? is .Some(_) { fail Refusal.Blocked("replaced.app already exists in journal.") }
+        let cur_stat = std.sys.stat_meta(current.borrow().fstat()?)
+        let orig_stat = std.sys.stat_meta(source.borrow().fstat()?)
+        move_once(dst, dest, op, "replaced.app", cur_stat)?
+        let restored_ok = try {
+            move_once(src, name, dst, dest, orig_stat)?
+            true
+        } catch {
+            std.os.Errno { .. } | Refusal.Blocked { .. } => false,
+        }
+        if !restored_ok {
+            let _ = try { move_once(op, "replaced.app", dst, dest, cur_stat)?; true } catch {
+                std.os.Errno { .. } | Refusal.Blocked { .. } => false,
+            }
+            fail Refusal.Blocked("Could not restore original app. Inspect both locations and history.")
+        }
+        dst.sync()?
+        op.sync()?
+        let arrived = open_item(dst, dest, cache.key, user)?
+        defer std.os.DirFd.close_quiet(move arrived)
+        if snapshot_cache(arrived, cache.key, user)?.digest != plan.digest {
+            fail Refusal.Blocked("Restore occurred but verification failed. Inspect both locations.")
+        }
+        make_private(op, "restored")?
+        say(gate, "  Restored original signed app: $to\n  Thinned copy kept at ~/$VAULT/$id/replaced.app\n\n")?
+        return
+    }
     if node_at(dst, dest)? is .Some(_) { fail Refusal.Blocked("Destination occupied. Nothing will be replaced.") }
     let source = open_item(src, name, cache.key, user)?
     defer std.os.DirFd.close_quiet(move source)

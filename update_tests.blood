@@ -1,0 +1,87 @@
+namespace purge
+
+priv layer FakeUpdate(latest: Option<str>, sig_ok: bool, sum: str): UpdateSys needs { std.sys.Fs, std.sys.Process } {
+    fn latest_release() -> Option<(str, str)> {
+        if latest is .Some(v) { .Some((v.clone(), "https://github.com/AbrahamChalita/purge/releases/tag/v$v")) } else { .None }
+    }
+    fn download(_url: str, _dest: str) -> bool { false }
+    fn sha256(_path: str) -> Option<str> { if sum.is_empty() { .None } else { .Some(sum.clone()) } }
+    fn extract_binary(_archive: str, member: str, out_dir: str) -> bool {
+        let path = "$out_dir/$member"
+        let leaf = tail_after(path, "/")
+        let parent = path[0..(path.len() - leaf.len() - 1)].clone()
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.write_text(path, "new-binary-contents")?
+            let _ = capture("/bin/chmod", ["755", path.clone()])
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    fn verify_binary(_path: str, _expected_version: str) -> bool { sig_ok }
+    fn current_binary() -> Option<str> { .None }
+}
+
+test "semver parsing, comparison, Homebrew detection and SHA256SUMS parsing" {
+    assert parse_semver("0.1.0") == .Some((0u64, 1u64, 0u64))
+    assert parse_semver("v1.2.3") == .Some((1u64, 2u64, 3u64))
+    for bad in ["", "1.2", "1.2.3.4", "1.a.3", "v"] { assert parse_semver(bad) is .None }
+    assert version_newer("0.2.0", "0.1.0") && version_newer("1.0.0", "0.9.9") && version_newer("0.1.1", "0.1.0")
+    assert !version_newer("0.1.0", "0.1.0") && !version_newer("0.0.9", "0.1.0")
+    assert homebrew_managed("/opt/homebrew/bin/purge-mac") && homebrew_managed("/usr/local/Cellar/purge-mac/0.1.0/bin/purge-mac")
+    assert !homebrew_managed("/Users/me/.local/bin/purge-mac")
+    let h = std.text.repeat("a", 64)
+    let sums = "$h  purge-mac-0.2.0-macos-arm64.tar.gz\n"
+    assert parse_sha256sums(sums, "purge-mac-0.2.0-macos-arm64.tar.gz") == .Some(h.clone())
+    assert parse_sha256sums(sums, "other.tar.gz") is .None
+    assert parse_sha256sums("deadbeef  purge-mac-0.2.0-macos-arm64.tar.gz\n", "purge-mac-0.2.0-macos-arm64.tar.gz") is .None
+    assert archive_version("/tmp/purge-mac-0.2.0-macos-arm64.tar.gz") == .Some("0.2.0")
+    assert archive_version("/tmp/other.tar.gz") is .None
+}
+
+test "offline update verifies signature, keeps previous binary and swaps atomically" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Stdio.Capture, FakeUpdate(.Some("0.2.0"), true, "") } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let target = "$dir/purge-mac"
+        let archive = "$dir/purge-mac-0.2.0-macos-arm64.tar.gz"
+        std.sys.write_text(target, "old-binary-contents")?
+        assert capture("/bin/chmod", ["755", target.clone()]) is .Some(_)
+        std.sys.write_text(archive, "fake-archive")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        // Wrong confirmation leaves target unchanged.
+        std.sys.Stdio.CaptureControl.feed_text("yes\n")
+        assert update_command(target, archive, true, false, Screen {})? == 1
+        assert std.sys.Fs.read_text(target)? == "old-binary-contents"
+        // Exact confirmation swaps and backs up old binary.
+        std.sys.Stdio.CaptureControl.feed_text("update to 0.2.0\n")
+        assert update_command(target, archive, true, false, Screen {})? == 0
+        assert std.sys.Fs.read_text(target)? == "new-binary-contents"
+        assert std.sys.Fs.read_text("$target.previous")? == "old-binary-contents"
+    }
+    // Bad signature refuses update and leaves target unchanged.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Stdio.Capture, FakeUpdate(.Some("0.2.0"), false, "") } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-update-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let target = "$dir/purge-mac"
+        let archive = "$dir/purge-mac-0.2.0-macos-arm64.tar.gz"
+        std.sys.write_text(target, "old-binary-contents")?
+        assert capture("/bin/chmod", ["755", target.clone()]) is .Some(_)
+        std.sys.write_text(archive, "fake-archive")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("update to 0.2.0\n")
+        assert update_command(target, archive, true, false, Screen {})? == 1
+        assert std.sys.Fs.read_text(target)? == "old-binary-contents"
+    }
+    // Unavailable release still emits valid JSON and exits 0.
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Stdio.Capture, FakeUpdate(.None, true, "") } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-update-off")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let target = "$dir/purge-mac"
+        std.sys.write_text(target, "bin")?
+        assert update_command(target, "", false, true, Screen {})? == 0
+        let _ = std.json.Value.parse(std.sys.Stdio.CaptureControl.stdout_text()?)?
+    }
+}

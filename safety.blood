@@ -9,6 +9,7 @@ priv struct Cache {
 
 priv fn cache_for(key: str) -> Option<Cache> {
     if generic_key(key) { return generic_cache_for(key) }
+    if slim_key(key) { return slim_cache(key) }
     if svc_key(key) { return svc_cache(key) }
     if sys_key(key) { return sys_cache(key) }
     if orphan_key(key) { return orphan_cache(key) }
@@ -146,7 +147,7 @@ priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.
         defer std.os.DirFd.close_quiet(move library)
         return child_dir(library, "LaunchAgents", user, false)?
     }
-    if cache.parent == "/Applications" && (cache.key.starts_with("app.") || cache.key.starts_with(GENERIC_GLOBAL)) {
+    if cache.parent == "/Applications" && (cache.key.starts_with("app.") || cache.key.starts_with(GENERIC_GLOBAL) || cache.key.starts_with(SLIM_GLOBAL)) {
         let apps = open_root("/", "Applications", user.dev)?
         errdefer std.os.DirFd.close_quiet(move apps)
         let st = apps.borrow().fstat()?

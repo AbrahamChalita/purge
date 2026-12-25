@@ -56,6 +56,8 @@ run 0 status --json; has '"memory_total_bytes":'; valid_json
 run 0 status; has "Memory"
 run 0 optimize --json; has '"name":"Settings files","status":"ok"'; valid_json
 run 0 services --json; has '"services":'; valid_json
+run 0 slim --json; has '"apps":'; valid_json
+run 0 update --json; has '"current_version":'; valid_json
 run 0 optimize thumbnails; has "Preview only"
 run 0 projects --json; has '"path":"code/app/node_modules"'; has '"eligible":true'; valid_json
 run 0 clean "$app/node_modules"; has "Preview only"

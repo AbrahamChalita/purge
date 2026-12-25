@@ -513,10 +513,10 @@ priv fn actions(home: str, dev: u64, cmd: str, arg: str, apply: bool, ui: Screen
 
 priv fn menu(home: str, dev: u64, ui: Screen) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
-        std.os.Libc, MoveSys, Tools, Progress, terminal.HostSys, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys, LoadSys, Tuner } fails { std.sys.IoError } {
+        std.os.Libc, MoveSys, Tools, Progress, terminal.HostSys, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys, LoadSys, Tuner, UpdateSys, SlimSys } fails { std.sys.IoError } {
     loop {
-        std.sys.Stdio.write_out("\n  ${ink(ui, "1;91", "◆ Purge")}  /  Mac cleanup\n\n  1  Analyze storage      Browse developer caches\n  2  Clean up             Stage caches, logs or build files\n  3  Remove an app        Verify publisher and stage the bundle\n  4  Check one app        Inspect copies, services and data\n  5  Background services  Review launch jobs\n  6  History              View past operations\n  7  Undo                 Restore a staged or trashed item\n  8  Send to Trash        Choose a staged item\n  9  Permissions          Check folder access\n  10 Find leftovers       Scan for apps you may have removed\n  11 Explore disk         See what fills any folder and stage items\n  12 Clean projects       Stage node_modules, target and build caches\n  13 Clean browsers       Stage page and script caches\n  14 Clean app caches     Stage desktop app caches and logs\n  15 Protected items      Choose what Purge must never move\n  16 Find installers      Stage downloaded disk images and packages\n  17 Status               Watch processor, memory, disk and network\n  18 Optimize             Check this Mac and run upkeep tasks\n\n  Moves require typed confirmation. Purge never empties Trash.\n\n")?
-        let choice = prompt("Choose 1–18 or q to quit")?
+        std.sys.Stdio.write_out("\n  ${ink(ui, "1;91", "◆ Purge")}  /  Mac cleanup\n\n  1  Analyze storage      Browse developer caches\n  2  Clean up             Stage caches, logs or build files\n  3  Remove an app        Verify publisher and stage the bundle\n  4  Check one app        Inspect copies, services and data\n  5  Background services  Review and stage launch jobs\n  6  History              View past operations\n  7  Undo                 Restore a staged or trashed item\n  8  Send to Trash        Choose a staged item\n  9  Permissions          Check folder access\n  10 Find leftovers       Scan for apps you may have removed\n  11 Explore disk         See what fills any folder and stage items\n  12 Clean projects       Stage node_modules, target and build caches\n  13 Clean browsers       Stage page and script caches\n  14 Clean app caches     Stage desktop and system caches and logs\n  15 Protected items      Choose what Purge must never move\n  16 Find installers      Stage downloaded disk images and packages\n  17 Status               Watch processor, memory, disk and network\n  18 Optimize             Check this Mac and run upkeep tasks\n  19 Check for updates    Check or install a verified release\n  20 Slim universal apps  Thin non-arm64 slices with exact undo\n\n  Moves require typed confirmation. Purge never empties Trash.\n\n")?
+        let choice = prompt("Choose 1–20 or q to quit")?
         if choice.is_empty() { return 0 }
         if home_device(home) != .Some(dev) { return 1 }
         if choice == "1" {
@@ -548,10 +548,14 @@ priv fn menu(home: str, dev: u64, ui: Screen) -> u8
             let _ = watch(ui)
         } else if choice == "18" {
             let _ = optimize(home, ui, "", false, false)?
+        } else if choice == "19" {
+            let _ = update_command("", "", false, false, ui)?
+        } else if choice == "20" {
+            let _ = slim_command(home, dev, "", false, false, ui)?
         } else {
             let cmd = match choice {
                 "2" => "clean", "3" => "remove", "6" => "history", "7" => "undo", "8" => "trash",
-                _ => { std.sys.Stdio.write_out("  Choose a number from 1 to 18.\n")?; continue },
+                _ => { std.sys.Stdio.write_out("  Choose a number from 1 to 20.\n")?; continue },
             }
             let _ = actions(home, dev, cmd, "", false, ui)?
         }

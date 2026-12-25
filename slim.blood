@@ -1,0 +1,381 @@
+namespace purge
+
+// Recoverable universal binary slimming (removes non-arm64 slices).
+//   slim.app.<hex-stem>    /Applications/<stem>.app
+//   slim.local.<hex-stem>  ~/Applications/<stem>.app
+// Thins an APFS clone, re-signs ad hoc, records its fingerprint in `thinned`,
+// stages the untouched original in ~/.purge-mac/<id>/payload.app, and swaps.
+// Undo verifies the thinned copy is unmodified and restores the original.
+priv const SLIM_GLOBAL: str = "slim.app."
+priv const SLIM_LOCAL: str = "slim.local."
+
+priv fn slim_key(key: str) -> bool { key.starts_with(SLIM_GLOBAL) || key.starts_with(SLIM_LOCAL) }
+
+priv fn slim_item(global: bool, stem: str) -> Option<Cache> {
+    if !generic_stem_ok(stem) { return .None }
+    let bytes = std.bytes.of_str(stem)
+    let hex = ""
+    std.enc.push_hex(mut hex, bytes, bytes.len())
+    let prefix = if global { SLIM_GLOBAL } else { SLIM_LOCAL }
+    .Some(Cache {
+        key: "$prefix$hex",
+        parent: if global { "/Applications" } else { "Applications" },
+        leaf: "$stem.app",
+    })
+}
+
+priv fn slim_cache(key: str) -> Option<Cache> {
+    let global = key.starts_with(SLIM_GLOBAL)
+    let prefix = if global { SLIM_GLOBAL } else if key.starts_with(SLIM_LOCAL) { SLIM_LOCAL } else { return .None }
+    let hex = key[prefix.len()..key.len()]
+    if hex.is_empty() || hex.len() % 2 != 0 || hex.len() > GENERIC_STEM_MAX * 2 || !std.enc.is_lower_hex(hex) {
+        return .None
+    }
+    let bytes = try { std.text.from_hex(hex)? } catch { std.Malformed { .. } => return .None }
+    let stem = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => return .None }
+    let .Some(item) = slim_item(global, stem) else { return .None }
+    if item.key != key { return .None }
+    .Some(move item)
+}
+
+priv fn slim_for_path(home: str, path: str) -> Option<Cache> {
+    let global = path.starts_with("/Applications/")
+    let local = path.starts_with("$home/Applications/")
+    if !global && !local { return .None }
+    let prefix = if global { "/Applications/" } else { "$home/Applications/" }
+    let leaf = path[prefix.len()..path.len()]
+    if leaf.is_empty() || leaf.contains("/") || leaf.len() <= 4 || !leaf.ends_with(".app") { return .None }
+    slim_item(global, leaf[0..(leaf.len() - 4)].clone())
+}
+
+priv service SlimSys {
+    fn lipo_info(path: str) -> Option<str>
+    fn thin_arm64(src: str, dst: str) -> bool
+    fn clone_bundle(src: str, dst: str) -> bool
+    fn adhoc_sign(app_path: str) -> bool
+    fn remove_work(path: str) -> bool
+}
+
+priv layer LiveSlim: SlimSys needs { std.sys.Process, std.sys.Fs } {
+    fn lipo_info(path: str) -> Option<str> {
+        capture("/usr/bin/lipo", ["-detailed_info", path.clone()])
+    }
+    fn thin_arm64(src: str, dst: str) -> bool {
+        let cmd = std.sys.command("/usr/bin/lipo")
+        for arg in ["-thin", "arm64", src.clone(), "-output", dst.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 60_000_000_000
+        let result = try { std.sys.run_bytes(cmd, 1_048_576)? } catch { std.sys.IoError { .. } => return false }
+        !result.timed_out && result.status is .Code(0)
+    }
+    fn clone_bundle(src: str, dst: str) -> bool {
+        let cmd = std.sys.command("/bin/cp")
+        for arg in ["-cRp", src.clone(), dst.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 120_000_000_000
+        let result = try { std.sys.run_bytes(cmd, 1_048_576)? } catch { std.sys.IoError { .. } => return false }
+        !result.timed_out && result.status is .Code(0)
+    }
+    fn adhoc_sign(app_path: str) -> bool {
+        let sign = std.sys.command("/usr/bin/codesign")
+        for arg in ["--force", "--deep", "--sign", "-", app_path.clone()] { std.sys.arg(mut sign, arg) }
+        sign.timeout_ns = 120_000_000_000
+        let res = try { std.sys.run_bytes(sign, 1_048_576)? } catch { std.sys.IoError { .. } => return false }
+        if res.timed_out || !(res.status is .Code(0)) { return false }
+        capture("/usr/bin/codesign", ["--verify", "--strict", app_path.clone()]) is .Some(_)
+    }
+    fn remove_work(path: str) -> bool {
+        if !canonical_path(path) || !path.contains("/$VAULT/") || !(path.ends_with("/work.app") || path.ends_with("/replaced.app")) {
+            return false
+        }
+        let cmd = std.sys.command("/bin/rm")
+        for arg in ["-rf", path.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 30_000_000_000
+        let res = try { std.sys.run_bytes(cmd, 4096)? } catch { std.sys.IoError { .. } => return false }
+        !res.timed_out && res.status is .Code(0)
+    }
+}
+
+// Parses `lipo -detailed_info` output into (architecture, size_bytes) pairs.
+priv fn parse_lipo_slices(text: str) -> Vec<(str, u64)> {
+    let slices: Vec<(str, u64)> = []
+    let current = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("architecture ") {
+            current = line["architecture ".len()..line.len()].trim().clone()
+        } else if !current.is_empty() && line.starts_with("size ") {
+            let num = line["size ".len()..line.len()].trim()
+            if all_digits(num) {
+                let bytes = std.text.parse_u64(num) ?? 0
+                if bytes > 0 { slices.push((current.clone(), bytes)) }
+            }
+            current = ""
+        }
+    }
+    move slices
+}
+
+priv fn universal_savings(slices: Vec<(str, u64)>) -> u64 {
+    let has_arm = false
+    let other: u64 = 0
+    for s in slices {
+        if s.0 == "arm64" { has_arm = true }
+        else { other = other.saturating_add(s.1) }
+    }
+    if has_arm { other } else { 0 }
+}
+
+priv fn walk_macho(dir: str, depth: u64, mut out: Vec<(str, u64)>) needs { std.sys.Fs, SlimSys } {
+    if depth > 8 || out.len() >= 256 { return }
+    let list = try { std.sys.Fs.list_lossless(dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in list.entries {
+        let full = "$dir/${entry.name}"
+        if entry.kind == .Dir {
+            walk_macho(full, depth + 1, mut out)
+        } else if entry.kind == .File {
+            let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+            // Only probe reasonably sized executables or dylibs/framework binaries.
+            if st.len < 65_536 { continue }
+            if (st.mode & 0o111) == 0 && !entry.name.ends_with(".dylib") && !entry.name.ends_with(".so") && !dir.contains(".framework/") {
+                continue
+            }
+            let .Some(info) = SlimSys.lipo_info(full) else { continue }
+            let savings = universal_savings(parse_lipo_slices(info))
+            if savings > 0 { out.push((move full, savings)) }
+        }
+    }
+}
+
+priv fn slim_binaries(app_path: str) -> Vec<(str, u64)> needs { std.sys.Fs, SlimSys } {
+    let out: Vec<(str, u64)> = []
+    for sub in ["Contents/MacOS", "Contents/Frameworks"] {
+        let dir = "$app_path/$sub"
+        if path_state(dir, .Dir) is .Present { walk_macho(dir, 0, mut out) }
+    }
+    move out
+}
+
+priv fn slim_eligible_reason(home: str, app_path: str, uid: u32, ps: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let dir_fd = try { std.os.DirFd.open_dir_nofollow(app_path)? } catch {
+        std.os.Errno { .. } => return "Cannot inspect app bundle."
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let st = try { dir_fd.borrow().fstat()? } catch {
+        std.os.Errno { .. } => return "Cannot inspect app bundle."
+    }
+    if std.sys.stat_meta(st).kind != .Dir { return "Not an app bundle directory." }
+    if std.sys.stat_uid(st) != uid { return "Owned by another account (App Store or root)." }
+    if !(path_state("$app_path/Contents/_MASReceipt/receipt", .File) is .Missing) {
+        return "App Store app · keep Apple signature intact."
+    }
+    if registers_services(app_path) { return "Installs background items · kept in place." }
+    if !ps.trim().is_empty() && ps.contains("$app_path/") { return "Running · quit it first." }
+    let home_fd = try { std.os.DirFd.open_dir_nofollow(home)? } catch {
+        std.os.Errno { .. } => return "Cannot check protection list."
+    }
+    defer std.os.DirFd.close_quiet(move home_fd)
+    let prot = try { check_protected(home_fd, home, app_path)?; "" } catch {
+        Refusal.Blocked(reason) => reason.clone(),
+        std.os.Errno { .. } => "Cannot check protection list.",
+    }
+    if !prot.is_empty() { return prot }
+    ""
+}
+
+priv struct SlimApp {
+    key: str,
+    name: str,
+    path: str,
+    reclaimable: u64,
+    binaries: u64,
+    reason: str,
+}
+
+priv fn slim_scan(home: str, ui: Screen) -> Vec<SlimApp> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, SlimSys } {
+    let found: Vec<SlimApp> = []
+    let uid = std.os.current_euid() ?? 0
+    let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
+    let listing = Review { id: "" }
+    for path in app_paths(home, mut listing) {
+        if system_safari(path) { continue }
+        let .Some(item) = slim_for_path(home, path) else { continue }
+        show_status(ui, "Inspecting ${item.leaf}…")
+        let bins = slim_binaries(path)
+        if bins.is_empty() { continue }
+        let savings: u64 = 0
+        for b in bins { savings = savings.saturating_add(b.1) }
+        let reason = slim_eligible_reason(home, path, uid, ps)
+        found.push(SlimApp {
+            key: item.key, name: item.leaf, path: path.clone(),
+            reclaimable: savings, binaries: bins.len(), reason,
+        })
+    }
+    clear_status(ui)
+    found.sort_by { a, b => b.reclaimable.cmp(a.reclaimable).then(a.name.cmp(b.name)) }
+    move found
+}
+
+priv fn slim_json(apps: Vec<SlimApp>) -> str {
+    let items = ""
+    for a in apps {
+        if !items.is_empty() { items.push(",") }
+        items.push("{\"name\":${json_text(a.name)},\"path\":${json_text(a.path)},\"reclaimable_bytes\":${a.reclaimable},\"universal_binaries\":${a.binaries},\"eligible\":${a.reason.is_empty()},\"reason\":${json_text(a.reason)}}")
+    }
+    "{\"scan_status\":\"complete\",\"read_only\":true,\"apps\":[$items]}\n"
+}
+
+priv fn write_thinned(op: std.os.DirFd, inode: u64, digest: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let file = op.open_at_bytes("thinned", flags, 0o600)?
+    defer std.os.close_quiet(move file)
+    std.os.write_all(file, "v1 $inode $digest")?
+    std.os.sync(file)?
+    op.sync()?
+}
+
+priv fn read_thinned(op: std.os.DirFd, user: Account) -> (u64, str) needs { std.os.Libc } fails { std.os.Errno, Refusal } {
+    let st = op.fstatat("thinned", std.os.AT_SYMLINK_NOFOLLOW)?
+    check_node(st, user, .File)?
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let file = op.open_at_bytes("thinned", flags, 0)?
+    defer std.os.close_quiet(move file)
+    let buf: [u8; 256] = [0u8; 256]
+    let n = file.read(mut buf)?
+    let text = try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => fail Refusal.Blocked("Malformed thinned record.") }
+    let fields = text.split(" ")
+    if fields.len() != 3 || fields[0] != "v1" || fields[2].len() != 64 || !std.enc.is_lower_hex(fields[2]) {
+        fail Refusal.Blocked("Invalid thinned record.")
+    }
+    let ino = try { std.text.parse_u64(fields[1])? } catch { _ => fail Refusal.Blocked("Invalid thinned inode.") }
+    (ino, fields[2].clone())
+}
+
+priv fn slim_apply(home_path: str, dev: u64, cache: Cache, apply: bool) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, MoveSys, SlimSys } {
+    try {
+        let home = open_root(home_path, "", dev)?
+        defer std.os.DirFd.close_quiet(move home)
+        let user = account_for(home, dev)?
+        let app_path = original(home_path, cache)
+        let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
+        let reason = slim_eligible_reason(home_path, app_path, user.uid, ps)
+        if !reason.is_empty() { fail Refusal.Blocked(reason) }
+        let bins = slim_binaries(app_path)
+        if bins.is_empty() { fail Refusal.Blocked("No universal binaries found to slim.") }
+        let savings: u64 = 0
+        for b in bins { savings = savings.saturating_add(b.1) }
+        let parent = cache_parent(home, cache, user)?
+        defer std.os.DirFd.close_quiet(move parent)
+        writable(parent, cache.parent)?
+        let source = open_item(parent, cache.leaf, cache.key, user)?
+        defer std.os.DirFd.close_quiet(move source)
+        let plan_orig = snapshot_cache(source, cache.key, user)?
+        let parent_ino = std.sys.stat_ino(parent.borrow().fstat()?)
+        let id = "${std.sys.Clock.wall().ns}-${cache.key}"
+        std.sys.Stdio.write_out("\n  ◆ Purge  /  Slim ${cache.leaf}\n\n  $app_path\n  ${bins.len()} universal binar${if bins.len() == 1 { "y" } else { "ies" }} · ~${size(savings)} reclaimable\n\n  Re-signs the app ad hoc. Original Developer ID signature is replaced;\n  Keychain, firewall or privacy prompts may appear once.\n  Original signed app is staged in ~/$VAULT/$id/payload.app for exact undo.\n\n")?
+        if !confirm("slim ${cache.leaf}", apply)? { return 0 }
+        if node_at(home, VAULT)? is .None { make_private(home, VAULT)? }
+        let base = child_dir(home, VAULT, user, true)?
+        defer std.os.DirFd.close_quiet(move base)
+        make_private(base, id)?
+        let op = child_dir(base, id, user, true)?
+        defer std.os.DirFd.close_quiet(move op)
+        write_record(op, receipt(id, parent_ino, plan_orig))?
+        let work_path = "$home_path/$VAULT/$id/work.app"
+        std.sys.Stdio.write_out("  Cloning bundle and thinning binaries…\n")?
+        if !SlimSys.clone_bundle(app_path, work_path) {
+            let _ = SlimSys.remove_work(work_path)
+            fail Refusal.Blocked("Could not clone app bundle. Original app untouched.")
+        }
+        for b in bins {
+            let rel = b.0[(app_path.len() + 1)..b.0.len()]
+            let work_bin = "$work_path/$rel"
+            let tmp_bin = "$work_bin.purge-thin"
+            if !SlimSys.thin_arm64(work_bin, tmp_bin) {
+                let _ = SlimSys.remove_work(work_path)
+                fail Refusal.Blocked("lipo failed on $rel. Original app untouched.")
+            }
+            let swapped_bin = try {
+                let mode = std.sys.Fs.lstat(work_bin)?.mode
+                if (mode & 0o111) != 0 { let _ = capture("/bin/chmod", ["755", tmp_bin.clone()]) }
+                std.sys.Fs.rename(tmp_bin, work_bin)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !swapped_bin {
+                let _ = SlimSys.remove_work(work_path)
+                fail Refusal.Blocked("Could not replace $rel in clone. Original app untouched.")
+            }
+        }
+        if !SlimSys.adhoc_sign(work_path) {
+            let _ = SlimSys.remove_work(work_path)
+            fail Refusal.Blocked("Ad-hoc signing failed. Original app untouched.")
+        }
+        let work_fd = open_item(op, "work.app", cache.key, user)?
+        defer std.os.DirFd.close_quiet(move work_fd)
+        let plan_thin = snapshot_cache(work_fd, cache.key, user)?
+        write_thinned(op, plan_thin.inode, plan_thin.digest)?
+        let orig_stat = std.sys.stat_meta(source.borrow().fstat()?)
+        let work_stat = std.sys.stat_meta(work_fd.borrow().fstat()?)
+        move_once(parent, cache.leaf, op, "payload.app", orig_stat)?
+        let swap_back = try {
+            move_once(op, "work.app", parent, cache.leaf, work_stat)?
+            true
+        } catch {
+            std.os.Errno { .. } | Refusal.Blocked { .. } => false,
+        }
+        if !swap_back {
+            // Best-effort roll back original immediately.
+            let _ = try { move_once(op, "payload.app", parent, cache.leaf, orig_stat)?; true } catch {
+                std.os.Errno { .. } | Refusal.Blocked { .. } => false,
+            }
+            fail Refusal.Blocked("Could not place thinned app at $app_path. Check both locations and history.")
+        }
+        make_private(op, "staged")?
+        std.sys.Stdio.write_out("  Slimmed and verified. ID: $id\n  Run purge-mac undo $id to restore the original signed app.\n  Run purge-mac trash $id and empty Trash to reclaim ~${size(savings)}.\n\n")?
+        0u8
+    } catch {
+        Refusal.Blocked(reason) => { std.sys.Stdio.eprintln("  Stopped: $reason"); 1u8 },
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("  Stopped: ${fs_reason(code)} (errno $code)."); 1u8 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("  Stopped: terminal error."); 1u8 },
+    }
+}
+
+priv fn slim_command(home: str, dev: u64, target_name: str, apply: bool, json: bool, ui: Screen) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, MoveSys, SlimSys }
+    fails { std.sys.IoError } {
+    if !target_name.is_empty() {
+        let leaf = if std.text.ascii_lower_str(target_name).ends_with(".app") { target_name.clone() } else { "$target_name.app" }
+        let .Some(found) = matching_app_paths(home, leaf) else {
+            std.sys.Stdio.eprintln("Cannot list Applications folders.")
+            return 1
+        }
+        if found.len() != 1 {
+            std.sys.Stdio.eprintln("Cannot identify one app named $target_name in /Applications or ~/Applications.")
+            return 2
+        }
+        let .Some(cache) = slim_for_path(home, found[0]) else {
+            std.sys.Stdio.eprintln("Unsupported app bundle name.")
+            return 2
+        }
+        return slim_apply(home, dev, cache, apply)
+    }
+    let apps = slim_scan(home, if json { Screen {} } else { ui })
+    if json { std.sys.Stdio.write_out(slim_json(apps))?; return 0 }
+    std.sys.Stdio.write_out(heading(ui, "Slim universal apps"))?
+    let options: Vec<str> = []
+    let blocked = ""
+    for a in apps {
+        let label = "${a.name}  ·  ~${size(a.reclaimable)} (${a.binaries} universal)"
+        if !a.reason.is_empty() { blocked.push("  · $label  ·  ${a.reason}\n"); continue }
+        options.push(a.key.clone())
+        std.sys.Stdio.write_out("  ${options.len()}. ${ink(ui, "1", label)}\n     ${a.path}\n")?
+    }
+    if options.is_empty() { std.sys.Stdio.write_out("  No eligible universal apps found.\n")? }
+    if !blocked.is_empty() { std.sys.Stdio.write_out("\n  ${ink(ui, "33", "Kept in place")}\n$blocked")? }
+    std.sys.Stdio.write_out("\n  Thinning replaces the Developer ID signature with an ad-hoc signature.\n  Original signed apps stay staged in ~/.purge-mac for exact undo.\n")?
+    if !console() { std.sys.Stdio.write_out("\n  Run in a terminal to choose, or preview with purge-mac slim \"App Name\".\n\n")?; return 0 }
+    std.sys.Stdio.write_out("\n")?
+    let picked = pick(options)?
+    if picked.is_empty() { return 0 }
+    let .Some(cache) = slim_cache(picked) else { return 1 }
+    slim_apply(home, dev, cache, true)
+}
