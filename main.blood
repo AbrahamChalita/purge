@@ -226,7 +226,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     if cmd == "slim" {
         let name = if json { "" } else { arg ?? "" }
-        return provide { std.os.Libc, MoveSys, LiveSlim } { slim_command(home, dev, name, apply, json, ui)? }
+        return provide { std.os.Libc, MoveSys, LiveSlim, terminal.HostSys, std.os.ExitCleanup } { slim_command(home, dev, name, apply, json, ui)? }
     }
     if cmd == "explore" {
         let start = if json { home.clone() } else { arg ?? home }
@@ -242,36 +242,36 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         return provide { std.os.Libc } { protect(home, dev, arg ?? "", cmd == "protect", false, ui)? }
     }
     if cmd == "caches" {
-        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, arg is .None), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, arg is .None), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
             app_caches(home, dev, ui, json)?
         }
     }
     if cmd == "installers" {
-        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), QuietProgress } { installers(home, dev, ui, json)? }
+        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), QuietProgress, terminal.HostSys, std.os.ExitCleanup } { installers(home, dev, ui, json)? }
     }
     if cmd == "services" {
-        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, arg is .None) } { services_command(home, dev, ui, json)? }
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, arg is .None), terminal.HostSys, std.os.ExitCleanup } { services_command(home, dev, ui, json)? }
     }
     if cmd == "status" {
         return provide { std.os.Libc, terminal.HostSys, std.os.ExitCleanup, LoadSys } { status(ui, json)? }
     }
     if cmd == "optimize" {
-        return provide { LoadSys, LiveTuner(admin || arg is .None) } { optimize(home, ui, if json { "" } else { arg ?? "" }, apply, json)? }
+        return provide { LoadSys, LiveTuner(admin || arg is .None), terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { optimize(home, ui, if json { "" } else { arg ?? "" }, apply, json)? }
     }
     if cmd == "browsers" {
-        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, false), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, false), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
             browsers(home, dev, ui, json)?
         }
     }
     if cmd == "projects" {
         let start = if json { home.clone() } else { arg ?? home }
         let plain = json || extra == .Some("--json")
-        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
             projects(home, dev, start, ui, plain)?
         }
     }
     if change || cmd == "history" {
-        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, admin || arg is .None), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, admin || arg is .None), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
             actions(home, dev, cmd, arg ?? "", apply, ui)?
         }
     }

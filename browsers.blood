@@ -191,10 +191,30 @@ priv fn web_json(groups: Vec<WebGroup>) -> str {
 }
 
 priv fn browsers(home: str, dev: u64, ui: Screen, json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
-            Progress, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc, MoveSys, Tools,
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup } fails { std.sys.IoError } {
     let groups = web_groups(home, dev, if json { Screen {} } else { ui }, open_files())
     if json { std.sys.Stdio.write_out(web_json(groups))?; return web_status(groups) }
+    if tui_tty() {
+        let items: Vec<TuiItem> = []
+        for i in 0..groups.len() {
+            let g = groups[i]
+            let reason = if !g.reason.is_empty() { g.reason.clone() } else if g.keys.is_empty() { "Unreadable" } else { "" }
+            items.push(TuiItem {
+                key: "$i", name: WEB_BROWSERS[g.browser].name.clone(), bytes: g.bytes,
+                detail: "${g.keys.len()} folders · ${g.profiles} profile${if g.profiles == 1 { "" } else { "s" }}",
+                blocked: reason,
+            })
+        }
+        let picked = tui_multi_select("Browser caches", items, true, ui.color)
+        if picked.is_empty() { return web_status(groups) }
+        let keys: Vec<str> = []
+        for choice in picked {
+            for i in 0..groups.len() { if choice == "$i" { for key in groups[i].keys { keys.push(key.clone()) } } }
+        }
+        if keys.is_empty() { return web_status(groups) }
+        return recover_batch_tui(home, dev, "clean", keys, ui)?
+    }
     let options: Vec<str> = []
     let blocked = ""
     std.sys.Stdio.write_out(heading(ui, "Browser caches"))?

@@ -340,7 +340,8 @@ priv fn slim_apply(home_path: str, dev: u64, cache: Cache, apply: bool) -> u8
 }
 
 priv fn slim_command(home: str, dev: u64, target_name: str, apply: bool, json: bool, ui: Screen) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, MoveSys, SlimSys }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.os.Libc, MoveSys, SlimSys,
+            terminal.HostSys, std.os.ExitCleanup }
     fails { std.sys.IoError } {
     if !target_name.is_empty() {
         let leaf = if std.text.ascii_lower_str(target_name).ends_with(".app") { target_name.clone() } else { "$target_name.app" }
@@ -360,6 +361,19 @@ priv fn slim_command(home: str, dev: u64, target_name: str, apply: bool, json: b
     }
     let apps = slim_scan(home, if json { Screen {} } else { ui })
     if json { std.sys.Stdio.write_out(slim_json(apps))?; return 0 }
+    if tui_tty() {
+        let items: Vec<TuiItem> = []
+        for a in apps {
+            items.push(TuiItem {
+                key: a.key.clone(), name: a.name.clone(), bytes: a.reclaimable,
+                detail: "${a.binaries} universal", blocked: a.reason.clone(),
+            })
+        }
+        let picked = tui_multi_select("Slim universal apps", items, false, ui.color)
+        if picked.is_empty() { return 0 }
+        let .Some(cache) = slim_cache(picked[0]) else { return 1 }
+        return slim_apply(home, dev, cache, true)
+    }
     std.sys.Stdio.write_out(heading(ui, "Slim universal apps"))?
     let options: Vec<str> = []
     let blocked = ""

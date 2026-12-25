@@ -143,13 +143,27 @@ priv fn installers_json(shelf: Shelf) -> str {
 }
 
 priv fn installers(home: str, dev: u64, ui: Screen, json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools, PolicySys, Progress } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc, MoveSys, Tools, PolicySys, Progress,
+            terminal.HostSys, std.os.ExitCleanup } fails { std.sys.IoError } {
     if !offline_only() {
         std.sys.Stdio.eprintln("Cannot turn off iCloud downloads for this scan. Stopped.")
         return 1
     }
     let shelf = find_installers(home, dev, if json { Screen {} } else { ui })
     if json { std.sys.Stdio.write_out(installers_json(shelf))?; return shelf_status(shelf) }
+    if tui_tty() {
+        let items: Vec<TuiItem> = []
+        for item in shelf.items {
+            let age = if item.days == 0 { "today" } else if item.days == 1 { "1d old" } else { "${item.days}d old" }
+            items.push(TuiItem {
+                key: item.key.clone(), name: safe_label(item.rel),
+                bytes: item.bytes, detail: "${item.kind} · $age", blocked: item.reason.clone(),
+            })
+        }
+        let picked = tui_multi_select("Downloaded installers", items, true, ui.color)
+        if picked.is_empty() { return shelf_status(shelf) }
+        return recover_batch_tui(home, dev, "clean", picked, ui)?
+    }
     std.sys.Stdio.write_out(heading(ui, "Installers"))?
     let options: Vec<str> = []
     let blocked = ""

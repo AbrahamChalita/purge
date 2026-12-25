@@ -246,7 +246,8 @@ priv fn services_json(entries: Vec<SvcEntry>, gaps: Vec<str>) -> str {
 }
 
 priv fn services_command(home: str, dev: u64, ui: Screen, json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc, MoveSys, Tools,
+            terminal.HostSys, std.os.ExitCleanup }
     fails { std.sys.IoError } {
     let screen = if json { Screen {} } else { ui }
     show_status(screen, "Inspecting launch agents and daemons…")
@@ -256,6 +257,19 @@ priv fn services_command(home: str, dev: u64, ui: Screen, json: bool) -> u8
     if json {
         std.sys.Stdio.write_out(services_json(list, gaps))?
         return if gaps.is_empty() { 0 } else { 1 }
+    }
+    if tui_tty() {
+        let items: Vec<TuiItem> = []
+        for e in list {
+            let badge = if e.missing { "missing target" } else if e.admin { "password" } else { "" }
+            items.push(TuiItem {
+                key: e.key.clone(), name: e.label.clone(), detail: "${e.scope} · ${e.state}",
+                badge, blocked: e.reason.clone(),
+            })
+        }
+        let picked = tui_multi_select("Background services", items, true, ui.color)
+        if picked.is_empty() { return if gaps.is_empty() { 0 } else { 1 } }
+        return recover_batch_tui(home, dev, "clean", picked, ui)?
     }
     std.sys.Stdio.write_out(heading(ui, "Background services"))?
     let options: Vec<str> = []

@@ -372,14 +372,45 @@ priv fn desk_json(groups: Vec<DeskGroup>, sys_list: Vec<DeskGroup>, system: Vec<
 }
 
 priv fn app_caches(home: str, dev: u64, ui: Screen, json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
-            Progress, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc, MoveSys, Tools,
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup } fails { std.sys.IoError } {
     let screen = if json { Screen {} } else { ui }
     let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
     let groups = desk_groups(home, dev, screen, if ps.trim().is_empty() { .None } else { open_files() }, ps)
     let sys_list = sys_groups(dev, screen)
     let system = system_rows(dev, screen)
     if json { std.sys.Stdio.write_out(desk_json(groups, sys_list, system))?; return desk_status(groups) }
+    if tui_tty() {
+        let items: Vec<TuiItem> = []
+        for i in 0..groups.len() {
+            let g = groups[i]
+            if g.bytes < DESK_SMALL { continue }
+            items.push(TuiItem {
+                key: "u$i", name: g.owner.clone(), bytes: g.bytes,
+                detail: DESK_KINDS[g.kind].label.clone(), blocked: g.reason.clone(),
+            })
+        }
+        for i in 0..sys_list.len() {
+            let g = sys_list[i]
+            if g.bytes < DESK_SMALL { continue }
+            items.push(TuiItem {
+                key: "s$i", name: "/${DESK_KINDS[g.kind].parent}/${g.owner}", bytes: g.bytes,
+                detail: "system ${DESK_KINDS[g.kind].label}", badge: "password",
+            })
+        }
+        let picked = tui_multi_select("App & system caches", items, true, ui.color)
+        if picked.is_empty() { return desk_status(groups) }
+        let keys: Vec<str> = []
+        for choice in picked {
+            if choice.starts_with("u") {
+                for i in 0..groups.len() { if choice == "u$i" { for key in groups[i].keys { keys.push(key.clone()) } } }
+            } else {
+                for i in 0..sys_list.len() { if choice == "s$i" { for key in sys_list[i].keys { keys.push(key.clone()) } } }
+            }
+        }
+        if keys.is_empty() { return desk_status(groups) }
+        return recover_batch_tui(home, dev, "clean", keys, ui)?
+    }
     std.sys.Stdio.write_out(heading(ui, "App caches and logs"))?
     let options: Vec<str> = []
     let blocked = ""

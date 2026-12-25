@@ -497,7 +497,7 @@ priv fn explore_command(start: str, home: str, dev: u64, ui: Screen, json: bool,
         loop {
             let visit = explore(path, home, ui.color)
             if visit.keys.is_empty() { return visit.code }
-            let _ = recover_batch(home, dev, "clean", visit.keys)?
+            let _ = recover_batch_tui(home, dev, "clean", visit.keys, ui)?
             let _ = prompt("Press Enter to return to the explorer")?
             path = visit.path.clone()
         }

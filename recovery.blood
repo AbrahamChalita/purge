@@ -574,6 +574,96 @@ priv fn batch_label(key: str, cmd: str) -> str {
     original("~", cache)
 }
 
+priv struct BatchReview {
+    key: str,
+    label: str,
+    bytes: u64 = 0,
+    digest: str = "",
+    admin: bool = false,
+    reason: str = "",
+}
+
+priv fn review_batch(path: str, dev: u64, cmd: str, keys: Vec<str>) -> Vec<BatchReview>
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } {
+    let out: Vec<BatchReview> = []
+    for key in keys {
+        let gate = Gate { apply: false, quiet: true }
+        let code = recover_item(path, dev, cmd, key, true, mut gate)
+        let target_key = if cmd == "clean" { key.clone() } else if operation_cache(key) is .Some(c) { c.key } else { "" }
+        let admin = svc_admin(target_key) || sys_key(target_key)
+        out.push(BatchReview {
+            key: key.clone(),
+            label: batch_label(key, cmd),
+            bytes: gate.bytes,
+            digest: if code == 0 { gate.digest.clone() } else { "" },
+            admin,
+            reason: if code == 0 && !gate.digest.is_empty() { "" } else { gate.reason.clone() },
+        })
+    }
+    move out
+}
+
+priv fn execute_batch(path: str, dev: u64, cmd: str, ready: Vec<BatchReview>) -> u8
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let total: u64 = 0
+    for i in 0..ready.len() {
+        let item = ready[i]
+        let gate = Gate { apply: true, quiet: true, approved: item.digest.clone() }
+        if recover_item(path, dev, cmd, item.key, true, mut gate) != 0 {
+            std.sys.Stdio.eprintln("  Stopped at ${item.label}: ${gate.reason}")
+            std.sys.Stdio.write_out("  $i of ${ready.len()} moved. Run purge-mac history to review.\n\n")?
+            return 1
+        }
+        total = total.saturating_add(item.bytes)
+    }
+    let count = "${ready.len()} item${if ready.len() == 1 { "" } else { "s" }}"
+    let done = if cmd == "clean" { "✓ Staged $count (${size(total)}). Restore anytime with Undo." }
+        else if cmd == "undo" { "✓ Restored $count (${size(total)})." }
+        else { "✓ Sent $count (${size(total)}) to Trash." }
+    std.sys.Stdio.write_out("\n  $done\n\n")?
+    0
+}
+
+priv fn recover_batch_tui(path: str, dev: u64, cmd: str, keys: Vec<str>, ui: Screen) -> u8
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio, terminal.HostSys, std.os.ExitCleanup }
+    fails { std.sys.IoError } {
+    if keys.is_empty() { return 0 }
+    let verb = if cmd == "clean" { "stage" } else { cmd.clone() }
+    show_status(ui, "Reviewing ${keys.len()} item${if keys.len() == 1 { "" } else { "s" }}…")
+    let reviews = review_batch(path, dev, cmd, keys)
+    clear_status(ui)
+    let ready: Vec<BatchReview> = []
+    let lines: Vec<(str, str)> = []
+    let total: u64 = 0
+    for r in reviews {
+        if !r.digest.is_empty() {
+            total = total.saturating_add(r.bytes)
+            let tag = if r.admin { "  · asks for your password" } else { "" }
+            lines.push(("ok", "✓ ${pad(size(r.bytes), 10)}  ${r.label}$tag"))
+            ready.push(r.clone())
+        } else {
+            lines.push(("warn", "· Kept        ${r.label}"))
+            if !r.reason.is_empty() { lines.push(("muted", "              ${r.reason}")) }
+        }
+    }
+    if ready.is_empty() {
+        std.sys.Stdio.write_out("\n  Nothing can be moved.\n")?
+        for l in lines { std.sys.Stdio.write_out("  ${l.1}\n")? }
+        std.sys.Stdio.write_out("\n")?
+        return 1
+    }
+    let count = "${ready.len()} item${if ready.len() == 1 { "" } else { "s" }}"
+    let note = if cmd == "clean" { "Moves to ~/.purge-mac (staging frees no space). Restore anytime with Undo." }
+        else if cmd == "trash" { "Emptying Trash, including automatic emptying, ends recovery." }
+        else { "Restores exact original contents without replacing anything." }
+    let action = "$verb $count (${size(total)})"
+    if !tui_confirm("Review $action", lines, note, action, ui.color) {
+        std.sys.Stdio.write_out("\n  Cancelled. Nothing moved.\n\n")?
+        return 0
+    }
+    execute_batch(path, dev, cmd, ready)?
+}
+
 // Review everything, ask once, then move only what was reviewed.
 priv fn recover_batch(path: str, dev: u64, cmd: str, keys: Vec<str>) -> u8
     needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {

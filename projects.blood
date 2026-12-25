@@ -307,8 +307,8 @@ priv fn projects_status(found: Found) -> u8 { if found.unread > 0 || found.limit
 priv const PROJECT_SMALL: u64 = 1_048_576
 
 priv fn projects(home: str, dev: u64, start: str, ui: Screen, json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools, PolicySys,
-            Progress, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc, MoveSys, Tools, PolicySys,
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup } fails { std.sys.IoError } {
     let path = try { std.sys.Fs.resolve(start)? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("Cannot open this folder: ${kind.message()}")
@@ -328,6 +328,20 @@ priv fn projects(home: str, dev: u64, start: str, ui: Screen, json: bool) -> u8
     let found = Found {}
     let list = project_list(home, dev, path, if json { Screen {} } else { ui }, mut found)
     if json { std.sys.Stdio.write_out(projects_json(list, found))?; return projects_status(found) }
+    if interactive && tui_tty() {
+        let items: Vec<TuiItem> = []
+        for p in list {
+            if p.row.bytes < PROJECT_SMALL { continue }
+            let age = if p.idle == 0 { "today" } else if p.idle == 1 { "1d idle" } else { "${p.idle}d idle" }
+            items.push(TuiItem {
+                key: p.item.key.clone(), name: "${p.item.parent}/${p.item.leaf}",
+                bytes: p.row.bytes, detail: age, blocked: p.reason.clone(),
+            })
+        }
+        let picked = tui_multi_select("Rebuildable projects", items, true, ui.color)
+        if picked.is_empty() { return projects_status(found) }
+        return recover_batch_tui(home, dev, "clean", picked, ui)?
+    }
     loop {
         let options: Vec<str> = []
         let blocked = ""

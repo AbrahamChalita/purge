@@ -1,0 +1,88 @@
+namespace purge
+
+priv fn key_ev(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS, key: code, us_key: Option<u32>.None }
+}
+
+test "tui_visible filters, sorts by size or name, and separates blocked items" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "a", name: "Beta", bytes: 100, detail: "com.beta" },
+        TuiItem { key: "b", name: "Alpha", bytes: 500, detail: "com.alpha" },
+        TuiItem { key: "c", name: "Gamma", bytes: 200, blocked: "Running" },
+    ]
+    let s = MultiState {}
+    let by_size = tui_visible(items, s)
+    assert by_size == [1u64, 0u64]
+    s.sort_by_size = false
+    assert tui_visible(items, s) == [1u64, 0u64]
+    s.filter = "beta"
+    assert tui_visible(items, s) == [0u64]
+    s.filter = ""
+    s.show_blocked = true
+    assert tui_visible(items, s) == [2u64]
+}
+
+test "tui_multi_step supports arrows, Space multi-select, select-all, filter and Enter" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "k1", name: "Dia", bytes: 900 },
+        TuiItem { key: "k2", name: "Ask", bytes: 400 },
+        TuiItem { key: "k3", name: "Warp", bytes: 100, blocked: "Running" },
+    ]
+    // Enter with nothing selected picks the highlighted row immediately.
+    let s1 = MultiState {}
+    tui_multi_step(mut s1, key_ev(terminal.KEY_DOWN, 0), items, true)
+    assert s1.cursor == 1
+    tui_multi_step(mut s1, key_ev(terminal.KEY_ENTER, 0), items, true)
+    assert s1.done && tui_multi_result(items, s1) == ["k2"]
+
+    // Space marks multiple items; Enter returns them in order.
+    let s2 = MultiState {}
+    tui_multi_step(mut s2, key_ev(' ', 0), items, false)
+    tui_multi_step(mut s2, key_ev(terminal.KEY_DOWN, 0), items, false)
+    tui_multi_step(mut s2, key_ev(' ', 0), items, false)
+    // Select-all must do nothing when allow_all is false.
+    tui_multi_step(mut s2, key_ev('a', 0), items, false)
+    assert s2.selected.len() == 2
+    tui_multi_step(mut s2, key_ev(terminal.KEY_ENTER, 0), items, false)
+    assert tui_multi_result(items, s2) == ["k1", "k2"]
+
+    // Select-all toggles when allow_all is true.
+    let s3 = MultiState {}
+    tui_multi_step(mut s3, key_ev('a', 0), items, true)
+    assert s3.selected.len() == 2
+    tui_multi_step(mut s3, key_ev('a', 0), items, true)
+    assert s3.selected.len() == 0
+
+    // Live filter + Backspace + Escape clears filter before cancelling.
+    let s4 = MultiState {}
+    tui_multi_step(mut s4, key_ev('/', 0), items, true)
+    tui_multi_step(mut s4, key_ev('a', 0), items, true)
+    tui_multi_step(mut s4, key_ev('s', 0), items, true)
+    assert s4.filter == "as"
+    tui_multi_step(mut s4, key_ev(terminal.KEY_BACKSPACE, 0), items, true)
+    assert s4.filter == "a"
+    tui_multi_step(mut s4, key_ev(terminal.KEY_ENTER, 0), items, true)
+    assert !s4.typing && s4.filter == "a"
+    tui_multi_step(mut s4, key_ev(terminal.KEY_ESCAPE, 0), items, true)
+    assert !s4.cancelled && s4.filter.is_empty()
+    tui_multi_step(mut s4, key_ev('q', 0), items, true)
+    assert s4.cancelled && tui_multi_result(items, s4).is_empty()
+}
+
+test "tui_confirm_step and tui_select_step handle Enter, jumps and cancel" {
+    assert tui_confirm_step(key_ev(terminal.KEY_ENTER, 0)) == 1
+    assert tui_confirm_step(key_ev(terminal.KEY_ESCAPE, 0)) == -1
+    assert tui_confirm_step(key_ev('q', 0)) == -1
+    assert tui_confirm_step(key_ev('c', terminal.MOD_CTRL)) == -1
+    assert tui_confirm_step(key_ev('x', 0)) == 0
+
+    let c: u64 = 0
+    assert tui_select_step(mut c, key_ev(terminal.KEY_DOWN, 0), 5) == -1 && c == 1
+    assert tui_select_step(mut c, key_ev(terminal.KEY_UP, 0), 5) == -1 && c == 0
+    assert tui_select_step(mut c, key_ev(terminal.KEY_UP, 0), 5) == -1 && c == 4
+    assert tui_select_step(mut c, key_ev('3', 0), 5) == 2
+    assert tui_select_step(mut c, key_ev('9', 0), 5) == -1
+    assert tui_select_step(mut c, key_ev(terminal.KEY_ENTER, 0), 5) == 4
+    assert tui_select_step(mut c, key_ev(terminal.KEY_ESCAPE, 0), 5) == -2
+    assert tui_select_step(mut c, key_ev('q', 0), 5) == -2
+}
