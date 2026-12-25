@@ -280,7 +280,7 @@ The comparison below uses [Mole's public README at `1ca807b`](https://github.com
 | Task | Purge | Mole |
 | --- | --- | --- |
 | Find large files | Read-only explorer for any folder with filter, Finder reveal and JSON; 14 developer cache locations with age and sizes | Interactive disk explorer, arbitrary directories, large files and JSON |
-| Clean up | Eight developer targets, limited app logs and caches, and leftover cache or log folders with no owner found | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
+| Clean up | Eight developer targets, seven kinds of rebuildable project folder, limited app logs and caches, and leftover cache or log folders with no owner found. One item per confirmation | Broad cache, log, temporary file, app leftover, installer and project cleanup, with dry runs and protection lists |
 | Recover | Private history and `undo` picker for verified staged or trashed items when the original path is free | Text and JSON history; uninstall and analyzer use Trash by default, while `clean`, `purge` and `installer` delete permanently |
 | Uninstall | Ten pinned products plus generic plain Developer ID-signed apps, guided manual removal for others, compare before and after, repeat checks by bundle ID | Remove installed apps and associated items, review data choices, check for leftovers after removal |
 | Maintain the Mac | Read-only checks for unusual apps and background services | System health dashboard, optimization, universal binary slimming and other maintenance commands |
@@ -335,7 +335,10 @@ blood test --engine native
 blood check
 blood lint
 blood build purge.main -o ./purge-mac
+ci/smoke.sh ./purge-mac
 ```
+
+[CI](.github/workflows/ci.yml) runs the same steps on macOS 15 and 26 (Apple Silicon) with the Blood archive pinned by SHA-256. It also fails on lint advisories in Purge's own code. The [smoke test](ci/smoke.sh) runs read-only commands in a disposable home and checks that nothing there changed. When you change the version, edit both `package.blood` and `VERSION` in `main.blood`; a test compares them, and a release tag must be `v` plus that version.
 
 Run these commands sequentially; concurrent compiler jobs can supersede one another. Follow the [official Blood agent guide](https://github.com/anomalyco/blood/blob/v0.0.21/skills/blood/SKILL.md): iterate with `blood test`, then run check, lint and build. Scanner and recovery tests create isolated temporary directories. Audit tests use Blood's in-memory filesystem.
 

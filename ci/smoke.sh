@@ -1,0 +1,60 @@
+#!/bin/sh
+# Read-only smoke test of a built binary in a disposable home.
+# Usage: ci/smoke.sh ./purge-mac
+set -eu
+
+bin=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# Purge refuses a home reached through a link, and macOS links /var.
+HOME=$(cd "$tmp" && pwd -P)/home
+export HOME
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+# run EXPECTED_STATUS ARGS... leaves the output in $out
+run() {
+    want=$1; shift
+    status=0
+    out=$("$bin" "$@" 2>&1 </dev/null) || status=$?
+    [ "$status" = "$want" ] || { echo "$out" >&2; fail "purge-mac $* exited $status, expected $want"; }
+    echo "ok: purge-mac $* ($status)"
+}
+has() { case $out in *"$1"*) ;; *) echo "$out" >&2; fail "output lacks: $1" ;; esac; }
+valid_json() { printf '%s' "$out" | plutil -convert json -o /dev/null -- - || fail "invalid JSON"; }
+
+app=$HOME/code/app
+mkdir -p "$app/node_modules/left/lib" "$app/src" "$HOME/Library/Caches/pip" "$HOME/Library/Logs"
+echo '{}' > "$app/package.json"
+echo '{}' > "$app/package-lock.json"
+echo 'source' > "$app/src/main.js"
+echo 'module' > "$app/node_modules/left/lib/index.js"
+echo 'cache' > "$HOME/Library/Caches/pip/entry"
+find "$HOME" -exec touch -h -t 202001010000 {} +
+state() { (cd "$HOME" && find . -exec stat -f '%N %i %p %z %m' {} + | sort); }
+before=$(state)
+
+version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' "$root/package.blood")
+run 0 --version
+[ "$out" = "purge-mac $version" ] || fail "--version printed '$out', package.blood says $version"
+if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
+    [ "${GITHUB_REF_NAME:-}" = "v$version" ] || fail "tag ${GITHUB_REF_NAME:-} does not match v$version"
+fi
+
+run 0 --help; has "--version"
+run 0; has "Usage: purge-mac"
+run 0 scan --json; has "\"name\":\"pip\",\"measured\":true"; valid_json
+run 0 explore "$HOME" --json; valid_json
+run 0 projects --json; has '"path":"code/app/node_modules"'; has '"eligible":true'; valid_json
+run 0 clean "$app/node_modules"; has "Preview only"
+run 0 history
+
+# Nothing may move without a terminal to confirm in.
+run 1 clean "$app/node_modules" --apply
+run 2 clean "$HOME/Library"
+run 2 explore "$HOME/missing"
+run 2 unknown
+run 2 --version extra
+
+[ "$before" = "$(state)" ] || fail "a read-only command changed the home folder"
+echo "Smoke test passed: purge-mac $version"
