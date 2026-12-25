@@ -159,6 +159,7 @@ priv struct Gate {
     digest: str = "",
     bytes: u64 = 0,
     reason: str = "",
+    staged_id: str = "",
 }
 
 priv fn say(gate: Gate, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -425,6 +426,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     }
     let route = Route { home: path.clone(), id: id.clone(), parent: parent_ino }
     review_move(route, parent, cache.leaf, op, leaf, op, user, plan, cache, "staged", gate)?
+    gate.staged_id = id.clone()
     say(gate, "  Staged and verified. ID: $id\n  Run purge-mac undo to restore or purge-mac trash after testing.\n\n")?
 }
 
@@ -624,7 +626,34 @@ priv fn execute_batch(path: str, dev: u64, cmd: str, ready: Vec<BatchReview>) ->
     0
 }
 
-priv fn recover_batch_tui(path: str, dev: u64, cmd: str, keys: Vec<str>, ui: Screen) -> u8
+priv fn undo_ids_direct(path: str, dev: u64, ids: Vec<str>, ui: Screen) -> (u64, u64, u64)
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } {
+    let restored: u64 = 0
+    let bytes: u64 = 0
+    let failed: u64 = 0
+    for i in 0..ids.len() {
+        let id = ids[ids.len() - 1 - i]
+        show_status(ui, "Restoring ${batch_label(id, "undo")}…")
+        let probe = Gate { apply: false, quiet: true }
+        let code = recover_item(path, dev, "undo", id, true, mut probe)
+        if code != 0 || probe.digest.is_empty() {
+            failed += 1
+            continue
+        }
+        let run = Gate { apply: true, quiet: true, approved: probe.digest.clone() }
+        if recover_item(path, dev, "undo", id, true, mut run) == 0 {
+            restored += 1
+            bytes = bytes.saturating_add(probe.bytes)
+        } else {
+            failed += 1
+        }
+    }
+    clear_status(ui)
+    (restored, bytes, failed)
+}
+
+// Returns 0 on success, 1 on failure or nothing movable, 2 if cancelled.
+priv fn recover_batch_tui_result(path: str, dev: u64, cmd: str, keys: Vec<str>, ui: Screen) -> u8
     needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio, terminal.HostSys, std.os.ExitCleanup }
     fails { std.sys.IoError } {
     if keys.is_empty() { return 0 }
@@ -659,9 +688,16 @@ priv fn recover_batch_tui(path: str, dev: u64, cmd: str, keys: Vec<str>, ui: Scr
     let action = "$verb $count (${size(total)})"
     if !tui_confirm("Review $action", lines, note, action, ui.color) {
         std.sys.Stdio.write_out("\n  Cancelled. Nothing moved.\n\n")?
-        return 0
+        return 2
     }
     execute_batch(path, dev, cmd, ready)?
+}
+
+priv fn recover_batch_tui(path: str, dev: u64, cmd: str, keys: Vec<str>, ui: Screen) -> u8
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio, terminal.HostSys, std.os.ExitCleanup }
+    fails { std.sys.IoError } {
+    let rc = recover_batch_tui_result(path, dev, cmd, keys, ui)?
+    if rc == 2 { 0 } else { rc }
 }
 
 // Review everything, ask once, then move only what was reviewed.

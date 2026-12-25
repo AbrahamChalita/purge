@@ -112,8 +112,43 @@ test "tui_bar, tab switching, secondary action and home hotkeys work cleanly" {
     assert tui_home_step(mut hc, key_ev(terminal.KEY_DOWN, 0)).is_empty() && hc == 1
     assert tui_home_step(mut hc, key_ev(terminal.KEY_ENTER, 0)) == "uninstall"
     assert tui_home_step(mut hc, key_ev('1', 0)) == "clean"
+    assert tui_home_step(mut hc, key_ev('c', 0)) == "custom_clean"
+    assert tui_home_step(mut hc, key_ev('C', 0)) == "custom_clean"
     assert tui_home_step(mut hc, key_ev('r', 0)) == "recovery"
     assert tui_home_step(mut hc, key_ev('P', 0)) == "protect"
     assert tui_home_step(mut hc, key_ev('u', 0)) == "update"
     assert tui_home_step(mut hc, key_ev('q', 0)) == "quit"
+}
+
+test "tui_quick_step and tui_tab_needs_load handle actions, toggles and lazy tabs" {
+    let scroll: u64 = 0
+    let show_kept = false
+    // With nothing staged, u/t stay; c/Enter/Esc/q/Ctrl+C act.
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('u', 0), false, false, 0).is_empty()
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('t', 0), false, false, 0).is_empty()
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('b', 0), false, false, 0).is_empty() && !show_kept
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('c', 0), false, false, 0) == "custom"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev(terminal.KEY_ENTER, 0), false, false, 0) == "done"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev(terminal.KEY_ESCAPE, 0), false, false, 0) == "done"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('q', 0), false, false, 0) == "done"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('c', terminal.MOD_CTRL), true, true, 5) == "done"
+
+    // With staged and kept items, u/t/b work and scrolling clamps.
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('u', 0), true, true, 5) == "undo"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('t', 0), true, true, 5) == "trash"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('j', 0), true, true, 3).is_empty() && scroll == 1
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev(terminal.KEY_PAGE_DOWN, 0), true, true, 3).is_empty() && scroll == 2
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev(terminal.KEY_DOWN, 0), true, true, 3).is_empty() && scroll == 2
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('k', 0), true, true, 3).is_empty() && scroll == 1
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('b', 0), true, true, 3).is_empty() && show_kept && scroll == 0
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('B', 0), true, true, 3).is_empty() && !show_kept
+
+    let tabs: Vec<str> = ["All", "Dev", "Projects", "Installers"]
+    let unloaded: Set<str> = Set.new()
+    let _ = unloaded.insert("Projects")
+    assert !tui_tab_needs_load(tabs, 0, unloaded)
+    assert !tui_tab_needs_load(tabs, 1, unloaded)
+    assert tui_tab_needs_load(tabs, 2, unloaded)
+    assert !tui_tab_needs_load(tabs, 3, unloaded)
+    assert !tui_tab_needs_load(tabs, 9, unloaded)
 }

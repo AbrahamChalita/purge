@@ -178,3 +178,32 @@ test "unwritable parent blocks staging and undo cleanly" {
         assert blocked_undo == 1
     }
 }
+
+test "stage records staged_id and undo_ids_direct restores multiple caches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-quick-undo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.make_dir_all("$home/.npm/_logs")?
+        std.sys.write_text("$home/.npm/_logs/2026-12-23T22_15_57_640Z-debug-0.log", "npm")?
+
+        let ids: Vec<str> = []
+        for key in ["go", "npm.logs"] {
+            let probe = Gate { apply: false, quiet: true }
+            assert recover_item(home, dev, "clean", key, true, mut probe) == 0
+            assert !probe.digest.is_empty()
+            let run = Gate { apply: true, quiet: true, approved: probe.digest.clone() }
+            assert recover_item(home, dev, "clean", key, true, mut run) == 0
+            assert !run.staged_id.is_empty() && run.staged_id.ends_with("-$key")
+            ids.push(run.staged_id.clone())
+        }
+        assert path_state("$home/Library/Caches/go-build/README", .File) is .Missing
+        assert path_state("$home/.npm/_logs/2026-12-23T22_15_57_640Z-debug-0.log", .File) is .Missing
+
+        let (ok_n, ok_b, bad_n) = undo_ids_direct(home, dev, ids, Screen {})
+        assert ok_n == 2 && bad_n == 0 && ok_b > 0
+        assert path_state("$home/Library/Caches/go-build/README", .File) is .Present
+        assert path_state("$home/.npm/_logs/2026-12-23T22_15_57_640Z-debug-0.log", .File) is .Present
+    }
+}
