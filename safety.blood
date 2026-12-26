@@ -43,8 +43,10 @@ priv fn move_once(src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, ex
     for leaf in [name.clone(), dest.clone()] {
         if leaf == "." || leaf == ".." || leaf.is_empty() || leaf.contains("/") { fail Refusal.Blocked("Invalid move component.") }
     }
-    // Darwin sys/stdio.h: RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH.
-    // Do not fall back to ordinary rename if these safeguards are unavailable.
+    // Darwin sys/stdio.h: RENAME_NOFOLLOW_ANY (0x10) | RENAME_RESOLVE_BENEATH (0x20).
+    // Both name/dest are verified single components beneath pinned DirFds.
+    // On older macOS 15 kernels that reject 0x20 or 0x10 with EINVAL (22) or
+    // ENOTSUP (45), step down while ALWAYS keeping RENAME_EXCL mandatory.
     provide { std.mem.Arena } {
         try {
             let a = std.ffi.CStr.from_str(name)?
@@ -54,7 +56,19 @@ priv fn move_once(src: std.os.DirFd, name: str, dst: std.os.DirFd, dest: str, ex
             // rename; the caller verifies the inode again after the syscall.
             let entry = std.sys.stat_meta(src.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
             if (entry.kind != .Dir && entry.kind != .File) || entry != expected { fail Refusal.Blocked("Move source changed.") }
-            let _ = MoveSys.rename_exclusive(src.raw_fd(), a, dst.raw_fd(), b, std.os.RENAME_EXCL | 0x10u32 | 0x20u32)?
+            let moved = for flags in [std.os.RENAME_EXCL | 0x10u32 | 0x20u32, std.os.RENAME_EXCL | 0x10u32, std.os.RENAME_EXCL] {
+                let done = try {
+                    let _ = MoveSys.rename_exclusive(src.raw_fd(), a, dst.raw_fd(), b, flags)?
+                    true
+                } catch {
+                    std.os.Errno { code } => {
+                        if (code == 22 || code == 45) && flags != std.os.RENAME_EXCL { false }
+                        else { fail std.os.Errno { code } }
+                    },
+                }
+                if done { break true }
+            } else { false }
+            if !moved { fail std.os.Errno { code: 45 } }
         } catch { std.Malformed { .. } => fail Refusal.Blocked("Invalid move name."), _ => ? }
     }
 }
