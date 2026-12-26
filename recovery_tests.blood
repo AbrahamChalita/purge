@@ -60,10 +60,15 @@ test "preview, noninteractive apply and wrong confirmation leave no journal" {
         assert recover_command(home, dev, "clean", "go", false) == 0
         assert recover_command(home, dev, "clean", "go", true) == 1
         std.sys.Stdio.CaptureControl.set_tty(true)
-        std.sys.Stdio.CaptureControl.feed_text("yes\n")
+        std.sys.Stdio.CaptureControl.feed_text("\n")
+        assert recover_command(home, dev, "clean", "go", true) == 1
+        std.sys.Stdio.CaptureControl.feed_text("no\n")
         assert recover_command(home, dev, "clean", "go", true) == 1
         assert probe(home, dev, VAULT, .Dir) is .Missing
         assert std.sys.Fs.read_text("$home/Library/Caches/go-build/README")? == "placeholder"
+        std.sys.Stdio.CaptureControl.feed_text("y\n")
+        assert recover_command(home, dev, "clean", "go", true) == 0
+        assert probe(home, dev, VAULT, .Dir) is .Present
     }
 }
 

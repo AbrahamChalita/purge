@@ -343,7 +343,8 @@ test "simulated generic app stages, trashes and restores only its bundle" {
         assert probe(home, dev, VAULT, .Dir) is .Missing
         assert std.sys.Fs.read_text("$bundle/Contents/MacOS/Fixture")? == "binary"
         std.sys.Stdio.CaptureControl.set_tty(true)
-        std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+        assert key_label(key) == "Fixture App.app"
+        std.sys.Stdio.CaptureControl.feed_text("stage ${key_label(key)}\n")
         assert recover_command(home, dev, "clean", key, true) == 0
         assert probe(home, dev, "Applications/Fixture App.app", .Dir) is .Missing
         let list = std.sys.Fs.list_lossless("$home/$VAULT")?
@@ -436,7 +437,8 @@ test "generic layout accepts sealed framework structures during review" {
         assert recover_command(home, dev, "clean", key, false) == 0
         assert probe(home, dev, VAULT, .Dir) is .Missing
         std.sys.Stdio.CaptureControl.set_tty(true)
-        std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+        assert key_label(key) == "Framework Fixture.app"
+        std.sys.Stdio.CaptureControl.feed_text("stage ${key_label(key)}\n")
         assert recover_command(home, dev, "clean", key, true) == 0
         let list = std.sys.Fs.list_lossless("$home/$VAULT")?
         let id = ""
@@ -649,7 +651,7 @@ test "generic recovery rejects tampered receipts, payloads and endpoints" {
         let .Some(key) = generic_key_for(false, "Fixture App") else { assert false; return }
         let .Some(cache) = cache_for(key) else { assert false; return }
         std.sys.Stdio.CaptureControl.set_tty(true)
-        std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+        std.sys.Stdio.CaptureControl.feed_text("y\n")
         assert recover_command(home, dev, "clean", key, true) == 0
         let list = std.sys.Fs.list_lossless("$home/$VAULT")?
         let id = ""

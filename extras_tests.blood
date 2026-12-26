@@ -115,9 +115,9 @@ test "upkeep tasks run only fixed tools after confirmation" {
         // A preview and a wrong answer change nothing.
         assert run_upkeep(upkeep(false)[2], false, false)? == 0 && !Tuner.quiet_finder()
         std.sys.Stdio.CaptureControl.set_tty(true)
-        std.sys.Stdio.CaptureControl.feed_text("yes\n")
+        std.sys.Stdio.CaptureControl.feed_text("no\n")
         assert run_upkeep(upkeep(false)[2], false, true)? == 1 && !Tuner.quiet_finder()
-        std.sys.Stdio.CaptureControl.feed_text("run dsstore\n")
+        std.sys.Stdio.CaptureControl.feed_text("y\n")
         assert run_upkeep(upkeep(false)[2], false, true)? == 0 && Tuner.quiet_finder()
         std.sys.Stdio.CaptureControl.feed_text("run dsstore\n")
         assert run_upkeep(upkeep(true)[2], true, true)? == 0 && !Tuner.quiet_finder()

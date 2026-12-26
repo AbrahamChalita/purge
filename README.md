@@ -52,7 +52,7 @@ Footer hotkeys from home: **`C`** Custom Clean (parallelized picker across **39*
 - **Clear about freeing space** — Staging alone frees 0 B. Summary screens clearly show **`x` free space** (parallel `O_NOFOLLOW` permanent delete behind explicit confirmation), **`t` Trash**, **`u` undo**, and **`Enter` keep staged**.
 - **Never empties Trash** — Removing items from Trash ends recovery; Purge leaves that decision to you.
 - **Strict allowlists & `lsof` checks** — Unknown layouts, protected paths, and files currently open by any process stay in place (generic `node`/`python`/`ruby`/`java` background processes don't block idle caches).
-- **Minimal, fixed `sudo`** — Only opted-in administrator actions invoke fixed, non-shell `sudo` commands (root-owned App Store app moves have not yet been tried live; Developer ID moves have).
+- **Minimal, fixed `sudo`** — Only opted-in administrator actions invoke fixed, non-shell `sudo` commands (both Developer ID and root-owned Mac App Store app moves & restores have been verified live).
 
 ## How Purge compares with Mole
 

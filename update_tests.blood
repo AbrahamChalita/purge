@@ -50,7 +50,7 @@ test "offline update verifies signature, keeps previous binary and swaps atomica
         std.sys.write_text(archive, "fake-archive")?
         std.sys.Stdio.CaptureControl.set_tty(true)
         // Wrong confirmation leaves target unchanged.
-        std.sys.Stdio.CaptureControl.feed_text("yes\n")
+        std.sys.Stdio.CaptureControl.feed_text("no\n")
         assert update_command(target, archive, true, false, Screen {})? == 1
         assert std.sys.Fs.read_text(target)? == "old-binary-contents"
         // Exact confirmation swaps and backs up old binary.

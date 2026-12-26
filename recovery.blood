@@ -183,7 +183,7 @@ priv fn say(gate: Gate, text: str) needs { std.sys.Stdio } fails { std.sys.IoErr
     if !gate.quiet { std.sys.Stdio.write_out(text)? }
 }
 
-priv fn allow(phrase: str, mut gate: Gate, plan: Plan) -> bool needs { std.sys.Stdio } fails { Refusal, std.sys.IoError } {
+priv fn allow(phrase: str, mut gate: Gate, plan: Plan, shown: str = "") -> bool needs { std.sys.Stdio } fails { Refusal, std.sys.IoError } {
     gate.digest = plan.digest.clone()
     gate.bytes = plan.allocated
     if !gate.approved.is_empty() {
@@ -191,20 +191,24 @@ priv fn allow(phrase: str, mut gate: Gate, plan: Plan) -> bool needs { std.sys.S
         return true
     }
     if gate.quiet { return false }
-    confirm(phrase, gate.apply)?
+    confirm(phrase, gate.apply, shown)?
 }
 
-priv fn confirm(phrase: str, apply: bool) -> bool needs { std.sys.Stdio } fails { Refusal, std.sys.IoError } {
+priv fn confirm(phrase: str, apply: bool, shown: str = "") -> bool needs { std.sys.Stdio } fails { Refusal, std.sys.IoError } {
     if !apply {
         std.sys.Stdio.write_out("  Preview only. Add --apply for a new review and confirmation.\n\n")?
         return false
     }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail Refusal.Blocked("Confirmation requires an interactive terminal.") }
-    std.sys.Stdio.write_out("  Type $phrase to continue: ")?
+    let label = if shown.is_empty() { phrase.clone() } else { shown.clone() }
+    std.sys.Stdio.write_out("  Confirm $label? [y/N]: ")?
     let input = std.bytes.Bytes.new()
     let n = std.sys.Stdio.read_in_max(mut input, 256)?
     let answer = try { std.text.from_utf8_slice(input.view_of())? } catch { std.Malformed { .. } => fail Refusal.Blocked("Invalid confirmation.") }
-    if n != phrase.len() + 1 || answer != "$phrase\n" { fail Refusal.Blocked("Confirmation cancelled.") }
+    let ok_short = answer == "y\n" || answer == "Y\n" || answer == "yes\n" || answer == "YES\n"
+    let ok_phrase = n == phrase.len() + 1 && answer == "$phrase\n"
+    let ok_shown = !shown.is_empty() && n == shown.len() + 1 && answer == "$shown\n"
+    if !ok_short && !ok_phrase && !ok_shown { fail Refusal.Blocked("Confirmation cancelled.") }
     true
 }
 
@@ -494,7 +498,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     defer std.os.DirFd.close_quiet(move dst)
     let name = if staged { leaf.clone() } else { trash_name.clone() }
     let dest = if undo { cache.leaf.clone() } else { trash_name.clone() }
-    say(gate, "\n  ◆ Purge  /  $action $id\n\n  $from\n  → $to\n")?
+    say(gate, "\n  ◆ Purge  /  ${if undo { "Undo" } else { "Trash" }} ${key_label(cache.key)}\n\n  $from\n  → $to\n")?
     writable(src, from)?
     if !(undo && (svc_admin(cache.key) || sys_key(cache.key))) { writable(dst, to)? }
     writable(op, "the recovery journal")?
@@ -512,7 +516,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
         let plan = snapshot_cache(source, cache.key, user)?
         let parent_ino = std.sys.stat_ino(parent.borrow().fstat()?)
         if receipt(id, parent_ino, plan) != record { fail Refusal.Blocked("Original app differs from the stored receipt.") }
-        if !allow("undo $id", mut gate, plan)? { return }
+        if !allow("undo $id", mut gate, plan, "undo ${key_label(cache.key)}")? { return }
         if node_at(op, "replaced.app")? is .Some(_) { fail Refusal.Blocked("replaced.app already exists in journal.") }
         let cur_stat = std.sys.stat_meta(current.borrow().fstat()?)
         let orig_stat = std.sys.stat_meta(source.borrow().fstat()?)
@@ -557,7 +561,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
         if !undo { say(gate, "  Finder will also ask for a password when you empty Trash.\n")? }
     }
     if !undo { say(gate, "  Emptying Trash, including automatic emptying, ends recovery.\n")? }
-    if !allow(if picked || project_key(cache.key) { "$action ${key_label(cache.key)}" } else { "$action $id" }, mut gate, plan)? { return }
+    if !allow(if picked || project_key(cache.key) { "$action ${key_label(cache.key)}" } else { "$action $id" }, mut gate, plan, "$action ${key_label(cache.key)}")? { return }
     verify_location(home, VAULT, base, user)?
     verify_location(base, id, op, user)?
     if staged { verify_location(base, id, src, user)? } else { verify_location(home, ".Trash", src, user)? }
