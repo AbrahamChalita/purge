@@ -88,15 +88,24 @@ priv fn log_file(name: str) -> bool {
 priv fn strict_cache_entry(is_logs: bool, section: str, name: str, depth: u64, folder: bool) -> bool {
     if is_logs { return if folder { depth < 6 && orphan_entry(name, true) } else { log_file(name) && orphan_entry(name, false) } }
     if depth == 0 {
-        if !folder { return name == "Cache.db" || name == "Cache.db-shm" || name == "Cache.db-wal" }
+        if !folder {
+            return name == "Cache.db" || name == "Cache.db-shm" || name == "Cache.db-wal" ||
+                name == "Cache.db-journal" || name == "SessionStorage.plist" || name == "CacheStorage.plist"
+        }
         return name == "fsCachedData" || name == "WebKit" || name == "org.sparkle-project.Sparkle" ||
-            name == "com.apple.metal" || name == "com.apple.metalfe"
+            name == "com.apple.metal" || name == "com.apple.metalfe" ||
+            name == "Crashpad" || name == "Sentry" || name == "sentry" ||
+            name == "GPUCache" || name == "DawnGraphiteCache" || name == "DawnWebGPUCache" ||
+            name == "GrShaderCache" || name == "ShaderCache" || name == "Code Cache" ||
+            name == "Cache" || name == "Cache_Data" || name == "HTTPStorages" ||
+            name == "com.plausiblelabs.crashreporter.data"
     }
     if section == "fsCachedData" { return depth == 1 && !folder && uuid_name(name) }
     // Sites keep offline data in the other WebKit folders.
     if section == "WebKit" { return depth > 1 || (folder && (name == "NetworkCache" || name == "AlternativeServices" || name == "HSTS")) }
     // Sparkle keeps downloaded updates here, including whole apps.
-    std.text.ascii_lower_str(name) != ".git"
+    if section == "org.sparkle-project.Sparkle" { return std.text.ascii_lower_str(name) != ".git" }
+    std.text.ascii_lower_str(name) != ".git" && orphan_data_entry(name, folder)
 }
 
 priv fn desk_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {

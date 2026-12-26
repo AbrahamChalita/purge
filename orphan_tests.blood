@@ -184,7 +184,7 @@ priv fn age_tree(path: str) -> bool needs { std.sys.Process } {
     capture("/usr/bin/find", [path.clone(), "-exec", "/usr/bin/touch", "-h", "-t", "202601010000", "{}", "+"]) is .Some(_)
 }
 
-test "leftover cache waits a day, then stages, trashes and restores without touching personal data" {
+test "leftover cache and data stage immediately without waiting 24 hours, including empty dirs and loose files" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("purge-orphan")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -199,10 +199,25 @@ test "leftover cache waits a day, then stages, trashes and restores without touc
         std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
         std.sys.Stdio.CaptureControl.set_tty(true)
         std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
-        assert recover_command(home, dev, "clean", key, true) == 1
-        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("last 24 hours")
-        assert probe(home, dev, VAULT, .Dir) is .Missing
-        assert age_tree(dir)
+        assert recover_command(home, dev, "clean", key, true) == 0
+        assert probe(home, dev, "Library/Caches/org.test.Gone", .Dir) is .Missing
+        assert std.sys.Fs.read_text("$home/Library/Application Support/org.test.Gone/profile")? == "keep"
+
+        // Empty leftover data dir and 0o666 file inside orphan.data.* also stage cleanly.
+        let .Some(empty_it) = orphan_data_item("Containers/org.test.Empty", true) else { assert false; return }
+        std.sys.Fs.make_dir_all("$home/Library/Containers/org.test.Empty")?
+        std.sys.Stdio.CaptureControl.feed_text("stage ${key_label(empty_it.key)}\n")
+        assert recover_command(home, dev, "clean", empty_it.key, true) == 0
+        assert probe(home, dev, "Library/Containers/org.test.Empty", .Dir) is .Missing
+
+        let .Some(loose_it) = orphan_data_item("Application Support/org.test.Loose", true) else { assert false; return }
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/org.test.Loose")?
+        std.sys.write_text("$home/Library/Application Support/org.test.Loose/prefs", "ok")?
+        assert capture("/bin/chmod", ["666", "$home/Library/Application Support/org.test.Loose/prefs"]) is .Some(_)
+        assert capture("/usr/bin/mkfifo", ["$home/Library/Application Support/org.test.Loose/pipe"]) is .Some(_)
+        std.sys.Stdio.CaptureControl.feed_text("stage ${key_label(loose_it.key)}\n")
+        assert recover_command(home, dev, "clean", loose_it.key, true) == 0
+        assert probe(home, dev, "Library/Application Support/org.test.Loose", .Dir) is .Missing
     }
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("purge-orphan-move")?

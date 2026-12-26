@@ -982,6 +982,9 @@ priv fn quick_clean(home: str, dev: u64, ui: Screen) -> str
             else if (row.duplicates > 0 || row.linked > 0) && !linked_tree(key) { "Hard-linked files" }
             else if ps.trim().is_empty() { "Process check unavailable" }
             else if busy(key, ps) { "Possible active tools" }
+            else if open is .Some(list) && !project_user(list, "$home/$rel", "$home/$rel").is_empty() {
+                "${project_user(list, "$home/$rel", "$home/$rel")} is using $key · quit it first"
+            }
             else { folder_block(home, dev, item) }
         if !reason.is_empty() {
             kept.push(TuiItem { key: "", name: key.clone(), bytes: if row.measured { row.bytes } else { 0 }, detail: "~/$rel", blocked: reason, group: "Dev" })
@@ -1137,6 +1140,9 @@ priv fn clean_custom(home: str, dev: u64, ui: Screen) -> str
                 else if row.files == 0 { "Empty" }
                 else if ps.trim().is_empty() { "Process check unavailable" }
                 else if busy(key, ps) { "Possible active tools" }
+                else if open is .Some(list) && !project_user(list, "$home/$rel", "$home/$rel").is_empty() {
+                    "${project_user(list, "$home/$rel", "$home/$rel")} is using $key · quit it first"
+                }
                 else { folder_block(home, dev, item) }
             let sz = if row.measured { row.bytes } else { 0 }
             let pv = "Developer Cache\n\nPath\n  ~/$rel\n\nSize\n  ${size(sz)} (${row.files} files)"
@@ -1681,6 +1687,7 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
     let moved: u64 = 0
     let staged_ids: Vec<str> = []
     let staged_items: Vec<TuiItem> = []
+    let skipped_data: Vec<TuiItem> = []
     let kept_data_paths: u64 = 0
     let data_staged_bytes: u64 = 0
     let data_seen: Set<str> = Set.new()
@@ -1711,12 +1718,19 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
             for dk in app.data_keys {
                 if !data_seen.insert(dk.clone()) { continue }
                 let dgate = Gate { apply: false, quiet: true }
-                if recover_item(home, dev, "clean", dk, true, mut dgate) != 0 || dgate.digest.is_empty() { continue }
+                if recover_item(home, dev, "clean", dk, true, mut dgate) != 0 || dgate.digest.is_empty() {
+                    let why = if !dgate.reason.is_empty() { dgate.reason.clone() } else { "Skipped during verification" }
+                    skipped_data.push(TuiItem { key: dk.clone(), name: batch_label(dk, "clean"), blocked: why })
+                    continue
+                }
                 let drun = Gate { apply: true, quiet: true, approved: dgate.digest.clone() }
                 if recover_item(home, dev, "clean", dk, true, mut drun) == 0 && !drun.staged_id.is_empty() {
                     staged_ids.push(drun.staged_id.clone())
                     staged_items.push(TuiItem { key: dk.clone(), name: batch_label(dk, "clean"), bytes: dgate.bytes, detail: "app data" })
                     data_staged_bytes = data_staged_bytes.saturating_add(dgate.bytes)
+                } else {
+                    let why = if !drun.reason.is_empty() { drun.reason.clone() } else { "Could not move" }
+                    skipped_data.push(TuiItem { key: dk.clone(), name: batch_label(dk, "clean"), blocked: why })
                 }
             }
         } else {
@@ -1757,7 +1771,7 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
     }
     let followup_bytes: u64 = 0
     for f in followup { followup_bytes = followup_bytes.saturating_add(f.bytes) }
-    let act = tui_uninstall_summary(staged_items, followup, final_total, followup_bytes, kept_data_paths, ui.color)
+    let act = tui_uninstall_summary(staged_items, followup, final_total, followup_bytes, kept_data_paths, ui.color, skipped_data)
     if act == "undo" {
         let (ok_n, ok_b, bad_n) = undo_ids_direct(home, dev, staged_ids, ui)
         if bad_n > 0 {

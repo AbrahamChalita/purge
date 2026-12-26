@@ -112,7 +112,7 @@ test "unexpected bundle symlink is never followed or staged" {
 }
 
 test "build artifact and log cleanup require known layouts and idle tools" {
-    assert busy("npm.logs", "/usr/bin/node")
+    assert busy("npm.logs", "/usr/bin/npm") && !busy("npm.logs", "/usr/bin/node")
     assert busy("modules", "/usr/bin/xcodebuild")
     assert busy("modules", "/usr/bin/swift-frontend")
     assert npm_report("2026-12-23T22_15_57_640Z-debug-0.log")

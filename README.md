@@ -126,7 +126,7 @@ Replace `ID` with the complete ID from history. To send a staged cache to Trash 
 | `turbo` | `~/Library/Caches/turbo` | Turborepo local task cache artifacts |
 | `codex.cache` | `~/.codex/cache` | Codex CLI cache files (sessions and auth stay put) |
 
-All **39** cleanup keys take the entire named directory. Unrecognized layouts, partial reads, other owners or volumes, group/world-writable entries and busy tools block the move. From `golangci` down, links move with the folder and are never followed, and any program with a file open there blocks it. Keep logs you may need for diagnostics. The rules for Yarn, Puppeteer, Gradle, CocoaPods, DerivedData, Go modules, Maven, pnpm store, simulators, Docker logs and the newer AI/dev caches come from documented layouts (covered by fixture tests, not yet tried on every real cache). Stop build processes and editors that may start them. Process checks may also block unrelated Node or Python sessions.
+All **39** cleanup keys take the entire named directory. Unrecognized layouts, partial reads, other owners or volumes, group/world-writable entries, busy tool binaries, and path-specific open file handles (`lsof`) block the move (generic `node`/`python`/`ruby`/`java` background processes no longer block idle caches). From `golangci` down, links move with the folder and are never followed. Keep logs you may need for diagnostics. The rules for Yarn, Puppeteer, Gradle, CocoaPods, DerivedData, Go modules, Maven, pnpm store, simulators, Docker logs and the newer AI/dev caches come from documented layouts (covered by fixture tests, not yet tried on every real cache). Stop build processes and editors that may start them.
 
 ### Recovery and limitations
 
@@ -186,7 +186,7 @@ Exit codes for `projects`: `0` complete, `1` partial or a refused move, `2` inva
 `caches`, or the `Apps` tab in **Custom Clean (`C`)**, finds three kinds of folder in your Library:
 
 - **Page caches** of Electron apps, with the same folders and file name rules as browsers.
-- **App caches** in `~/Library/Caches`, only when everything at the top level is a known web, graphics or update cache. A folder with anything else in it stays, and so does one with offline site data (`CacheStorage`, `ServiceWorkers`).
+- **App caches** in `~/Library/Caches`, when everything at the top level is a known web, graphics, crash/telemetry or update cache (`Cache.db*`, `fsCachedData`, `WebKit` network/HSTS caches, `Crashpad`, `Sentry`, `GPUCache`, `Dawn*`, `ShaderCache`, `com.apple.metal*`, `Sparkle`). Folders with unknown entries or offline site data (`CacheStorage`, `ServiceWorkers`) stay in place.
 - **Logs** in `~/Library/Logs`, only when the folder holds nothing but log files.
 
 Quit the app first. An open file in any of an app's Library folders blocks all of its caches. Folders under 1 MiB are counted but not listed. Apple's own folders are never offered.
@@ -405,7 +405,7 @@ Results are ordered by matched path count. Select a candidate in the `Leftovers`
 The `Leftovers` tab in **Uninstall (`2`)** offers the same choice after the detailed review (and **Quick Clean** surfaces a read-only leftover pill with `o`), and JSON lists eligible keys as `clean_keys`. Only `~/Library/Caches/<ID>` and `~/Library/Logs/<ID>` have a key. Profiles, containers, cookies, web data, preferences and mapped vendor folders stay in place.
 
 - The preview and the final check each repeat the whole ownership scan for that ID, then the uninstall review for copies, processes and services. Any owner, gap or weak match stops the move.
-- The folder must have been unchanged for 24 hours, and the preview shows its last change. This is a sign of disuse, not proof.
+- The preview shows the folder's last change. Live ownership, process, and open-file checks prevent staging while an app is still installed or running (there is no 24-hour wait after uninstalling an app; project folders still keep their 24-hour guard).
 - One nested app or installer, credential, browser store, office document, key file, repository, link, hard link or entry owned by someone else keeps the whole folder in place. These are name checks. They cannot recognize every personal file an app might put in a cache.
 - A staged folder uses the same private receipt, `undo` and `trash` as other caches. `undo` does not require the app to be absent, so you can restore after reinstalling it, provided the original path is free. `trash` does not repeat the ownership check.
 

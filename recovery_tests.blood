@@ -46,8 +46,8 @@ test "recovery commands reject paths, wildcards, other catalogs and ambiguous ID
     assert !cache_entry("npm", "tmp", "unfinished", 1, false)
     assert !cache_entry("pip", "", "config", 0, false)
     assert busy("go", "/usr/local/bin/go\n")
-    assert busy("pip", "/usr/bin/python3")
-    assert busy("npm", "/usr/local/bin/node")
+    assert busy("pip", "/usr/bin/pip3") && !busy("pip", "/usr/bin/python3")
+    assert busy("npm", "/usr/local/bin/npm") && !busy("npm", "/usr/local/bin/node")
     assert !busy("go", "/Applications/Logo.app/Contents/MacOS/logo")
 }
 

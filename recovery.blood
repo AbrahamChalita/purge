@@ -98,16 +98,15 @@ priv fn busy(key: str, processes: str) -> bool {
         let name = std.text.ascii_lower_str(parts[parts.len() - 1])
         if key == "go" && (name == "go" || name == "compile" || name == "link" || name == "gofmt" ||
             name == "gopls" || line.contains("/Caches/go-build/")) { return true }
-        if (key == "npm" || key == "npm.logs") && (name == "npm" || name == "npx" || name == "npm-cli.js" || name == "node") { return true }
+        if (key == "npm" || key == "npm.logs") && (name == "npm" || name == "npx" || name == "npm-cli.js") { return true }
         if key == "bun" && (name == "bun" || name == "bunx" || name == "bun-debug" || name == "bun-profile") { return true }
-        if (key == "pnpm" || key == "node-gyp") && (name == "node" || name == "nodejs" ||
-            name == "corepack" || name == "pnpm" || name == "pnpx" || name == "npm" || name == "npx" ||
-            name == "yarn" || name == "node-gyp" || name == "pnpm.cjs") { return true }
+        if (key == "pnpm" || key == "node-gyp") && (name == "corepack" || name == "pnpm" || name == "pnpx" ||
+            name == "npm" || name == "npx" || name == "yarn" || name == "node-gyp" || name == "pnpm.cjs") { return true }
         if key == "node-gyp" && (name == "make" || name == "ninja" || name.starts_with("clang")) { return true }
         if key == "modules" && (name.starts_with("xcode") || name.starts_with("swift") ||
             name.starts_with("clang") || name.contains("sourcekit") || name == "xcbuildservice") { return true }
         if dev_busy(key, name) || desk_busy(key, line) { return true }
-        if key == "pip" && (name.starts_with("pip") || name.starts_with("python")) { return true }
+        if key == "pip" && name.starts_with("pip") { return true }
     }
     false
 }
@@ -389,7 +388,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     defer std.os.DirFd.close_quiet(move source)
     let plan = snapshot_cache(source, cache.key, user)?
     let age = std.sys.Clock.wall().ns - plan.newest
-    if (orphan_key(cache.key) || project_key(cache.key)) && age < DAY_NS {
+    if project_key(cache.key) && age < DAY_NS {
         fail Refusal.Blocked("Something changed this folder in the last 24 hours. It may still be in use.")
     }
     let parent_ino = std.sys.stat_ino(parent.borrow().fstat()?)
@@ -405,7 +404,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
         else if web_key(cache.key) { "Moves one cache folder. Sign-ins, history and site data stay in place." }
         else if dev_index(cache.key) is .Some(i) { DEV_CACHES[i].note.clone() }
         else if orphan_data_key(cache.key) { "Moves leftover data of an uninstalled app. Restore anytime with Undo." }
-        else if orphan_key(cache.key) { "Last change: ${if age / DAY_NS == 1 { "1 day" } else { "${age / DAY_NS} days" }} ago. Moves only this folder. Profiles, settings and other data stay in place." }
+        else if orphan_key(cache.key) { "Last change: ${if age < DAY_NS { "today" } else if age / DAY_NS == 1 { "1 day ago" } else { "${age / DAY_NS} days ago" }}. Moves only this folder. Profiles, settings and other data stay in place." }
         else if cache.parent == "Library/Logs" || cache.key == "npm.logs" { "Moves the entire log folder. Keep any logs needed for troubleshooting." }
         else { "Moves the entire cache. Builds may take longer or need downloads." }
     say(gate, "  → ~/$VAULT/$id/$leaf\n  ${plan.files} files · ${size(plan.allocated)} allocated\n\n  $warning\n  Staging frees no space. Close tools using this directory first.\n")?

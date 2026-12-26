@@ -353,9 +353,16 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
             tree.hash.update("link:$depth:${name.len()}:$name:${m.inode}:${m.changed.ns}:$target;")
             continue
         }
+        // Stale Unix sockets and FIFOs inside uninstalled app data move with the folder untouched.
+        let raw_ftype = std.sys.stat_mode(st) & 0o170000u16
+        if orphan_data_key(key) && m.kind == .Other && (raw_ftype == 0o140000u16 || raw_ftype == 0o010000u16) && m.dev == user.dev &&
+            std.sys.stat_uid(st) == user.uid && std.sys.stat_nlink(st) == 1 {
+            tree.hash.update("special:$depth:${name.len()}:$name:${m.inode}:${m.mode}:${m.changed.ns};")
+            continue
+        }
         let shared = (linked_tree(key) || bundle_key(key) || orphan_data_key(key)) && !folder
         // uv creates its lock files writable by everyone.
-        let loose = item_key(key) || (key == "uv" && !folder && name.ends_with(".lock"))
+        let loose = item_key(key) || orphan_data_key(key) || (key == "uv" && !folder && name.ends_with(".lock"))
         check_entry(st, user, if folder { .Dir } else { .File }, shared, loose, bundle_key(key) || orphan_data_key(key))?
         if !cache_entry(key, section, name, depth, folder) || (executable && (m.mode & 0o100) == 0) {
             fail Refusal.Blocked("Unrecognized or protected ${key_label(key)} entry: $name. Kept in place.")
@@ -408,7 +415,7 @@ priv fn snapshot_cache(dir: std.os.DirFd, key: str, user: Account) -> Plan
         tree.files = 1
         tree.allocated = std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512
     } else { fingerprint(dir, owner, key, "", 0, mut tree)? }
-    if tree.files == 0 && !item_key(key) { fail Refusal.Blocked("Directory is empty.") }
+    if tree.files == 0 && !item_key(key) && !orphan_data_key(key) { fail Refusal.Blocked("Directory is empty.") }
     // A link outside the tree would let another program change the payload.
     for inode in tree.links.keys_view() {
         let seen = tree.links.lookup(inode) ?? (1u64, 0u64)

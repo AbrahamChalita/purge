@@ -109,7 +109,7 @@ test "developer caches need their exact layout and keep signed-in Playwright pro
         assert dev_entry(cache.key, "", "Personal", 0, true) == open
         assert operation_cache("1798086659027470000-${cache.key}") is .Some(_)
     }
-    assert busy("golangci", "/opt/homebrew/bin/golangci-lint") && busy("npx", "/usr/local/bin/node") && !busy("npx", "/usr/bin/nodeinfo")
+    assert busy("golangci", "/opt/homebrew/bin/golangci-lint") && busy("npx", "/usr/local/bin/npx") && !busy("npx", "/usr/local/bin/node") && !busy("npx", "/usr/bin/nodeinfo")
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("purge-dev-caches")?
         defer std.r#test.TempDir.close_quiet(move tmp)

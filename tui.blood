@@ -1601,7 +1601,7 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
             let header = if show_kept {
                 "◆ Purge  /  Quick Clean  ·  Kept in place (${kept.len()})"
             } else if !cleaned.is_empty() {
-                "◆ Purge  /  Quick Clean complete   ·   ${size(total_bytes)} staged (${cleaned.len()} item${if cleaned.len() == 1 { "" } else { "s" }})"
+                "◆ Purge  /  Quick Clean   ·   ${size(total_bytes)} staged (0 B freed yet)"
             } else {
                 "◆ Purge  /  Already clean   ·   0 B staged"
             }
@@ -1613,7 +1613,7 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
             let show_disk = !disk_hint.is_empty() && !show_kept && height >= 13
             let disk_rows: u64 = if show_disk { 1 } else { 0 }
             let note_lines: Vec<str> = if height >= 11 && !cleaned.is_empty() && !show_kept {
-                tui_wrap_line("Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", wrap_w)
+                tui_wrap_line("Staged safely in ~/.purge-mac. Press x to delete & free ${size(total_bytes)} now, t for Trash, u to undo, or Enter to keep staged.", wrap_w)
             } else { [] }
             let note_cap = std.num.min(2u64, note_lines.len())
             let cap = height.saturating_sub(start_y + 2 + note_cap + leftover_rows + disk_rows)
@@ -1684,8 +1684,8 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
                 [("↑↓", "scroll"), ("b", "back to summary"), ("Enter", "done")]
             } else if !cleaned.is_empty() {
                 let pairs: Vec<(str, str)> = [
-                    ("Enter", "done"), ("u", "undo"), ("t", "Trash"),
-                    ("x", "delete"), ("o", "leftovers"), ("c", "custom"),
+                    ("x", "free space"), ("t", "Trash"), ("u", "undo"),
+                    ("Enter", "keep staged"), ("o", "leftovers"), ("c", "custom"),
                 ]
                 if !disk_hint.is_empty() { pairs.push(("e", "explore")) }
                 if !kept.is_empty() { pairs.push(("b", "kept(${kept.len()})")) }
@@ -1833,7 +1833,8 @@ priv fn tui_uninstall_step(mut scroll: u64, event: terminal.Event,
 
 priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
                               total_staged: u64, total_followup: u64,
-                              kept_data_paths: u64, color: bool) -> str
+                              kept_data_paths: u64, color: bool,
+                              skipped_data: Vec<TuiItem> = []) -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
@@ -1856,10 +1857,13 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
         let w = it.name.char_count()
         if w > max_name { max_name = std.num.min(30u64, w) }
     }
-    let row_count: u64 = staged.len() + (if followup.is_empty() { 0u64 } else { 2 + followup.len() })
+    let skipped_rows: u64 = if skipped_data.is_empty() { 0u64 } else { 2 + skipped_data.len() }
+    let followup_rows: u64 = if followup.is_empty() { 0u64 } else { 2 + followup.len() }
+    let row_count: u64 = staged.len() + skipped_rows + followup_rows
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
     let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
     let bar_fill = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_NONE }
     let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
     let extra = if !followup.is_empty() {
@@ -1875,11 +1879,11 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
         if cols < 28 || height < 10 {
             line(mut screen, 0, "Enter done · Resize terminal", ok)
         } else {
-            line(mut screen, 0, "◆ Purge  /  Uninstall complete   ·   ${size(total_staged)} staged (${staged.len()} item${if staged.len() == 1 { "" } else { "s" }})", ok)
+            line(mut screen, 0, "◆ Purge  /  Uninstall   ·   ${size(total_staged)} staged (0 B freed yet)", ok)
             let start_y: u64 = 3
             let wrap_w = cols.saturating_sub(2)
             let note_lines: Vec<str> = if height >= 11 {
-                tui_wrap_line("Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", wrap_w)
+                tui_wrap_line("Staged safely in ~/.purge-mac. Press x to delete & free ${size(total_staged)} now, t for Trash, u to undo, or Enter to keep staged.", wrap_w)
             } else { [] }
             let note_cap = std.num.min(2u64, note_lines.len())
             let cap = height.saturating_sub(start_y + 2 + note_cap)
@@ -1891,9 +1895,11 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
             tui_put_right(mut screen, 1, sx + 2, range_text, muted)
             tui_hline(mut screen, 2, muted)
             let show_bars = max_bytes > 0 && cols >= 70
+            let skip_start = staged.len()
+            let follow_start = staged.len() + skipped_rows
             for idx in scroll..std.num.min(row_count, scroll + cap) {
                 let y = start_y + (idx - scroll)
-                if idx < staged.len() {
+                if idx < skip_start {
                     let it = staged[idx]
                     let label = tui_clip_right(safe_label(it.name), max_name)
                     let rx: u64 = 1
@@ -1905,12 +1911,26 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
                     }
                     tui_put(mut screen, mut rx, y, "  ${pad(if it.bytes > 0 { size(it.bytes) } else { "—" }, 9)}", plain)
                     if !it.detail.is_empty() { tui_put(mut screen, mut rx, y, "  ${it.detail}", muted) }
-                } else if idx == staged.len() {
+                } else if !skipped_data.is_empty() && idx < follow_start {
+                    let sidx = idx - skip_start
+                    if sidx == 0 {
+                        // Blank separator line before skipped data.
+                    } else if sidx == 1 {
+                        line(mut screen, y, "  Could not stage (${skipped_data.len()})", warn)
+                    } else {
+                        let it = skipped_data[sidx - 2]
+                        let reason = if it.blocked.is_empty() { "Skipped during verification" } else { it.blocked.clone() }
+                        let rx: u64 = 1
+                        tui_put(mut screen, mut rx, y, "  ! ", warn)
+                        tui_put(mut screen, mut rx, y, safe_label(it.name), plain)
+                        tui_put(mut screen, mut rx, y, "  ·  $reason", muted)
+                    }
+                } else if idx == follow_start {
                     // Blank separator line before follow-up caches.
-                } else if idx == staged.len() + 1 {
+                } else if idx == follow_start + 1 {
                     line(mut screen, y, "  Safe caches & logs ready to stage (press l)", accent)
                 } else {
-                    let it = followup[idx - staged.len() - 2]
+                    let it = followup[idx - follow_start - 2]
                     let label = tui_clip_right(safe_label(it.name), max_name)
                     let rx: u64 = 1
                     tui_put(mut screen, mut rx, y, "  ○ ", muted)
@@ -1924,10 +1944,10 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
             }
             tui_hline(mut screen, height - 2, muted)
             let footer: Vec<(str, str)> = [
-                ("Enter", "done"),
-                ("u", if cols < 78 { "undo" } else { "undo all" }),
-                ("t", if cols < 78 { "Trash" } else { "Trash all" }),
-                ("x", if cols < 78 { "del" } else { "delete all" }),
+                ("x", if cols < 78 { "free" } else { "free space" }),
+                ("t", "Trash"),
+                ("u", "undo"),
+                ("Enter", if cols < 78 { "keep" } else { "keep staged" }),
             ]
             if !followup.is_empty() {
                 footer.push(("l", if cols < 78 { "caches" } else { "clean caches (${size(total_followup)})" }))

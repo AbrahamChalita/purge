@@ -25,7 +25,9 @@ test "app cache rules accept cache files and refuse everything else" {
     assert desk_entry(page, "", "Cache_Data", 0, true) && desk_entry(page, "Cache_Data", "f_00a1b2", 1, false)
     for name in ["Cookies", "Preferences", "notes.txt"] { assert !desk_entry(page, "", name, 0, false) && !desk_entry(page, "Cache_Data", name, 1, false) }
     let web = desk_id(1, "org.example.App")
-    assert desk_entry(web, "", "Cache.db-wal", 0, false) && desk_entry(web, "", "fsCachedData", 0, true) && desk_entry(web, "WebKit", "NetworkCache", 1, true)
+    assert desk_entry(web, "", "Cache.db-wal", 0, false) && desk_entry(web, "", "Cache.db-journal", 0, false) && desk_entry(web, "", "fsCachedData", 0, true) && desk_entry(web, "WebKit", "NetworkCache", 1, true)
+    for ok_dir in ["Crashpad", "Sentry", "GPUCache", "DawnWebGPUCache"] { assert desk_entry(web, "", ok_dir, 0, true) }
+    assert desk_entry(web, "Crashpad", "completed", 1, true) && !desk_entry(web, "Crashpad", ".env", 1, false) && !desk_entry(web, "Crashpad", "secret.key", 1, false)
     assert desk_entry(web, "fsCachedData", "0A1B2C3D-0A1B-0A1B-0A1B-0A1B2C3D4E5F", 1, false) && !desk_entry(web, "fsCachedData", "letter.txt", 1, false)
     for name in ["Default", "Documents", "Drafts", "updates"] { assert !desk_entry(web, "", name, 0, true) }
     for name in ["CacheStorage", "ServiceWorkers"] { assert !desk_entry(web, "WebKit", name, 1, true) }
