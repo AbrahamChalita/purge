@@ -157,7 +157,7 @@ priv struct UpdatePlan {
     dir: str,
 }
 
-priv fn install_from_archive(plan: UpdatePlan, apply: bool) -> u8
+priv fn install_from_archive(plan: UpdatePlan, apply: bool, skip_confirm: bool = false) -> u8
     needs { UpdateSys, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
     if !plan.expected_sum.is_empty() {
         let .Some(actual) = UpdateSys.sha256(plan.archive) else {
@@ -189,18 +189,20 @@ priv fn install_from_archive(plan: UpdatePlan, apply: bool) -> u8
         std.sys.Stdio.eprintln("  Stopped: binary signature or --version check failed.")
         return 1
     }
-    try {
-        if !confirm("update to ${plan.version}", apply)? {
-            cleanup_update_dir(stage_dir)
-            return 0
+    if !skip_confirm {
+        try {
+            if !confirm("update to ${plan.version}", apply)? {
+                cleanup_update_dir(stage_dir)
+                return 0
+            }
+        } catch {
+            Refusal.Blocked(reason) => {
+                cleanup_update_dir(stage_dir)
+                std.sys.Stdio.eprintln("  Stopped: $reason")
+                return 1
+            },
+            _ => ?,
         }
-    } catch {
-        Refusal.Blocked(reason) => {
-            cleanup_update_dir(stage_dir)
-            std.sys.Stdio.eprintln("  Stopped: $reason")
-            return 1
-        },
-        _ => ?,
     }
     let next = "${plan.dir}/.purge-mac.new.${std.sys.Process.pid()}"
     let prev = "${plan.target}.previous"
@@ -237,6 +239,87 @@ priv fn cleanup_update_dir(stage_dir: str) needs { std.sys.Fs, std.sys.Process }
     for arg in ["-rf", stage_dir.clone()] { std.sys.arg(mut cmd, arg) }
     cmd.timeout_ns = 10_000_000_000
     let _ = try { std.sys.run_bytes(cmd, 4096)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn update_tui(ui: Screen) -> str
+    needs { UpdateSys, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, terminal.HostSys, std.os.ExitCleanup }
+    fails { std.sys.IoError } {
+    show_status(ui, "Checking GitHub for latest release…")
+    let target = UpdateSys.current_binary() ?? ""
+    let brew = homebrew_managed(target)
+    let release = UpdateSys.latest_release()
+    clear_status(ui)
+    let .Some((latest, url)) = release else {
+        let rows: Vec<(str, str)> = [
+            ("plain", "  Current version: $VERSION"),
+            ("muted", "  No published release found or network unavailable."),
+        ]
+        tui_view_lines("Check for updates", "GitHub Releases", rows, ui.color)
+        return ""
+    }
+    let newer = version_newer(latest, VERSION)
+    if !newer {
+        let rows: Vec<(str, str)> = [
+            ("ok", "  ✓ You are up to date ($VERSION)."),
+            ("muted", "  Latest release: $latest"),
+        ]
+        if !url.is_empty() { rows.push(("muted", "  $url")) }
+        tui_view_lines("Check for updates", "Current: $VERSION · Latest: $latest", rows, ui.color)
+        return ""
+    }
+    let problem = check_update_target(target)
+    if !problem.is_empty() {
+        let rows: Vec<(str, str)> = [
+            ("accent", "  Update available: $VERSION → $latest"),
+            ("muted", "  $problem"),
+        ]
+        if brew { rows.push(("ok", "  Run: brew upgrade purge-mac")) }
+        if !url.is_empty() { rows.push(("muted", "  $url")) }
+        tui_view_lines("Update available", "Manual upgrade required", rows, ui.color)
+        return ""
+    }
+    let rows: Vec<(str, str)> = [
+        ("ok", "  ✓ New version available: $VERSION → $latest"),
+        ("muted", "  Target: $target"),
+    ]
+    if !url.is_empty() { rows.push(("muted", "  Release: $url")) }
+    let note = "Downloads, verifies SHA-256 checksum and signature, then swaps atomically."
+    if !tui_confirm("Update to $latest", rows, note, "install $latest", ui.color) { return "" }
+    show_status(ui, "Downloading and verifying $latest…")
+    let dir = target_dir_of(target)
+    let tmp = "$dir/.purge-mac-update-${std.sys.Process.pid()}"
+    let _ = try { std.sys.Fs.make_dir_all(tmp)? } catch {
+        std.sys.IoError { .. } => {
+            clear_status(ui)
+            return "! Cannot create download folder"
+        }
+    }
+    let name = "purge-mac-$latest-macos-arm64.tar.gz"
+    let dl_archive = "$tmp/$name"
+    let dl_sums = "$tmp/SHA256SUMS"
+    let ok_dl = UpdateSys.download("$REPO_DL/v$latest/$name", dl_archive) &&
+        UpdateSys.download("$REPO_DL/v$latest/SHA256SUMS", dl_sums)
+    if !ok_dl {
+        cleanup_update_dir(tmp)
+        clear_status(ui)
+        return "! Download failed · current binary unchanged"
+    }
+    let sums_text = try { std.sys.Fs.read_text(dl_sums)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            cleanup_update_dir(tmp)
+            clear_status(ui)
+            return "! Could not read SHA256SUMS"
+        }
+    }
+    let .Some(expected) = parse_sha256sums(sums_text, name) else {
+        cleanup_update_dir(tmp)
+        clear_status(ui)
+        return "! SHA256SUMS lacks entry for $name"
+    }
+    let code = install_from_archive(UpdatePlan { archive: dl_archive, version: latest.clone(), expected_sum: expected, target, dir }, true, true)?
+    cleanup_update_dir(tmp)
+    clear_status(ui)
+    if code == 0 { "✓ Updated purge-mac to $latest" } else { "! Update failed · current binary unchanged" }
 }
 
 priv fn update_command(target_override: str, archive: str, apply: bool, json: bool, ui: Screen) -> u8

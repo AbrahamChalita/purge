@@ -265,63 +265,102 @@ priv fn paint_level(mut screen: terminal.Screen, path: str, home: str, data: Sna
     let cols = screen.cols.to_u64()
     let height = screen.rows.to_u64()
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let bold_plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_BOLD }
     let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let bar_fill = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_NONE }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
     let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
-    let selected = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_REVERSE }
     if cols < 28 || height < 10 {
         line(mut screen, 0, "q quit · Resize to 28×10", warn)
         return
     }
     let picked: u64 = 0
     for key in marks.keys_view() { picked = picked.saturating_add((marks.lookup(key) ?? Mark {}).bytes) }
-    let state = if marks.len() == 0 { "" } else { "   ${marks.len()} selected · ${size(picked)}" }
-    line(mut screen, 0, if cols >= 60 { "◆ Purge  /  Explore disk$state" } else { "◆ Purge$state" }, accent)
+    let hx: u64 = 1
+    tui_put(mut screen, mut hx, 0, if cols >= 60 { "◆ Purge  /  Explore disk" } else { "◆ Purge" }, accent)
+    if marks.len() > 0 {
+        tui_put(mut screen, mut hx, 0, "   ·   ${marks.len()} selected · ${size(picked)}", ok)
+    }
+    let shown = visible(data, view)
+    let capacity = height.saturating_sub(7)
+    let at = if shown.is_empty() { 0 } else { position(data, view, shown) }
+    let start = if capacity == 0 || shown.is_empty() { 0 } else { (at + 1).saturating_sub(capacity) }
+    let shown_n = std.num.min(capacity, shown.len().saturating_sub(start))
+    let range_text = tui_scroll_range(start, shown_n, shown.len())
     let shown_path = if path == home { "~" } else if path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() }
-    line(mut screen, 1, safe_label(shown_path), plain)
+    let px: u64 = 1
+    tui_put(mut screen, mut px, 1, safe_label(shown_path), plain)
+    tui_put_right(mut screen, 1, px + 2, range_text, muted)
     let frames: [str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
     let totals = "${size(data.disk)}  ·  ${file_count(data.files)}"
-    if !data.done {
+    if view.typing || !view.filter.is_empty() {
+        let fx: u64 = 1
+        tui_put(mut screen, mut fx, 2, "/${view.filter}${if view.typing { "▏" } else { "" }}", accent)
+        tui_put(mut screen, mut fx, 2, "  ${shown.len()} of ${data.rows.len()}", muted)
+    } else if !data.done {
         let place = if data.total == 0 { "" } else { "  ${std.num.min(data.index + 1, data.total)}/${data.total}" }
         line(mut screen, 2, "${frames[tick % 8]} Measuring$place  ·  $totals", accent)
     } else if !data.issue.is_empty() { line(mut screen, 2, data.issue, warn) }
     else if level_status(data) == 1 { line(mut screen, 2, "Partial · $totals", warn) }
-    else { line(mut screen, 2, totals, plain) }
-    let shown = visible(data, view)
-    if view.typing || !view.filter.is_empty() {
-        line(mut screen, 3, "/${view.filter}${if view.typing { "▏" } else { "" }}  ${shown.len()} of ${data.rows.len()}", accent)
+    else { line(mut screen, 2, totals, muted) }
+    tui_hline(mut screen, 3, muted)
+    tui_hline(mut screen, height - 3, muted)
+    let footer: Vec<(str, str)> = if view.typing {
+        [("Type", "filter"), ("Enter", "keep"), ("Esc", "clear")]
+    } else {
+        [
+            ("↑↓", "move"), ("Enter", "open"), ("←", "up"), ("Space", "select"),
+            ("d", "clean"), ("o", "Finder"), ("/", "filter"), ("q", "quit"),
+        ]
     }
-    let help = if view.typing { "Type to filter   Enter keep   Esc clear" }
-        else if cols < 78 { "↑↓ ↵ ←  space  d stage  q" }
-        else { "↑↓ move  Enter open  ← up  / filter  o Finder  space select  d stage  q quit" }
-    line(mut screen, height - 1, help, accent)
+    tui_keybar(mut screen, height - 1, footer, accent, muted)
     if shown.is_empty() {
         if data.done && data.issue.is_empty() { line(mut screen, 5, if view.filter.is_empty() { "Empty folder." } else { "No matches." }, muted) }
+        if !note.is_empty() {
+            line(mut screen, height - 2, note, if note.starts_with("✓") { ok } else { warn })
+        }
         return
     }
-    let at = position(data, view, shown)
-    let capacity = height - 8
-    let start = (at + 1).saturating_sub(capacity)
     let largest = data.rows[shown[0]].bytes
     for i in start..std.num.min(shown.len(), start + capacity) {
         let row = data.rows[shown[i]]
-        let marker = if i == at { "›" } else { " " }
-        let flag = if marks.lookup(row.path) is .Some(_) { "●" } else if row_gaps(row) > 0 { "!" } else { " " }
+        let y = 4 + (i - start)
+        let active = i == at
+        let is_marked = marks.lookup(row.path) is .Some(_)
+        let has_gap = row_gaps(row) > 0
+        let rx: u64 = 1
+        tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
+        if is_marked {
+            tui_put(mut screen, mut rx, y, "● ", ok)
+        } else if has_gap {
+            tui_put(mut screen, mut rx, y, "! ", warn)
+        } else {
+            tui_put(mut screen, mut rx, y, "  ", muted)
+        }
         let amount = if row.measured { size(row.bytes) } else { "—" }
-        let share = if cols >= 60 { "  ${bar(Screen {}, row.bytes, largest)}  ${pad("${percent(row.bytes, data.disk)}%", 4)}" } else { "" }
+        tui_put(mut screen, mut rx, y, pad(amount, 10), if active { bold_plain } else { plain })
+        if cols >= 60 {
+            tui_put(mut screen, mut rx, y, "  ", muted)
+            tui_bar_styled(mut screen, mut rx, y, row.bytes, largest, 10, bar_fill, muted)
+            tui_put(mut screen, mut rx, y, "  ${pad("${percent(row.bytes, data.disk)}%", 4)}", muted)
+        }
         let name = "${safe_label(row.name)}${if row.folder { "/" } else { "" }}"
-        let style = if i == at { selected } else if row_gaps(row) > 0 || !row.issue.is_empty() { warn } else if row.path.is_empty() { muted } else { plain }
-        line(mut screen, 5 + i - start, "$marker$flag${pad(amount, 10)}$share  $name", style)
+        let name_style = if active { bold_plain } else if has_gap || !row.issue.is_empty() { warn } else if row.path.is_empty() { muted } else { plain }
+        tui_put(mut screen, mut rx, y, "  $name", name_style)
     }
     let row = data.rows[shown[at]]
-    if note.is_empty() { line(mut screen, height - 2, row_info(home, row), if row_gaps(row) > 0 || !row.issue.is_empty() { warn } else { muted }) }
-    else { line(mut screen, height - 2, note, warn) }
+    if note.is_empty() {
+        line(mut screen, height - 2, row_info(home, row), if row_gaps(row) > 0 || !row.issue.is_empty() { warn } else { muted })
+    } else {
+        line(mut screen, height - 2, note, if note.starts_with("✓") { ok } else { warn })
+    }
 }
 
-priv fn review_level(mut host: terminal.Host, mut screen: terminal.Screen, path: str, home: str, mut view: View, mut marks: Map<str, Mark>) -> Step
+priv fn review_level(mut host: terminal.Host, mut screen: terminal.Screen, path: str, home: str, mut view: View, mut marks: Map<str, Mark>, initial_note: str = "") -> Step
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, Board, std.sys.Process } {
     let tick: u64 = 0
-    let note = ""
+    let note = initial_note.clone()
     let input: [u8; 4096] = [0u8; 4096]
     loop {
         let data = Board.snapshot()
@@ -377,7 +416,7 @@ priv fn marked_keys(home: str, marks: Map<str, Mark>) -> Vec<str> {
     move keys
 }
 
-priv fn explore(start: str, home: str, color: bool) -> Visit
+priv fn explore(start: str, home: str, color: bool, initial_note: str = "") -> Visit
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks,
             std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
@@ -390,6 +429,7 @@ priv fn explore(start: str, home: str, color: bool) -> Visit
     let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
     let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
     let path = start.clone()
+    let next_note = initial_note.clone()
     // Finished levels stay in memory, so going back does not scan again.
     let finished: Map<str, Snapshot> = Map.new()
     let picks: Map<str, str> = Map.new()
@@ -397,16 +437,18 @@ priv fn explore(start: str, home: str, color: bool) -> Visit
     loop {
         let now = std.sys.Clock.wall().ns
         let view = View { picked: picks.lookup(path) ?? "" }
+        let note_now = move next_note
+        next_note = ""
         screen.dirty = true
         let known = finished.lookup(path)
         let result = provide { BoardProgress } {
             if known is .Some(data) {
                 Board.load(data)
-                (review_level(mut host, mut screen, path, home, mut view, mut marks), Board.snapshot())
+                (review_level(mut host, mut screen, path, home, mut view, mut marks, note_now), Board.snapshot())
             } else {
                 scope {
                     let task = fork { scan_level(path, now) }
-                    let action = review_level(mut host, mut screen, path, home, mut view, mut marks)
+                    let action = review_level(mut host, mut screen, path, home, mut view, mut marks, note_now)
                     let data = Board.snapshot()
                     Board.stop()
                     std.tasks.Task.join_ok(move task)
@@ -494,11 +536,19 @@ priv fn explore_command(start: str, home: str, dev: u64, ui: Screen, json: bool,
         return 1
     }
     if full {
+        let toast = ""
         loop {
-            let visit = explore(path, home, ui.color)
+            let visit = explore(path, home, ui.color, toast)
+            toast = ""
             if visit.keys.is_empty() { return visit.code }
-            let _ = recover_batch_tui(home, dev, "clean", visit.keys, ui)?
-            let _ = prompt("Press Enter to return to the explorer")?
+            let code = recover_batch_tui_result(home, dev, "clean", visit.keys, ui)?
+            let n = visit.keys.len()
+            let noun = if n == 1 { "item" } else { "items" }
+            toast = if code == 0 { "✓ Staged $n $noun · Press R on Home to undo, trash or delete" }
+                else if code == 3 { "✓ Sent $n $noun to Trash" }
+                else if code == 4 { "✓ Permanently deleted $n $noun" }
+                else if code == 2 { "" }
+                else { "! Some items stayed in place" }
             path = visit.path.clone()
         }
     }

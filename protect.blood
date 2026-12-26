@@ -189,6 +189,143 @@ priv fn show_protected(root: str, dev: u64, ui: Screen) -> Vec<str>
     move paths
 }
 
+priv fn change_protected_quiet(root: str, dev: u64, value: str, add: bool) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, Refusal, std.sys.IoError } {
+    let (text, paths) = protected_list(root, dev)?
+    let home = open_root(root, "", dev)?
+    defer std.os.DirFd.close_quiet(move home)
+    let target = protect_target(root, value)
+    if add {
+        let .Some(path) = target else { fail Refusal.Blocked("Give an existing path, or a full path that starts with / or ~/.") }
+        if (paths.any { p => same_item(home, p, path) }) { return "Already protected: ${home_label(root, path)}" }
+        if text.is_empty() { text = PROTECT_HEAD.clone() }
+        if !text.ends_with("\n") { text.push("\n") }
+        text.push("${home_label(root, path)}\n")
+        if text.len() > PROTECT_MAX { fail Refusal.Blocked("Your protection list is full.") }
+        save_protected(root, text)?
+        let missing = if std.sys.Fs.exists(path) ?? false { "" } else { " (missing)" }
+        return "✓ Protected ${home_label(root, path)}$missing"
+    }
+    let wanted: Vec<str> = []
+    if target is .Some(path) { wanted.push(path) }
+    if protected_line(root, value) is .Some(path) { wanted.push(path) }
+    let kept = ""
+    let removed = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        let path = if line.is_empty() || line.starts_with("#") { "" } else { protected_line(root, line) ?? "" }
+        if !path.is_empty() && (wanted.any { w => same_item(home, w, path) }) { removed = move path } else { kept.push("$raw\n") }
+    }
+    if removed.is_empty() { fail Refusal.Blocked("Not on your list.") }
+    save_protected(root, kept)?
+    "✓ Removed ${home_label(root, removed)}"
+}
+
+priv fn protect_tui(root: str, dev: u64, ui: Screen) -> str
+    needs { std.os.Libc, std.sys.Fs, terminal.HostSys, std.os.ExitCleanup } {
+    let paths: Vec<str> = try { protected_list(root, dev)?.1 } catch {
+        Refusal.Blocked(reason) => return "! $reason",
+        std.os.Errno { code } => return "! ${fs_reason(code)} (errno $code)",
+    }
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if ui.color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let cursor: u64 = 0
+    let note = ""
+    let tick: u64 = 0
+    screen.dirty = true
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let bold_plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_BOLD }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 10 {
+            line(mut screen, 0, "q back · Resize terminal", muted)
+        } else {
+            let start_y: u64 = 3
+            let cap = height.saturating_sub(start_y + 3)
+            if !paths.is_empty() && cursor >= paths.len() { cursor = paths.len() - 1 }
+            let top = if cap == 0 || paths.is_empty() { 0 } else { (cursor + 1).saturating_sub(cap) }
+            let shown_n = std.num.min(cap, paths.len().saturating_sub(top))
+            let hx: u64 = 1
+            tui_put(mut screen, mut hx, 0, "◆ Purge  /  Protected items", accent)
+            tui_put_right(mut screen, 0, hx + 2, tui_scroll_range(top, shown_n, paths.len()), muted)
+            line(mut screen, 1, "Purge never moves these, anything inside them, or any parent folder.", muted)
+            tui_hline(mut screen, 2, muted)
+            if paths.is_empty() {
+                line(mut screen, start_y + 1, "Nothing protected yet. Press a to add a file or folder.", muted)
+            } else {
+                for i in top..std.num.min(paths.len(), top + cap) {
+                    let p = paths[i]
+                    let y = start_y + (i - top)
+                    let active = i == cursor
+                    let rx: u64 = 1
+                    tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
+                    tui_put(mut screen, mut rx, y, home_label(root, p), if active { bold_plain } else { plain })
+                    if !(std.sys.Fs.exists(p) ?? false) {
+                        tui_put(mut screen, mut rx, y, "  (missing)", muted)
+                    }
+                }
+            }
+            if !note.is_empty() {
+                line(mut screen, height - 3, note, if note.starts_with("✓") { ok } else if note.starts_with("!") { warn } else { muted })
+            } else {
+                line(mut screen, height - 3, "Saved in ~/$PROTECT_REL", muted)
+            }
+            tui_hline(mut screen, height - 2, muted)
+            let footer: Vec<(str, str)> = [("a", "add path")]
+            if !paths.is_empty() { footer.push(("d", "remove")) }
+            footer.push(("Esc / q", "back"))
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "" }
+        screen.keys_from_host(host)
+        let action = ""
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let act = tui_protect_step(mut cursor, event, paths.len())
+            if !act.is_empty() { action = act; break }
+        }
+        if action == "quit" { return "" }
+        if action == "add" {
+            let value = tui_prompt_input("Protect a path", "Enter a full path starting with / or ~/.", ui.color, "~/Projects")
+            if !value.is_empty() {
+                note = try { change_protected_quiet(root, dev, value, true)? } catch {
+                    Refusal.Blocked(reason) => "! $reason",
+                    std.os.Errno { code } => "! ${fs_reason(code)} (errno $code)",
+                    std.sys.IoError { kind, .. } => "! ${kind.message()}",
+                }
+                paths = try { protected_list(root, dev)?.1 } catch { Refusal.Blocked(_) | std.os.Errno { .. } => paths }
+                screen.dirty = true
+            }
+        } else if action == "remove" && cursor < paths.len() {
+            let target = paths[cursor].clone()
+            note = try { change_protected_quiet(root, dev, target, false)? } catch {
+                Refusal.Blocked(reason) => "! $reason",
+                std.os.Errno { code } => "! ${fs_reason(code)} (errno $code)",
+                std.sys.IoError { kind, .. } => "! ${kind.message()}",
+            }
+            paths = try { protected_list(root, dev)?.1 } catch { Refusal.Blocked(_) | std.os.Errno { .. } => paths }
+            if !paths.is_empty() && cursor >= paths.len() { cursor = paths.len() - 1 }
+            screen.dirty = true
+        }
+    }
+}
+
 // Empty value lists. In the menu, a number removes an entry and a path adds one.
 priv fn protect(root: str, dev: u64, value: str, add: bool, asking: bool, ui: Screen) -> u8
     needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {

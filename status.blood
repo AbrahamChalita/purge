@@ -293,32 +293,64 @@ priv fn paint_status(mut screen: terminal.Screen, box: Machine, r: Reading, hist
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
     let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let ok_plain = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE }
+    let warn_plain = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE }
+    let danger_plain = terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_NONE }
     let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
     if cols < 28 || height < 10 {
         line(mut screen, 0, "q quit · Resize to 28×10", warn)
         return
     }
-    line(mut screen, 0, "◆ Purge  /  Status", accent)
+    let hx: u64 = 1
+    tui_put(mut screen, mut hx, 0, "◆ Purge  /  Status", accent)
+    tui_put_right(mut screen, 0, hx + 2, "updates every 2s", muted)
     line(mut screen, 1, "${box.chip}  ·  macOS ${box.system}  ·  up ${uptime(box.booted, now)}", muted)
+    tui_hline(mut screen, 2, muted)
     let y: u64 = 3
+    let show_bars = cols >= 74
     for row in status_rows(box, r) {
-        if y + 2 > height { break }
-        line(mut screen, y, "${row.0}${std.text.repeat(" ", 9u64.saturating_sub(row.0.len()))}${row.1}", plain)
+        if y + 2 >= height { break }
+        let rx: u64 = 1
+        tui_put(mut screen, mut rx, y, tui_pad_right(row.0, 9), accent)
+        if show_bars {
+            if row.0 == "CPU" && r.cpu is .Some(n) {
+                let fs = if n < 75 { ok_plain } else if n < 90 { warn_plain } else { danger_plain }
+                tui_bar_styled(mut screen, mut rx, y, n, 100, 12, fs, muted)
+                tui_put(mut screen, mut rx, y, "  ", muted)
+            } else if row.0 == "Memory" && r.used is .Some(n) && box.memory > 0 {
+                let pct = percent(n, box.memory)
+                let fs = if pct < 75 { ok_plain } else if pct < 90 { warn_plain } else { danger_plain }
+                tui_bar_styled(mut screen, mut rx, y, n, box.memory, 12, fs, muted)
+                tui_put(mut screen, mut rx, y, "  ", muted)
+            } else if row.0 == "Disk" && r.disk_total > 0 {
+                let used = r.disk_total.saturating_sub(r.disk_free)
+                let pct = percent(used, r.disk_total)
+                let fs = if pct < 75 { ok_plain } else if pct < 90 { warn_plain } else { danger_plain }
+                tui_bar_styled(mut screen, mut rx, y, used, r.disk_total, 12, fs, muted)
+                tui_put(mut screen, mut rx, y, "  ", muted)
+            }
+        }
+        tui_put(mut screen, mut rx, y, row.1, plain)
         y += 1
-        if row.0 == "CPU" && height >= 20 { line(mut screen, y, "         ${spark(history, std.num.min(STATUS_HISTORY, cols.saturating_sub(12)))}", accent); y += 1 }
+        if row.0 == "CPU" && height >= 20 {
+            let sx: u64 = 10
+            tui_put(mut screen, mut sx, y, spark(history, std.num.min(STATUS_HISTORY, cols.saturating_sub(12))), accent)
+            y += 1
+        }
     }
-    for text in warnings(box, r) { if y + 2 <= height { line(mut screen, y, "! $text", warn); y += 1 } }
+    for text in warnings(box, r) { if y + 2 < height { line(mut screen, y, "! $text", warn); y += 1 } }
     y += 1
-    if y + 3 <= height && !r.tasks.is_empty() {
+    if y + 3 < height && !r.tasks.is_empty() {
         line(mut screen, y, "  CPU      Memory  Busiest programs", muted)
         y += 1
         for task in r.tasks {
-            if y + 2 > height { break }
+            if y + 2 >= height { break }
             line(mut screen, y, "${pad(task.cpu, 5)}  ${pad(size(task.memory), 10)}  ${task.name}", plain)
             y += 1
         }
     }
-    line(mut screen, height - 1, if cols < 48 { "q quit" } else { "Updates every 2 seconds   q quit" }, accent)
+    tui_hline(mut screen, height - 2, muted)
+    tui_keybar(mut screen, height - 1, [("q / Esc", "back")], accent, muted)
 }
 
 priv fn watch(ui: Screen) -> u8

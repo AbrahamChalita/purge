@@ -128,6 +128,45 @@ priv fn run_admin(job: AdminJob) -> bool needs { std.sys.Process } {
     result.status is .Code(0)
 }
 
+// Authenticate once with sudo -v, run each pre-validated job with sudo -n, and
+// immediately drop credentials with sudo -k before returning.
+priv fn run_admin_batch(jobs: Vec<AdminJob>) -> Vec<bool> needs { std.sys.Process } {
+    let out: Vec<bool> = []
+    if jobs.is_empty() { return move out }
+    let cmds: Vec<Vec<str>> = []
+    for job in jobs {
+        let .Some(args) = admin_command(job) else {
+            for _ in 0..jobs.len() { out.push(false) }
+            return move out
+        }
+        cmds.push(move args)
+    }
+    let auth = std.sys.command("/usr/bin/sudo")
+    for arg in ["-v", "-p", "  Password for %p (one-time for Optimize): "] { std.sys.arg(mut auth, arg) }
+    auth.stdout = .Inherit
+    auth.stderr = .Inherit
+    auth.timeout_ns = 0
+    let ok_auth = try { std.sys.Process.run_status(auth)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+    if !ok_auth {
+        for _ in 0..jobs.len() { out.push(false) }
+        return move out
+    }
+    defer { let _ = capture("/usr/bin/sudo", ["-k"]) }
+    for args in cmds {
+        let cmd = std.sys.command("/usr/bin/sudo")
+        std.sys.arg(mut cmd, "-n")
+        std.sys.arg(mut cmd, "--")
+        for arg in args { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 60_000_000_000
+        let ok = try {
+            let r = std.sys.run_bytes(cmd, 65_536)?
+            !r.timed_out && r.status is .Code(0)
+        } catch { std.sys.IoError { .. } => false }
+        out.push(ok)
+    }
+    move out
+}
+
 // Empty when this person can and did allow administrator actions.
 priv fn admin_block(allowed: bool) -> str needs { std.sys.Process } {
     if !allowed { return "Needs administrator rights. Add --admin after --apply to allow it." }

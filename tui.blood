@@ -520,7 +520,7 @@ priv fn tui_home_menu(stats: HomeStats, toast: str, color: bool) -> str
         ("Clean", "Quick clean safe caches (undoable) · C for custom"),
         ("Uninstall", "Remove apps, leftover data & background services"),
         ("Explore", "See what fills any folder"),
-        ("Optimize", "Health checks, upkeep tasks & universal app slimming"),
+        ("Optimize", "Auto-tune Mac, health checks & universal app slimming"),
         ("Status", "Live CPU, memory, disk & network"),
     ]
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
@@ -1246,7 +1246,7 @@ priv fn tui_quick_step(mut scroll: u64, mut show_kept: bool, event: terminal.Eve
 }
 
 priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes: u64,
-                          summary_bar: str, color: bool) -> str
+                          summary_bar: str, color: bool, leftover_hint: str = "") -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
     defer { let _ = terminal.Host.close(move host) }
@@ -1301,11 +1301,13 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
             line(mut screen, 0, header, if show_kept { warn } else { ok })
             let start_y: u64 = 3
             let wrap_w = cols.saturating_sub(2)
+            let show_leftover = !leftover_hint.is_empty() && !show_kept && height >= 12
+            let leftover_rows: u64 = if show_leftover { 1 } else { 0 }
             let note_lines: Vec<str> = if height >= 11 && !cleaned.is_empty() && !show_kept {
                 tui_wrap_line("Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", wrap_w)
             } else { [] }
             let note_cap = std.num.min(2u64, note_lines.len())
-            let cap = height.saturating_sub(start_y + 2 + note_cap)
+            let cap = height.saturating_sub(start_y + 2 + note_cap + leftover_rows)
             if scroll + cap > active_len { scroll = active_len.saturating_sub(cap) }
             let shown_n = std.num.min(cap, active_len.saturating_sub(scroll))
             let range_text = tui_scroll_range(scroll, shown_n, active_len)
@@ -1358,6 +1360,9 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
                         tui_put(mut screen, mut rx, y, "  ${it.detail}", muted)
                     }
                 }
+            }
+            if show_leftover {
+                line(mut screen, height - 2 - note_cap - 1, "  ● $leftover_hint", accent)
             }
             for ni in 0..note_cap {
                 line(mut screen, height - 2 - note_cap + ni, note_lines[ni], muted)
@@ -1624,6 +1629,302 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
             if event is .None { break }
             let act = tui_uninstall_step(mut scroll, event, !staged.is_empty(), !followup.is_empty(), row_count)
             if !act.is_empty() { return act }
+        }
+    }
+}
+
+// Returns: "" = stay, "done", "admin", "manual", or "slim".
+priv fn tui_optimize_step(mut scroll: u64, event: terminal.Event, has_admin: bool, row_count: u64) -> str {
+    let .Key { code, mods, kind, .. } = event else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return "done" }
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || event.types('q') || event.types('Q') { return "done" }
+    if !chord {
+        if has_admin && (event.types('a') || event.types('A')) { return "admin" }
+        if event.types('m') || event.types('M') { return "manual" }
+        if event.types('s') || event.types('S') { return "slim" }
+    }
+    if row_count > 1 {
+        let last = row_count - 1
+        if code == terminal.KEY_DOWN || event.types('j') {
+            if scroll < last { scroll += 1 }
+        } else if code == terminal.KEY_UP || event.types('k') {
+            scroll = scroll.saturating_sub(1)
+        } else if code == terminal.KEY_PAGE_DOWN {
+            scroll = std.num.min(last, scroll + 10)
+        } else if code == terminal.KEY_PAGE_UP {
+            scroll = scroll.saturating_sub(10)
+        }
+    }
+    ""
+}
+
+priv fn tui_optimize_summary(checks: Vec<(str, str)>, results: Vec<(str, str)>,
+                             pending_admin_count: u64, subtitle: str, color: bool) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "done" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let scroll: u64 = 0
+    let last_len: u64 = results.len() + checks.len() + 4
+    let tick: u64 = 0
+    screen.dirty = true
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let rows: Vec<(str, str)> = []
+    if !results.is_empty() {
+        rows.push(("accent", "  Auto-Optimize"))
+        for r in results { rows.push((r.0.clone(), r.1.clone())) }
+        rows.push(("muted", ""))
+    }
+    if !checks.is_empty() {
+        rows.push(("accent", "  System Health"))
+        for c in checks { rows.push((c.0.clone(), c.1.clone())) }
+    }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 10 {
+            line(mut screen, 0, "Enter done · Resize terminal", accent)
+        } else {
+            let wrap_w = cols.saturating_sub(2)
+            let wrapped = tui_wrap_rows(rows, wrap_w)
+            last_len = wrapped.len()
+            let start_y: u64 = 3
+            let cap = height.saturating_sub(start_y + 2)
+            if scroll + cap > wrapped.len() { scroll = wrapped.len().saturating_sub(cap) }
+            let shown_n = std.num.min(cap, wrapped.len().saturating_sub(scroll))
+            let range_text = tui_scroll_range(scroll, shown_n, wrapped.len())
+            line(mut screen, 0, "◆ Purge  /  Optimize", accent)
+            let sx: u64 = 1
+            tui_put(mut screen, mut sx, 1, subtitle, muted)
+            tui_put_right(mut screen, 1, sx + 2, range_text, muted)
+            tui_hline(mut screen, 2, muted)
+            for i in scroll..std.num.min(wrapped.len(), scroll + cap) {
+                let style = match wrapped[i].0 {
+                    "ok" => ok, "warn" => warn, "muted" => muted, "accent" => accent, _ => plain,
+                }
+                line(mut screen, start_y + (i - scroll), wrapped[i].1, style)
+            }
+            tui_hline(mut screen, height - 2, muted)
+            let footer: Vec<(str, str)> = [("Enter", "done")]
+            if pending_admin_count > 0 {
+                footer.push(("a", "admin ($pending_admin_count · 1 prompt)"))
+            }
+            footer.push(("m", "manual tools"))
+            footer.push(("s", "slim apps"))
+            if wrapped.len() > cap { footer.push(("↑↓", "scroll")) }
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "done" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "done" }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let act = tui_optimize_step(mut scroll, event, pending_admin_count > 0, last_len)
+            if !act.is_empty() { return act }
+        }
+    }
+}
+
+// Returns: "" = stay, "stage", "trash", "delete", "toggle_data", or "cancel".
+priv fn tui_confirm_uninstall_step(event: terminal.Event, has_data: bool) -> str {
+    let .Key { code, mods, kind, .. } = event else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if !chord && has_data && (event.types('d') || event.types('D')) { return "toggle_data" }
+    tui_confirm_mode_step(event)
+}
+
+priv fn tui_confirm_uninstall(title_text: str, rows: Vec<(str, str)>, note: str, count_label: str,
+                              include_data: bool, data_summary: str, color: bool) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "cancel" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let scroll: u64 = 0
+    let last_len: u64 = rows.len()
+    let tick: u64 = 0
+    screen.dirty = true
+    let has_data = !data_summary.is_empty()
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE }
+    let ok_bold = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 10 {
+            line(mut screen, 0, "Enter stage · t Trash · x delete · Esc cancel", accent)
+        } else {
+            let wrap_w = cols.saturating_sub(2)
+            let wrapped = tui_wrap_rows(rows, wrap_w)
+            last_len = wrapped.len()
+            let note_lines: Vec<str> = if note.is_empty() || height < 11 { [] } else { tui_wrap_line(note, wrap_w) }
+            let note_cap = std.num.min(3u64, note_lines.len())
+            let toggle_rows: u64 = if has_data { 1 } else { 0 }
+            let start_y: u64 = 2
+            let cap = height.saturating_sub(start_y + 2 + note_cap + toggle_rows)
+            if scroll + cap > wrapped.len() { scroll = wrapped.len().saturating_sub(cap) }
+            let shown_n = std.num.min(cap, wrapped.len().saturating_sub(scroll))
+            let range_text = tui_scroll_range(scroll, shown_n, wrapped.len())
+            let hx: u64 = 1
+            tui_put(mut screen, mut hx, 0, "◆ Purge  /  $title_text", accent)
+            tui_put_right(mut screen, 0, hx + 2, range_text, muted)
+            tui_hline(mut screen, 1, muted)
+            for i in scroll..std.num.min(wrapped.len(), scroll + cap) {
+                let style = match wrapped[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, _ => plain }
+                line(mut screen, start_y + (i - scroll), wrapped[i].1, style)
+            }
+            if has_data {
+                let ty = height - 2 - note_cap - 1
+                let tx: u64 = 1
+                if include_data {
+                    tui_put(mut screen, mut tx, ty, "● App data & settings included ($data_summary)", ok_bold)
+                    tui_put(mut screen, mut tx, ty, "  ·  press d to keep", muted)
+                } else {
+                    tui_put(mut screen, mut tx, ty, "○ App data & settings kept ($data_summary)  ·  press d to include", muted)
+                }
+            }
+            for ni in 0..note_cap {
+                line(mut screen, height - 2 - note_cap + ni, note_lines[ni], muted)
+            }
+            tui_hline(mut screen, height - 2, muted)
+            let stage_lbl = if cols < 72 { "stage" } else { "stage $count_label" }
+            let footer: Vec<(str, str)> = [("Enter", stage_lbl), ("t", "Trash"), ("x", "delete")]
+            if has_data { footer.push(("d", if include_data { "keep data" } else { "include data" })) }
+            footer.push(("Esc / q", "cancel"))
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "cancel" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "cancel" }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            if event is .Key { code, kind, .. } {
+                if kind != terminal.KEY_RELEASE && last_len > 1 {
+                    let last = last_len - 1
+                    if code == terminal.KEY_DOWN || event.types('j') {
+                        if scroll < last { scroll += 1 }
+                    } else if code == terminal.KEY_UP || event.types('k') {
+                        scroll = scroll.saturating_sub(1)
+                    } else if code == terminal.KEY_PAGE_DOWN {
+                        scroll = std.num.min(last, scroll + 10)
+                    } else if code == terminal.KEY_PAGE_UP {
+                        scroll = scroll.saturating_sub(10)
+                    }
+                }
+            }
+            let act = tui_confirm_uninstall_step(event, has_data)
+            if !act.is_empty() { return act }
+        }
+    }
+}
+
+// Returns: "" = stay, "add", "remove", or "quit".
+priv fn tui_protect_step(mut cursor: u64, event: terminal.Event, count: u64) -> str {
+    let .Key { code, mods, kind, .. } = event else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return "quit" }
+    if code == terminal.KEY_ESCAPE || event.types('q') || event.types('Q') { return "quit" }
+    if !chord {
+        if event.types('a') || event.types('A') { return "add" }
+        if count > 0 && (event.types('d') || event.types('D') || code == terminal.KEY_BACKSPACE) { return "remove" }
+    }
+    if count > 0 {
+        let last = count - 1
+        if cursor > last { cursor = last }
+        if code == terminal.KEY_DOWN || event.types('j') {
+            cursor = if cursor == last { 0 } else { cursor + 1 }
+        } else if code == terminal.KEY_UP || event.types('k') {
+            cursor = if cursor == 0 { last } else { cursor - 1 }
+        }
+    }
+    ""
+}
+
+// Alt-screen single-line input prompt. Returns "" when cancelled or empty.
+priv fn tui_prompt_input(title_text: str, subtitle: str, color: bool, placeholder: str) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let value = ""
+    let tick: u64 = 0
+    screen.dirty = true
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 9 {
+            line(mut screen, 0, "Enter save · Esc cancel", accent)
+        } else {
+            line(mut screen, 0, "◆ Purge  /  $title_text", accent)
+            line(mut screen, 1, subtitle, muted)
+            tui_hline(mut screen, 2, muted)
+            let ix: u64 = 1
+            tui_put(mut screen, mut ix, 4, "❯ ", accent)
+            if value.is_empty() {
+                tui_put(mut screen, mut ix, 4, "▏", accent)
+                if !placeholder.is_empty() { tui_put(mut screen, mut ix, 4, placeholder, muted) }
+            } else {
+                tui_put(mut screen, mut ix, 4, "$value", plain)
+                tui_put(mut screen, mut ix, 4, "▏", accent)
+            }
+            tui_hline(mut screen, height - 2, muted)
+            tui_keybar(mut screen, height - 1, [("Enter", "save"), ("Esc", "cancel")], accent, muted)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "" }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let .Key { code, mods, kind, .. } = event else { continue }
+            if kind == terminal.KEY_RELEASE { continue }
+            let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+            if ((mods & terminal.MOD_CTRL) != 0 && code == 'c') || code == terminal.KEY_ESCAPE { return "" }
+            if code == terminal.KEY_ENTER { return value.trim().clone() }
+            if code == terminal.KEY_BACKSPACE {
+                if !value.is_empty() { value = value[0..(value.len() - 1)].clone() }
+            } else if code >= 32 && code < 127 && !chord && value.len() < 256 {
+                value.push(std.text.from_utf8([code.to_u8()]) ?? "")
+            }
         }
     }
 }

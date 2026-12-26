@@ -629,6 +629,8 @@ priv struct VerifiedApp {
     id: str,
     data_count: u64,
     svc_keys: Vec<str>,
+    data_keys: Vec<str> = [],
+    data_bytes: u64 = 0,
 }
 
 priv fn remove_interactive(home: str, dev: u64, ui: Screen) -> u8
@@ -1046,7 +1048,21 @@ priv fn quick_clean(home: str, dev: u64, ui: Screen) -> str
         if !summary_bar.is_empty() { summary_bar.push(" · ") }
         summary_bar.push(p)
     }
-    let action = tui_quick_summary(cleaned, kept, total, summary_bar, ui.color)
+    show_status(ui, "Checking uninstalled app leftovers…")
+    let scan_o = find_orphans(home, dev, Screen {}, "")
+    let seen_ids: Set<str> = Set.new()
+    for data in scan_o.candidates {
+        let _ = seen_ids.insert(std.text.ascii_lower_str(data.id))
+        let last_tok = tail_after(data.id, ".")
+        if !last_tok.is_empty() { let _ = seen_ids.insert(std.text.ascii_lower_str(last_tok)) }
+    }
+    let app_leftovers = find_app_support_orphans(home, dev, Screen {}, seen_ids)
+    clear_status(ui)
+    let leftover_n = scan_o.candidates.len() + app_leftovers.len()
+    let leftover_hint = if leftover_n > 0 {
+        "$leftover_n uninstalled-app leftover${if leftover_n == 1 { "" } else { "s" }} found · press o to remove"
+    } else { "" }
+    let action = tui_quick_summary(cleaned, kept, total, summary_bar, ui.color, leftover_hint)
     if action == "undo" {
         let (ok_n, ok_b, bad_n) = undo_ids_direct(home, dev, staged_ids, ui)
         if bad_n > 0 {
@@ -1329,88 +1345,201 @@ priv fn app_followup_caches(home: str, dev: u64, ready: Vec<VerifiedApp>) -> Vec
     move out
 }
 
+priv fn app_associated_data_keys(home: str, r: Review) -> Vec<str> {
+    let keys: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let prefix = "$home/Library/"
+    for f in r.findings {
+        if f.kind != "Personal" && f.kind != "Settings" && f.kind != "Review" { continue }
+        if !f.path.starts_with(prefix) { continue }
+        let sub = f.path[prefix.len()..f.path.len()].clone()
+        let folder = !(sub.ends_with(".plist") || sub.ends_with(".binarycookies"))
+        if orphan_data_item(sub, folder) is .Some(it) {
+            if seen.insert(it.key.clone()) { keys.push(it.key) }
+        }
+    }
+    move keys
+}
+
+priv fn only_running_block(home: str, r: Review, expected: str, svc_keys: Vec<str>) -> bool {
+    if !r.gaps.is_empty() { return false }
+    let saw_running = false
+    let matches: u64 = 0
+    for item in r.findings {
+        if item.kind == "Running" { saw_running = true; continue }
+        if item.kind == "Loaded" || item.kind == "Shared" || item.kind == "Unknown" { return false }
+        if item.kind == "Service" || item.kind == "Missing" {
+            let covered = svc_for_path(home, item.path) is .Some(c) && svc_keys.contains(c.key)
+            if !covered { return false }
+        }
+        if item.kind == "Outside Applications" || item.kind == "Bundle" {
+            if item.path != expected { return false }
+            matches += 1
+        }
+    }
+    saw_running && (expected.is_empty() || matches == 1)
+}
+
+priv fn graceful_quit_app(bundle_id: str) -> bool needs { std.sys.Process } {
+    if !valid_id(bundle_id) { return false }
+    let cmd = std.sys.command("/usr/bin/osascript")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, "tell application id \"$bundle_id\" to quit")
+    cmd.timeout_ns = 5_000_000_000
+    let ok = try {
+        let res = std.sys.run_bytes(cmd, 4096)?
+        !res.timed_out && res.status is .Code(0)
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn measure_data_keys(home: str, dev: u64, keys: Vec<str>) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Progress, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let total: u64 = 0
+    let cutoff = std.sys.Clock.wall().ns - MONTH_NS
+    for key in keys {
+        let .Some(c) = cache_for(key) else { continue }
+        let rel = "${c.parent}/${c.leaf}"
+        if file_item(key) {
+            let st = try { std.sys.Fs.lstat("$home/$rel")? } catch { std.sys.IoError { .. } => continue }
+            total = total.saturating_add(st.len)
+        } else {
+            let seen: Set<u64> = Set.new()
+            if inspect(home, dev, rel, cutoff, mut seen) is .Some(row) {
+                total = total.saturating_add(row.bytes)
+            }
+        }
+    }
+    total
+}
+
 priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) -> str
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
-            terminal.HostSys, std.os.ExitCleanup }
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup }
     fails { std.sys.IoError } {
     if picked.is_empty() { return "" }
     let ready: Vec<VerifiedApp> = []
     let lines: Vec<(str, str)> = []
     let total: u64 = 0
     let needs_admin = false
-    for key in picked {
-        let .Some(cache) = cache_for(key) else { continue }
-        let app_path = original(home, cache)
-        show_status(ui, "Verifying ${cache.leaf}…")
-        let id_source = ""
-        let id_team = ""
-        let selected: Option<Browser> = if product_key(key) is .Some(p) {
-            if !signed_product(app_path, p) {
-                lines.push(("warn", "· Kept        ${cache.leaf} — publisher signature unverified"))
+    let running_apps: Vec<(str, str, str)> = []
+    let candidates: Vec<str> = []
+    for k in picked { candidates.push(k.clone()) }
+    for pass in 0..2 {
+        let retry_keys: Vec<str> = []
+        for key in candidates {
+            let .Some(cache) = cache_for(key) else { continue }
+            let app_path = original(home, cache)
+            show_status(ui, "Verifying ${cache.leaf}…")
+            let id_source = ""
+            let id_team = ""
+            let selected: Option<Browser> = if product_key(key) is .Some(p) {
+                if !signed_product(app_path, p) {
+                    lines.push(("warn", "· Kept        ${cache.leaf} — publisher signature unverified"))
+                    continue
+                }
+                id_source = "Developer ID"
+                id_team = p.team.clone()
+                target_for(p.id)
+            } else {
+                let .Some(identity) = generic_identity(app_path) else {
+                    lines.push(("warn", "· Kept        ${cache.leaf} — signature or layout unverified"))
+                    continue
+                }
+                id_source = identity.source.clone()
+                id_team = identity.team.clone()
+                let stem = cache.leaf[0..(cache.leaf.len() - 4)].clone()
+                generic_target(identity.id, stem)
+            }
+            let .Some(selected) = selected else {
+                lines.push(("warn", "· Kept        ${cache.leaf} — unsupported bundle ID"))
                 continue
             }
-            id_source = "Developer ID"
-            id_team = p.team.clone()
-            target_for(p.id)
-        } else {
-            let .Some(identity) = generic_identity(app_path) else {
-                lines.push(("warn", "· Kept        ${cache.leaf} — signature or layout unverified"))
+            let first = investigate(home, dev, .Some(Browser { id: selected.id.clone(), folder: selected.folder.clone() }), false, Screen {}, Set.new())
+            let svc_keys = removable_services(home, first)
+            if pass == 0 && only_running_block(home, first, app_path, svc_keys) {
+                running_apps.push((key.clone(), cache.leaf.clone(), selected.id.clone()))
                 continue
             }
-            id_source = identity.source.clone()
-            id_team = identity.team.clone()
-            let stem = cache.leaf[0..(cache.leaf.len() - 4)].clone()
-            generic_target(identity.id, stem)
+            let block = removal_block_with_services(home, first, app_path, svc_keys)
+            if !block.is_empty() {
+                lines.push(("warn", "· Kept        ${cache.leaf}"))
+                lines.push(("muted", "              $block"))
+                continue
+            }
+            let gate = Gate { apply: false, quiet: true }
+            if recover_item(home, dev, "clean", key, true, mut gate) != 0 || gate.digest.is_empty() {
+                lines.push(("warn", "· Kept        ${cache.leaf}"))
+                lines.push(("muted", "              ${gate.reason}"))
+                continue
+            }
+            let data_count: u64 = 0
+            for f in first.findings { if f.kind == "Personal" || f.kind == "Settings" || f.kind == "Review" { data_count += 1 } }
+            let data_keys = app_associated_data_keys(home, first)
+            let data_bytes = if data_keys.is_empty() { 0u64 } else { measure_data_keys(home, dev, data_keys) }
+            let is_admin = admin_owned(app_path) || svc_keys.any { k => svc_admin(k) }
+            if is_admin { needs_admin = true }
+            total = total.saturating_add(gate.bytes)
+            let login_item = has_login_items(app_path)
+            let bundled_uninst = has_bundled_uninstaller(app_path)
+            let svc_tag = if svc_keys.is_empty() { "" } else { " · +${svc_keys.len()} launch job${if svc_keys.len() == 1 { "" } else { "s" }}" }
+            let login_tag = if login_item { " · login item" } else { "" }
+            let admin_tag = if is_admin { " · password" } else { "" }
+            lines.push(("ok", "✓ ${pad(size(gate.bytes), 10)}  ${cache.leaf}$svc_tag$login_tag$admin_tag"))
+            let sig_line = if id_source == "Unsigned" {
+                "${selected.id} · Unsigned (no Apple signature) · $data_count data path${if data_count == 1 { "" } else { "s" }}"
+            } else if !id_team.is_empty() {
+                "${selected.id} · $id_source · Team $id_team · $data_count data path${if data_count == 1 { "" } else { "s" }}"
+            } else {
+                "${selected.id} · $id_source · $data_count data path${if data_count == 1 { "" } else { "s" }}"
+            }
+            lines.push((if id_source == "Unsigned" { "warn" } else { "muted" }, "              $sig_line"))
+            if login_item {
+                lines.push(("muted", "              Bundles a Login Item · check System Settings → Login Items"))
+            }
+            if bundled_uninst {
+                lines.push(("muted", "              Includes a bundled uninstaller helper"))
+            }
+            ready.push(VerifiedApp {
+                key: key.clone(), label: cache.leaf.clone(), bytes: gate.bytes, digest: gate.digest.clone(),
+                admin: is_admin, team: id_team, id: selected.id.clone(), data_count, svc_keys,
+                data_keys, data_bytes,
+            })
         }
-        let .Some(selected) = selected else {
-            lines.push(("warn", "· Kept        ${cache.leaf} — unsupported bundle ID"))
-            continue
+        clear_status(ui)
+        if pass == 0 && !running_apps.is_empty() {
+            let qrows: Vec<(str, str)> = []
+            for ra in running_apps { qrows.push(("warn", "  · ${ra.1} (${ra.2})")) }
+            let qnote = "Sends a normal macOS Quit (same as Cmd+Q) so apps can save open work."
+            if tui_confirm("Quit running app${if running_apps.len() == 1 { "" } else { "s" }} first?", qrows, qnote, "quit & continue", ui.color) {
+                show_status(ui, "Quitting selected apps…")
+                for ra in running_apps {
+                    let _ = graceful_quit_app(ra.2)
+                    retry_keys.push(ra.0.clone())
+                }
+                for _ in 0..12 {
+                    std.sys.Clock.sleep(std.time.millis(250))
+                    let still = false
+                    let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
+                    for ra in running_apps {
+                        let stem = if ra.1.ends_with(".app") { ra.1[0..(ra.1.len() - 4)].clone() } else { ra.1.clone() }
+                        if std.text.ascii_lower_str(ps).contains("/${std.text.ascii_lower_str(stem)}.app/") { still = true }
+                    }
+                    if !still { break }
+                }
+                clear_status(ui)
+                candidates = move retry_keys
+                running_apps = []
+                continue
+            } else {
+                for ra in running_apps {
+                    lines.push(("warn", "· Kept        ${ra.1}"))
+                    lines.push(("muted", "              Quit the app and its helpers first."))
+                }
+            }
         }
-        let first = investigate(home, dev, .Some(Browser { id: selected.id.clone(), folder: selected.folder.clone() }), false, Screen {}, Set.new())
-        let svc_keys = removable_services(home, first)
-        let block = removal_block_with_services(home, first, app_path, svc_keys)
-        if !block.is_empty() {
-            lines.push(("warn", "· Kept        ${cache.leaf}"))
-            lines.push(("muted", "              $block"))
-            continue
-        }
-        let gate = Gate { apply: false, quiet: true }
-        if recover_item(home, dev, "clean", key, true, mut gate) != 0 || gate.digest.is_empty() {
-            lines.push(("warn", "· Kept        ${cache.leaf}"))
-            lines.push(("muted", "              ${gate.reason}"))
-            continue
-        }
-        let data_count: u64 = 0
-        for f in first.findings { if f.kind == "Personal" || f.kind == "Settings" || f.kind == "Review" { data_count += 1 } }
-        let is_admin = admin_owned(app_path) || svc_keys.any { k => svc_admin(k) }
-        if is_admin { needs_admin = true }
-        total = total.saturating_add(gate.bytes)
-        let login_item = has_login_items(app_path)
-        let bundled_uninst = has_bundled_uninstaller(app_path)
-        let svc_tag = if svc_keys.is_empty() { "" } else { " · +${svc_keys.len()} launch job${if svc_keys.len() == 1 { "" } else { "s" }}" }
-        let login_tag = if login_item { " · login item" } else { "" }
-        let admin_tag = if is_admin { " · password" } else { "" }
-        lines.push(("ok", "✓ ${pad(size(gate.bytes), 10)}  ${cache.leaf}$svc_tag$login_tag$admin_tag"))
-        let sig_line = if id_source == "Unsigned" {
-            "${selected.id} · Unsigned (no Apple signature) · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
-        } else if !id_team.is_empty() {
-            "${selected.id} · $id_source · Team $id_team · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
-        } else {
-            "${selected.id} · $id_source · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
-        }
-        lines.push((if id_source == "Unsigned" { "warn" } else { "muted" }, "              $sig_line"))
-        if login_item {
-            lines.push(("muted", "              Bundles a Login Item · check System Settings → Login Items"))
-        }
-        if bundled_uninst {
-            lines.push(("muted", "              Includes a bundled uninstaller helper"))
-        }
-        ready.push(VerifiedApp {
-            key: key.clone(), label: cache.leaf.clone(), bytes: gate.bytes, digest: gate.digest.clone(),
-            admin: is_admin, team: id_team, id: selected.id.clone(), data_count, svc_keys,
-        })
+        break
     }
-    clear_status(ui)
     if ready.is_empty() {
         if !lines.is_empty() {
             let _ = tui_confirm("Review · nothing eligible", lines, "Unsigned apps or apps with background items need guided removal: purge-mac uninstall \"App Name\".", "back", ui.color)
@@ -1422,15 +1551,38 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
         let reason = Tools.admin_ready(true)
         if !reason.is_empty() { return "! $reason" }
     }
+    let total_data_keys: u64 = 0
+    let total_data_bytes: u64 = 0
+    for app in ready {
+        total_data_keys += app.data_keys.len()
+        total_data_bytes = total_data_bytes.saturating_add(app.data_bytes)
+    }
+    let include_data = total_data_keys > 0
+    let data_summary = if total_data_keys > 0 {
+        "$total_data_keys path${if total_data_keys == 1 { "" } else { "s" }} · ${size(total_data_bytes)}"
+    } else { "" }
     let count = "${ready.len()} app${if ready.len() == 1 { "" } else { "s" }}"
-    let note = "Choose: stage (undoable), send to Trash, or delete permanently. Personal data kept."
-    let mode = tui_confirm_mode("Review $count (${size(total)})", lines, note, "$count (${size(total)})", ui.color)
+    let mode = ""
+    loop {
+        let shown_total = if include_data { total.saturating_add(total_data_bytes) } else { total }
+        let note = "Choose: stage (undoable), send to Trash, or delete permanently. One undo restores everything."
+        let act = tui_confirm_uninstall(
+            "Review $count (${size(shown_total)})", lines, note,
+            "$count (${size(shown_total)})", include_data, data_summary, ui.color
+        )
+        if act == "toggle_data" { include_data = !include_data; continue }
+        mode = act
+        break
+    }
     if mode == "cancel" { return "" }
-    if mode == "delete" && !tui_confirm_delete("$count (${size(total)})", ui.color) { return "" }
+    let grand_total = if include_data { total.saturating_add(total_data_bytes) } else { total }
+    if mode == "delete" && !tui_confirm_delete("$count (${size(grand_total)})", ui.color) { return "" }
     let moved: u64 = 0
     let staged_ids: Vec<str> = []
     let staged_items: Vec<TuiItem> = []
     let kept_data_paths: u64 = 0
+    let data_staged_bytes: u64 = 0
+    let data_seen: Set<str> = Set.new()
     for app in ready {
         for sk in app.svc_keys {
             let sgate = Gate { apply: false, quiet: true }
@@ -1454,25 +1606,57 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
             staged_ids.push(ag.staged_id.clone())
             staged_items.push(TuiItem { key: app.key.clone(), name: app.label.clone(), bytes: app.bytes, detail: app.id.clone() })
         }
-        kept_data_paths += app.data_count
+        if include_data {
+            for dk in app.data_keys {
+                if !data_seen.insert(dk.clone()) { continue }
+                let dgate = Gate { apply: false, quiet: true }
+                if recover_item(home, dev, "clean", dk, true, mut dgate) != 0 || dgate.digest.is_empty() { continue }
+                let drun = Gate { apply: true, quiet: true, approved: dgate.digest.clone() }
+                if recover_item(home, dev, "clean", dk, true, mut drun) == 0 && !drun.staged_id.is_empty() {
+                    staged_ids.push(drun.staged_id.clone())
+                    staged_items.push(TuiItem { key: dk.clone(), name: batch_label(dk, "clean"), bytes: dgate.bytes, detail: "app data" })
+                    data_staged_bytes = data_staged_bytes.saturating_add(dgate.bytes)
+                }
+            }
+        } else {
+            kept_data_paths += app.data_count
+        }
         moved += 1
     }
+    let followup = if include_data {
+        let extra = app_followup_caches(home, dev, ready)
+        for f in extra {
+            if !data_seen.insert(f.key.clone()) { continue }
+            let fgate = Gate { apply: false, quiet: true }
+            if recover_item(home, dev, "clean", f.key, true, mut fgate) != 0 || fgate.digest.is_empty() { continue }
+            let frun = Gate { apply: true, quiet: true, approved: fgate.digest.clone() }
+            if recover_item(home, dev, "clean", f.key, true, mut frun) == 0 && !frun.staged_id.is_empty() {
+                staged_ids.push(frun.staged_id.clone())
+                staged_items.push(TuiItem { key: f.key.clone(), name: f.name.clone(), bytes: fgate.bytes, detail: "cache/logs" })
+                data_staged_bytes = data_staged_bytes.saturating_add(fgate.bytes)
+            }
+        }
+        []
+    } else {
+        show_status(ui, "Checking safe caches & logs…")
+        let found = app_followup_caches(home, dev, ready)
+        clear_status(ui)
+        move found
+    }
+    let final_total = total.saturating_add(data_staged_bytes)
     if mode == "trash" {
         let (ok_n, ok_b, bad_n) = trash_ids_direct(home, dev, staged_ids, ui)
         if bad_n > 0 { return "! Sent $ok_n (${size(ok_b)}) to Trash · $bad_n stayed · Press R" }
-        return "✓ Sent $count (${size(total)}) to Trash"
+        return "✓ Sent $count (${size(final_total)}) to Trash"
     }
     if mode == "delete" {
         let (ok_n, ok_b, bad_n) = delete_ids_direct(home, dev, staged_ids, ui)
         if bad_n > 0 { return "! Deleted $ok_n (${size(ok_b)}) · $bad_n kept staged (use Trash in R)" }
-        return "✓ Permanently deleted $count (${size(total)}) · space freed"
+        return "✓ Permanently deleted $count (${size(final_total)}) · space freed"
     }
-    show_status(ui, "Checking safe caches & logs…")
-    let followup = app_followup_caches(home, dev, ready)
-    clear_status(ui)
     let followup_bytes: u64 = 0
     for f in followup { followup_bytes = followup_bytes.saturating_add(f.bytes) }
-    let act = tui_uninstall_summary(staged_items, followup, total, followup_bytes, kept_data_paths, ui.color)
+    let act = tui_uninstall_summary(staged_items, followup, final_total, followup_bytes, kept_data_paths, ui.color)
     if act == "undo" {
         let (ok_n, ok_b, bad_n) = undo_ids_direct(home, dev, staged_ids, ui)
         if bad_n > 0 {
@@ -1483,15 +1667,15 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
     if act == "trash" {
         let (ok_n, ok_b, bad_n) = trash_ids_direct(home, dev, staged_ids, ui)
         if bad_n > 0 { return "! Sent $ok_n (${size(ok_b)}) to Trash · $bad_n stayed · Press R" }
-        return "✓ Sent $count (${size(total)}) to Trash"
+        return "✓ Sent $count (${size(final_total)}) to Trash"
     }
     if act == "delete" {
-        if !tui_confirm_delete("$count (${size(total)})", ui.color) {
-            return "✓ Staged $count (${size(total)}) · Press R to undo, trash or delete"
+        if !tui_confirm_delete("$count (${size(final_total)})", ui.color) {
+            return "✓ Staged $count (${size(final_total)}) · Press R to undo, trash or delete"
         }
         let (ok_n, ok_b, bad_n) = delete_ids_direct(home, dev, staged_ids, ui)
         if bad_n > 0 { return "! Deleted $ok_n (${size(ok_b)}) · $bad_n kept staged (use Trash in R)" }
-        return "✓ Permanently deleted $count (${size(total)}) · space freed"
+        return "✓ Permanently deleted $count (${size(final_total)}) · space freed"
     }
     if act == "clean_caches" {
         let fkeys: Vec<str> = []
@@ -1502,10 +1686,10 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
         }
         if fc == 3 { return "✓ Staged $count + sent ${fkeys.len()} cache/log folders to Trash" }
         if fc == 4 { return "✓ Staged $count + deleted ${fkeys.len()} cache/log folders" }
-        if fc == 2 { return "✓ Staged $count (${size(total)}) · Press R to undo or trash" }
+        if fc == 2 { return "✓ Staged $count (${size(final_total)}) · Press R to undo or trash" }
         return "! App staged · some caches stayed in place · Press R"
     }
-    "✓ Staged $count (${size(total)}) · Press R to undo, trash or delete"
+    "✓ Staged $count (${size(final_total)}) · Press R to undo, trash or delete"
 }
 
 priv fn load_leftovers_items(home: str, dev: u64, ui: Screen, mut items: Vec<TuiItem>, mut orphan_groups: Map<str, Vec<str>>)
@@ -1660,65 +1844,114 @@ priv fn optimize_unified(home: str, dev: u64, ui: Screen) -> str
     fails { std.sys.IoError } {
     let quiet = Tuner.quiet_finder()
     let tasks = upkeep(quiet)
-    show_status(ui, "Checking system health…")
+    show_status(ui, "Checking system health & running safe optimizations…")
     let checks = health(home)
+    let has_snapshots = false
     let ok_n: u64 = 0
     let note_n: u64 = 0
-    for c in checks { match c.grade { .Good => ok_n += 1, .Note => note_n += 1, _ => {} } }
-    let sub = "✓ $ok_n ok · ! $note_n attention · Tab for Slim apps"
-    let items: Vec<TuiItem> = []
-    for task in tasks {
-        items.push(TuiItem {
-            key: "task:${task.key}", name: task.name.clone(), detail: task.key.clone(),
-            badge: if task.admin { "password" } else { "" }, group: "Upkeep",
-        })
+    let check_rows: Vec<(str, str)> = []
+    for c in checks {
+        if c.name == "Snapshots" && c.grade is .Good && !c.text.starts_with("None") { has_snapshots = true }
+        let mark = match c.grade {
+            .Good => { ok_n += 1; "ok" },
+            .Note => { note_n += 1; "warn" },
+            .Unknown => "muted",
+        }
+        let icon = match c.grade { .Good => "✓", .Note => "!", .Unknown => "?" }
+        check_rows.push((mark, "  $icon ${tui_pad_right(c.name, 16)} ${c.text}"))
     }
+    let (auto_results, pending_admin) = run_auto_upkeep(tasks, has_snapshots)
     clear_status(ui)
-    let tabs: Vec<str> = ["Upkeep", "Slim apps"]
-    let unloaded: Set<str> = Set.new()
-    let _ = unloaded.insert("Slim apps")
-    let cur_tab: u64 = 0
-    let cur_sel: Set<str> = Set.new()
-    let picked: Vec<str> = []
     loop {
-        let res = tui_multi_select_tabbed_lazy(
-            "Optimize", sub, items, tabs, false, "", "", cur_tab, cur_sel, unloaded, ui.color
-        )
-        cur_tab = res.2
-        cur_sel = res.3
-        if res.4 {
-            let _ = unloaded.remove(tabs[cur_tab])
+        let applied_n: u64 = 0
+        let res_rows: Vec<(str, str)> = []
+        for r in auto_results {
+            let (tag, icon) = match r.status {
+                "ok" => { applied_n += 1; ("ok", "✓") },
+                "pending" => ("accent", "○"),
+                "failed" => ("warn", "!"),
+                _ => ("muted", "·"),
+            }
+            res_rows.push((tag, "  $icon ${r.name}  ·  ${r.detail}"))
+        }
+        let sub = "✓ $applied_n applied · $ok_n health ok · ! $note_n attention"
+        let act = tui_optimize_summary(check_rows, res_rows, pending_admin.len(), sub, ui.color)
+        if act == "done" {
+            return if applied_n > 0 { "✓ Optimized Mac ($applied_n applied)" } else { "" }
+        }
+        if act == "admin" && !pending_admin.is_empty() {
+            let reason = Tuner.admin_ready()
+            if !reason.is_empty() {
+                for r in mut auto_results {
+                    if r.status == "pending" { r.status = "failed"; r.detail = reason.clone() }
+                }
+                pending_admin = []
+                continue
+            }
+            let jobs: Vec<AdminJob> = []
+            for t in pending_admin {
+                if upkeep_admin_job(t.key) is .Some(j) { jobs.push(j) }
+            }
+            let outcomes = run_admin_batch(jobs)
+            for i in 0..pending_admin.len() {
+                let t = pending_admin[i]
+                let ok_job = i < outcomes.len() && outcomes[i]
+                if ok_job {
+                    for step in t.steps { let _ = Tuner.run(step.0, step.1) }
+                }
+                for r in mut auto_results {
+                    if r.key == t.key {
+                        r.status = if ok_job { "ok" } else { "failed" }
+                        r.detail = if ok_job { "Applied" } else { "Password cancelled or refused" }
+                    }
+                }
+            }
+            pending_admin = []
+            continue
+        }
+        if act == "manual" {
+            let manual_items: Vec<TuiItem> = []
+            for t in tasks {
+                if upkeep_tier(t.key) == "manual" {
+                    manual_items.push(TuiItem {
+                        key: t.key.clone(), name: t.name.clone(), detail: t.key.clone(),
+                        badge: if t.admin { "password" } else { "" },
+                    })
+                }
+            }
+            let chosen = tui_select_one("Manual upkeep tools", "Optional or disruptive system resets", manual_items, false, ui.color)
+            if !chosen.is_empty() {
+                for t in tasks {
+                    if t.key == chosen {
+                        let code = run_upkeep_tui(t, quiet, ui)?
+                        if code == 0 { return "✓ Ran ${t.key}" }
+                    }
+                }
+            }
+            continue
+        }
+        if act == "slim" {
             show_status(ui, "Scanning universal app binaries…")
+            let slim_items: Vec<TuiItem> = []
             for a in slim_scan(home, ui) {
-                items.push(TuiItem {
+                slim_items.push(TuiItem {
                     key: "slim:${a.key}", name: a.name.clone(), bytes: a.reclaimable,
                     detail: "${a.binaries} universal", blocked: a.reason.clone(), group: "Slim apps",
                 })
             }
             clear_status(ui)
+            let picked = tui_multi_select("Slim universal apps", slim_items, false, ui.color)
+            if !picked.is_empty() {
+                let first = picked[0]
+                let skey = first["slim:".len()..first.len()]
+                if slim_cache(skey) is .Some(cache) {
+                    let code = slim_apply(home, dev, cache, true)
+                    return if code == 0 { "✓ Slimmed ${cache.leaf} · Press R to restore original" } else { "! Slim stopped · original untouched" }
+                }
+            }
             continue
         }
-        picked = res.0
-        break
     }
-    if picked.is_empty() { return "" }
-    let first = picked[0]
-    if first.starts_with("task:") {
-        let key = first["task:".len()..first.len()]
-        for task in tasks {
-            if task.key == key {
-                let code = run_upkeep_tui(task, quiet, ui)?
-                return if code == 0 { "✓ Ran ${task.key}" } else { "! Task ${task.key} did not complete" }
-            }
-        }
-    } else if first.starts_with("slim:") {
-        let skey = first["slim:".len()..first.len()]
-        if slim_cache(skey) is .Some(cache) {
-            let code = slim_apply(home, dev, cache, true)
-            return if code == 0 { "✓ Slimmed ${cache.leaf} · Press R to restore original" } else { "! Slim stopped · original untouched" }
-        }
-    }
-    ""
 }
 
 priv fn recovery_unified(home_path: str, dev: u64, ui: Screen) -> str
@@ -1803,8 +2036,8 @@ priv fn menu(home: str, dev: u64, ui: Screen) -> u8
             "optimize" => toast = optimize_unified(home, dev, ui)?,
             "status" => { let _ = watch(ui) },
             "recovery" => toast = recovery_unified(home, dev, ui)?,
-            "protect" => { let _ = protect(home, dev, "", true, true, ui)?; tui_pause("Press Enter to return…")? },
-            "update" => { let _ = update_command("", "", false, false, ui)?; tui_pause("Press Enter to return…")? },
+            "protect" => toast = protect_tui(home, dev, ui),
+            "update" => toast = update_tui(ui)?,
             _ => {},
         }
     }

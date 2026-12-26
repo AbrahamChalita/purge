@@ -24,6 +24,73 @@ priv fn upkeep_key(name: str) -> bool {
     false
 }
 
+priv fn upkeep_tier(key: str) -> str {
+    match key {
+        "thumbnails" | "openwith" | "prefs" | "simulators" | "docker" => "auto",
+        "dns" | "fonts" | "snapshots" => "admin",
+        _ => "manual",
+    }
+}
+
+priv struct AutoResult {
+    key: str,
+    name: str,
+    status: str,
+    detail: str,
+}
+
+// Runs non-disruptive, password-free upkeep tasks automatically and gathers
+// safe admin tasks for an optional single-prompt batch.
+priv fn run_auto_upkeep(tasks: Vec<Upkeep>, has_snapshots: bool) -> (Vec<AutoResult>, Vec<Upkeep>)
+    needs { Tuner, std.sys.Fs } {
+    let results: Vec<AutoResult> = []
+    let pending_admin: Vec<Upkeep> = []
+    for task in tasks {
+        let tier = upkeep_tier(task.key)
+        if tier == "auto" {
+            if task.key == "simulators" && !(path_state("/usr/bin/xcrun", .File) is .Present) {
+                results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Xcode CLI tools not installed" })
+                continue
+            }
+            if task.key == "docker" {
+                let .Some(bin) = docker_binary() else {
+                    results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Docker not installed" })
+                    continue
+                }
+                if !Tuner.run(bin, ["info"]) {
+                    results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Docker not running" })
+                    continue
+                }
+                let ok_docker = for step in task.steps {
+                    if !Tuner.run(bin, step.1) { break false }
+                } else { true }
+                results.push(AutoResult {
+                    key: task.key.clone(), name: task.name.clone(),
+                    status: if ok_docker { "ok" } else { "failed" },
+                    detail: if ok_docker { "Pruned unused build cache & images" } else { "Docker reported an error" },
+                })
+                continue
+            }
+            let ok = for step in task.steps {
+                if !Tuner.run(step.0, step.1) { break false }
+            } else { true }
+            results.push(AutoResult {
+                key: task.key.clone(), name: task.name.clone(),
+                status: if ok { "ok" } else { "failed" },
+                detail: if ok { "Applied" } else { "macOS tool reported an error" },
+            })
+        } else if tier == "admin" {
+            if task.key == "snapshots" && !has_snapshots {
+                results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "No local snapshots to thin" })
+                continue
+            }
+            results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "pending", detail: "Press a to run with one password prompt" })
+            pending_admin.push(task.clone())
+        }
+    }
+    (move results, move pending_admin)
+}
+
 priv fn upkeep_admin_job(key: str) -> Option<AdminJob> {
     match key {
         "dns" => .Some(.FlushNames),

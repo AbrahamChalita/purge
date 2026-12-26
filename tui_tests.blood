@@ -307,3 +307,56 @@ test "tui_scroll_range, tui_disk_used_pct and tui_badge_kind return expected val
     assert tui_badge_kind("app data") == "ok"
     assert tui_badge_kind("other") == "muted"
 }
+
+test "tui_optimize_step, tui_confirm_uninstall_step and tui_protect_step handle actions cleanly" {
+    let scroll: u64 = 0
+    assert tui_optimize_step(mut scroll, key_ev('a', 0), false, 5).is_empty()
+    assert tui_optimize_step(mut scroll, key_ev('a', 0), true, 5) == "admin"
+    assert tui_optimize_step(mut scroll, key_ev('A', 0), true, 5) == "admin"
+    assert tui_optimize_step(mut scroll, key_ev('m', 0), false, 5) == "manual"
+    assert tui_optimize_step(mut scroll, key_ev('s', 0), false, 5) == "slim"
+    assert tui_optimize_step(mut scroll, key_ev('j', 0), false, 3).is_empty() && scroll == 1
+    assert tui_optimize_step(mut scroll, key_ev(terminal.KEY_PAGE_DOWN, 0), false, 3).is_empty() && scroll == 2
+    assert tui_optimize_step(mut scroll, key_ev(terminal.KEY_DOWN, 0), false, 3).is_empty() && scroll == 2
+    assert tui_optimize_step(mut scroll, key_ev('k', 0), false, 3).is_empty() && scroll == 1
+    assert tui_optimize_step(mut scroll, key_ev(terminal.KEY_ENTER, 0), false, 3) == "done"
+    assert tui_optimize_step(mut scroll, key_ev(terminal.KEY_ESCAPE, 0), false, 3) == "done"
+    assert tui_optimize_step(mut scroll, key_ev('q', 0), false, 3) == "done"
+    assert tui_optimize_step(mut scroll, key_ev('c', terminal.MOD_CTRL), false, 3) == "done"
+
+    assert tui_confirm_uninstall_step(key_ev('d', 0), false).is_empty()
+    assert tui_confirm_uninstall_step(key_ev('d', 0), true) == "toggle_data"
+    assert tui_confirm_uninstall_step(key_ev('D', 0), true) == "toggle_data"
+    assert tui_confirm_uninstall_step(key_ev(terminal.KEY_ENTER, 0), true) == "stage"
+    assert tui_confirm_uninstall_step(key_ev('t', 0), true) == "trash"
+    assert tui_confirm_uninstall_step(key_ev('x', 0), true) == "delete"
+    assert tui_confirm_uninstall_step(key_ev(terminal.KEY_ESCAPE, 0), true) == "cancel"
+
+    let pc: u64 = 0
+    assert tui_protect_step(mut pc, key_ev('a', 0), 0) == "add"
+    assert tui_protect_step(mut pc, key_ev('d', 0), 0).is_empty()
+    assert tui_protect_step(mut pc, key_ev(terminal.KEY_BACKSPACE, 0), 0).is_empty()
+    assert tui_protect_step(mut pc, key_ev('d', 0), 3) == "remove"
+    assert tui_protect_step(mut pc, key_ev(terminal.KEY_DOWN, 0), 3).is_empty() && pc == 1
+    assert tui_protect_step(mut pc, key_ev(terminal.KEY_UP, 0), 3).is_empty() && pc == 0
+    assert tui_protect_step(mut pc, key_ev(terminal.KEY_UP, 0), 3).is_empty() && pc == 2
+    assert tui_protect_step(mut pc, key_ev('q', 0), 3) == "quit"
+    assert tui_protect_step(mut pc, key_ev(terminal.KEY_ESCAPE, 0), 3) == "quit"
+}
+
+test "app_associated_data_keys and only_running_block inspect review findings accurately" {
+    let home = "/Users/demo"
+    let r = Review { id: "com.example.demo" }
+    r.findings.push(Finding { kind: "Bundle", path: "/Applications/Demo.app", note: "" })
+    r.findings.push(Finding { kind: "Running", path: "/Applications/Demo.app", note: "" })
+    r.findings.push(Finding { kind: "Personal", path: "$home/Library/Application Support/Demo", note: "" })
+    r.findings.push(Finding { kind: "Settings", path: "$home/Library/Preferences/com.example.demo.plist", note: "" })
+    r.findings.push(Finding { kind: "Review", path: "$home/Library/Caches/com.example.demo", note: "" })
+    assert only_running_block(home, r, "/Applications/Demo.app", [])
+    let dkeys = app_associated_data_keys(home, r)
+    assert dkeys.len() == 3
+
+    // Adding a shared service must prevent running-only auto-quit shortcut.
+    r.findings.push(Finding { kind: "Shared", path: "/Library/LaunchDaemons/com.example.helper.plist", note: "" })
+    assert !only_running_block(home, r, "/Applications/Demo.app", [])
+}
