@@ -22,6 +22,7 @@ priv struct MultiState {
     show_blocked: bool = false,
     done: bool = false,
     secondary: bool = false,
+    tertiary: bool = false,
     inspect: bool = false,
     cancelled: bool = false,
 }
@@ -29,6 +30,7 @@ priv struct MultiState {
 priv struct TuiPickResult {
     picked: Vec<str> = [],
     secondary: bool = false,
+    tertiary: bool = false,
     tab: u64 = 0,
     selected: Set<str> = Set.new(),
     needs_load: bool = false,
@@ -92,7 +94,8 @@ priv fn tui_visible(items: Vec<TuiItem>, state: MultiState) -> Vec<u64> {
 }
 
 priv fn tui_multi_step_ex(mut state: MultiState, event: terminal.Event, items: Vec<TuiItem>,
-                         tabs: Vec<str>, allow_all: bool, has_secondary: bool, has_inspect: bool, read_only_tab: str) {
+                         tabs: Vec<str>, allow_all: bool, has_secondary: bool, has_inspect: bool, read_only_tab: str,
+                         has_tertiary: bool = false) {
     let .Key { code, mods, kind, .. } = event else { return }
     if kind == terminal.KEY_RELEASE { return }
     let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
@@ -197,6 +200,15 @@ priv fn tui_multi_step_ex(mut state: MultiState, event: terminal.Event, items: V
         }
         if !state.selected.is_empty() {
             state.secondary = true
+            state.done = true
+        }
+    } else if !in_read_only && !state.show_blocked && has_tertiary && (event.types('x') || event.types('X')) {
+        if state.selected.is_empty() {
+            let k = items[shown[state.cursor]].key.clone()
+            if !k.is_empty() { let _ = state.selected.insert(move k) }
+        }
+        if !state.selected.is_empty() {
+            state.tertiary = true
             state.done = true
         }
     } else if !in_read_only && !state.show_blocked && code == terminal.KEY_ENTER {
@@ -465,7 +477,7 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
                                     allow_all: bool, secondary_label: str, read_only_tab: str,
                                     initial_tab: u64, initial_selected: Set<str>, unloaded: Set<str>,
                                     initial_cursor: u64, initial_show_blocked: bool, allow_inspect: bool,
-                                    color: bool) -> TuiPickResult
+                                    color: bool, tertiary_label: str = "") -> TuiPickResult
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if items.is_empty() && tabs.is_empty() {
         return TuiPickResult { tab: initial_tab, selected: initial_selected.clone(), cursor: initial_cursor, show_blocked: initial_show_blocked }
@@ -481,6 +493,7 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
     let input: [u8; 4096] = [0u8; 4096]
     let state = MultiState { tab: initial_tab, selected: initial_selected.clone(), cursor: initial_cursor, show_blocked: initial_show_blocked }
     let has_secondary = !secondary_label.is_empty()
+    let has_tertiary = !tertiary_label.is_empty()
     let tick: u64 = 0
     screen.dirty = true
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
@@ -580,14 +593,15 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
                     "↑↓ scroll${if allow_inspect { "   i inspect" } else { "" }}   b back to list   q back"
                 }
                 else if in_read_only { "↑↓ scroll   Tab view   / filter   q back" }
-                else if cols < 72 { "↑↓  Space  Enter${if allow_inspect { "  i" } else { "" }}${if has_secondary { "  t $secondary_label" } else { "" }}  Tab  /  q" }
+                else if cols < 72 { "↑↓  Space  Enter${if allow_inspect { "  i" } else { "" }}${if has_secondary { "  t $secondary_label" } else { "" }}${if has_tertiary { "  x $tertiary_label" } else { "" }}  Tab  /  q" }
                 else {
                     let tab_part = if tabs.len() > 1 { "  Tab view" } else { "" }
                     let sec_part = if has_secondary { "  t $secondary_label" } else { "" }
+                    let ter_part = if has_tertiary { "  x $tertiary_label" } else { "" }
                     let insp_part = if allow_inspect { "  i inspect" } else { "" }
                     let all_part = if allow_all { "  a all" } else { "" }
                     let kept_part = if blocked_count > 0 { "  b kept($blocked_count)" } else { "" }
-                    "↑↓  Space select  Enter review$insp_part$sec_part$tab_part  / filter  s sort$all_part$kept_part  q back"
+                    "↑↓  Space select  Enter review$insp_part$sec_part$ter_part$tab_part  / filter  s sort$all_part$kept_part  q back"
                 }
             line(mut screen, height - 1, help, accent)
         }
@@ -604,7 +618,7 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
-            tui_multi_step_ex(mut state, event, items, tabs, allow_all, has_secondary, allow_inspect, read_only_tab)
+            tui_multi_step_ex(mut state, event, items, tabs, allow_all, has_secondary, allow_inspect, read_only_tab, has_tertiary)
             if state.cancelled {
                 return TuiPickResult { tab: state.tab, selected: state.selected, cursor: state.cursor, show_blocked: state.show_blocked }
             }
@@ -615,7 +629,7 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
             }
             if state.done {
                 return TuiPickResult {
-                    picked: tui_multi_result(items, state), secondary: state.secondary,
+                    picked: tui_multi_result(items, state), secondary: state.secondary, tertiary: state.tertiary,
                     tab: state.tab, selected: state.selected, cursor: state.cursor, show_blocked: state.show_blocked,
                 }
             }
@@ -720,7 +734,143 @@ priv fn tui_confirm(title_text: str, rows: Vec<(str, str)>, note: str, action_la
     }
 }
 
-// Returns: "" = stay, "done", "undo", "trash", or "custom".
+// Returns: "" = stay, "stage", "trash", "delete", or "cancel".
+priv fn tui_confirm_mode_step(event: terminal.Event) -> str {
+    let .Key { code, mods, kind, .. } = event else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return "cancel" }
+    if code == terminal.KEY_ESCAPE || event.types('q') || event.types('Q') { return "cancel" }
+    if code == terminal.KEY_ENTER { return "stage" }
+    if !chord {
+        if event.types('t') || event.types('T') { return "trash" }
+        if event.types('x') || event.types('X') { return "delete" }
+    }
+    ""
+}
+
+priv fn tui_confirm_mode(title_text: str, rows: Vec<(str, str)>, note: str, count_label: str, color: bool) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "cancel" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let scroll: u64 = 0
+    let tick: u64 = 0
+    screen.dirty = true
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 8 {
+            line(mut screen, 0, "Enter stage · t Trash · x delete · Esc cancel", accent)
+        } else {
+            line(mut screen, 0, "◆ Purge  /  $title_text", accent)
+            let reserved: u64 = if note.is_empty() { 4 } else { 6 }
+            let cap = height.saturating_sub(reserved)
+            if scroll + cap > rows.len() { scroll = rows.len().saturating_sub(cap) }
+            for i in scroll..std.num.min(rows.len(), scroll + cap) {
+                let style = match rows[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, _ => plain }
+                line(mut screen, 2 + (i - scroll), rows[i].1, style)
+            }
+            if !note.is_empty() && height >= 7 {
+                line(mut screen, height - 3, note, muted)
+            }
+            let help = if cols < 68 { "Enter stage  t Trash  x delete  Esc cancel" }
+                else { "Enter stage $count_label   ·   t Trash   ·   x delete   ·   Esc cancel" }
+            line(mut screen, height - 1, help, accent)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "cancel" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "cancel" }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            if event is .Key { code, kind, .. } {
+                if kind != terminal.KEY_RELEASE {
+                    if code == terminal.KEY_DOWN || event.types('j') {
+                        if scroll + 1 < rows.len() { scroll += 1 }
+                    } else if code == terminal.KEY_UP || event.types('k') {
+                        scroll = scroll.saturating_sub(1)
+                    }
+                }
+            }
+            let act = tui_confirm_mode_step(event)
+            if !act.is_empty() { return act }
+        }
+    }
+}
+
+// Returns: 0 = stay, 1 = confirm permanent delete, -1 = cancel.
+// Enter intentionally does NOT confirm permanent deletion.
+priv fn tui_confirm_delete_step(event: terminal.Event) -> i8 {
+    let .Key { code, mods, kind, .. } = event else { return 0 }
+    if kind == terminal.KEY_RELEASE { return 0 }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return -1 }
+    if code == terminal.KEY_ESCAPE || event.types('q') || event.types('Q') { return -1 }
+    if !chord {
+        if event.types('y') || event.types('Y') { return 1 }
+        if event.types('n') || event.types('N') { return -1 }
+    }
+    0
+}
+
+priv fn tui_confirm_delete(summary: str, color: bool) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return false }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let tick: u64 = 0
+    screen.dirty = true
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let danger = terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_BOLD }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 8 {
+            line(mut screen, 0, "y delete permanently · n/Esc cancel", danger)
+        } else {
+            line(mut screen, 0, "◆ Purge  /  Permanent delete · cannot be undone", danger)
+            line(mut screen, 2, "  Target: $summary", plain)
+            line(mut screen, 4, "  This skips Trash and frees disk space immediately.", muted)
+            line(mut screen, 5, "  Purge cannot undo this. Administrator-owned items stay for Trash.", muted)
+            line(mut screen, height - 1, "y  delete permanently     ·     Esc / n  cancel", danger)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return false }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return false }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let act = tui_confirm_delete_step(event)
+            if act == 1 { return true }
+            if act == -1 { return false }
+        }
+    }
+}
+
+// Returns: "" = stay, "done", "undo", "trash", "delete", "custom", or "leftovers".
 priv fn tui_quick_step(mut scroll: u64, mut show_kept: bool, event: terminal.Event,
                        has_staged: bool, has_kept: bool, row_count: u64) -> str {
     let .Key { code, mods, kind, .. } = event else { return "" }
@@ -731,7 +881,9 @@ priv fn tui_quick_step(mut scroll: u64, mut show_kept: bool, event: terminal.Eve
     if !chord {
         if has_staged && (event.types('u') || event.types('U')) { return "undo" }
         if has_staged && (event.types('t') || event.types('T')) { return "trash" }
+        if has_staged && (event.types('x') || event.types('X')) { return "delete" }
         if event.types('c') || event.types('C') { return "custom" }
+        if event.types('o') || event.types('O') { return "leftovers" }
         if (has_kept || show_kept) && (event.types('b') || event.types('B')) {
             show_kept = !show_kept
             scroll = 0
@@ -849,13 +1001,13 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
             let help = if show_kept {
                 "↑↓ scroll   b back to summary   Enter done"
             } else if !cleaned.is_empty() {
-                if cols < 72 {
-                    "Enter done  u undo  t trash  c custom${if !kept.is_empty() { "  b kept" } else { "" }}"
+                if cols < 80 {
+                    "Enter done  u undo  t Trash  x del  o leftovers  c custom"
                 } else {
-                    "Enter done   u undo all   t Trash all   c custom clean${if !kept.is_empty() { "   b kept(${kept.len()})" } else { "" }}"
+                    "Enter done   u undo   t Trash   x delete   o leftovers   c custom${if !kept.is_empty() { "   b kept(${kept.len()})" } else { "" }}"
                 }
             } else {
-                "Enter done   c custom clean${if !kept.is_empty() { "   b kept(${kept.len()})" } else { "" }}"
+                "Enter done   o leftovers   c custom clean${if !kept.is_empty() { "   b kept(${kept.len()})" } else { "" }}"
             }
             line(mut screen, height - 1, help, accent)
         }
@@ -942,7 +1094,7 @@ priv fn tui_view_lines(title_text: str, subtitle: str, rows: Vec<(str, str)>, co
     }
 }
 
-// Returns: "" = stay, "done", "undo", "trash", or "clean_caches".
+// Returns: "" = stay, "done", "undo", "trash", "delete", or "clean_caches".
 priv fn tui_uninstall_step(mut scroll: u64, event: terminal.Event,
                            has_staged: bool, has_followup: bool, row_count: u64) -> str {
     let .Key { code, mods, kind, .. } = event else { return "" }
@@ -953,6 +1105,7 @@ priv fn tui_uninstall_step(mut scroll: u64, event: terminal.Event,
     if !chord {
         if has_staged && (event.types('u') || event.types('U')) { return "undo" }
         if has_staged && (event.types('t') || event.types('T')) { return "trash" }
+        if has_staged && (event.types('x') || event.types('X')) { return "delete" }
         if has_followup && (event.types('l') || event.types('L')) { return "clean_caches" }
     }
     if row_count > 1 {
@@ -1046,10 +1199,10 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
                 line(mut screen, height - 3, "Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", muted)
             }
             let cache_part = if !followup.is_empty() { "   l clean caches (${size(total_followup)})" } else { "" }
-            let help = if cols < 72 {
-                "Enter done  u undo  t trash${if !followup.is_empty() { "  l caches" } else { "" }}"
+            let help = if cols < 78 {
+                "Enter done  u undo  t Trash  x del${if !followup.is_empty() { "  l caches" } else { "" }}"
             } else {
-                "Enter done   u undo all   t Trash all$cache_part"
+                "Enter done   u undo all   t Trash all   x delete all$cache_part"
             }
             line(mut screen, height - 1, help, accent)
         }

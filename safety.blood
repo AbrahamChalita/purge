@@ -13,6 +13,7 @@ priv fn cache_for(key: str) -> Option<Cache> {
     if svc_key(key) { return svc_cache(key) }
     if sys_key(key) { return sys_cache(key) }
     if orphan_key(key) { return orphan_cache(key) }
+    if orphan_data_key(key) { return orphan_data_cache(key) }
     if project_key(key) { return project_cache(key) }
     if item_key(key) { return item_cache(key) }
     if web_key(key) { return web_cache(key) }
@@ -143,7 +144,7 @@ priv fn open_item(dir: std.os.DirFd, name: str, key: str, user: Account) -> std.
 }
 
 priv fn check_root(st: std.sys.CStat, user: Account, key: str) fails { Refusal } {
-    check_entry(st, holder(st, user, key), if file_item(key) { .File } else { .Dir }, false, item_key(key), bundle_key(key))?
+    check_entry(st, holder(st, user, key), if file_item(key) { .File } else { .Dir }, false, item_key(key), bundle_key(key) || orphan_data_key(key))?
 }
 
 priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.DirFd
@@ -238,6 +239,7 @@ priv fn names_in(dir: std.os.DirFd, mut buffer: std.bytes.Bytes) -> Vec<str>
 
 priv fn cache_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
     if orphan_key(key) { return orphan_entry(name, folder) }
+    if orphan_data_key(key) { return orphan_data_entry(name, folder) }
     // The person chose this item, so its contents need no known layout.
     if item_key(key) { return true }
     if web_key(key) { return web_entry(key, section, name, depth, folder) }
@@ -340,7 +342,7 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
         }
         // Package managers link commands and workspaces. The links move with the
         // folder and are never followed, so their targets are not checked.
-        if linked_tree(key) && m.kind == .Symlink && m.dev == user.dev && std.sys.stat_uid(st) == user.uid &&
+        if (linked_tree(key) || orphan_data_key(key)) && m.kind == .Symlink && m.dev == user.dev && std.sys.stat_uid(st) == user.uid &&
             std.sys.stat_nlink(st) == 1 {
             if !cache_entry(key, section, name, depth, false) { fail Refusal.Blocked("Contains a linked repository. Kept in place.") }
             let buf: [u8; 1024] = [0u8; 1024]
@@ -351,10 +353,10 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
             tree.hash.update("link:$depth:${name.len()}:$name:${m.inode}:${m.changed.ns}:$target;")
             continue
         }
-        let shared = (linked_tree(key) || bundle_key(key)) && !folder
+        let shared = (linked_tree(key) || bundle_key(key) || orphan_data_key(key)) && !folder
         // uv creates its lock files writable by everyone.
         let loose = item_key(key) || (key == "uv" && !folder && name.ends_with(".lock"))
-        check_entry(st, user, if folder { .Dir } else { .File }, shared, loose, bundle_key(key))?
+        check_entry(st, user, if folder { .Dir } else { .File }, shared, loose, bundle_key(key) || orphan_data_key(key))?
         if !cache_entry(key, section, name, depth, folder) || (executable && (m.mode & 0o100) == 0) {
             fail Refusal.Blocked("Unrecognized or protected ${key_label(key)} entry: $name. Kept in place.")
         }
@@ -362,7 +364,7 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
         if m.modified.ns > tree.newest { tree.newest = m.modified.ns }
         if folder {
             // The entry passed check_entry above. This confirms it is still the same one.
-            let child = if item_key(key) || bundle_key(key) { dir.open_dir_at_nofollow(name)? } else { child_dir(dir, name, user, false)? }
+            let child = if item_key(key) || bundle_key(key) || orphan_data_key(key) { dir.open_dir_at_nofollow(name)? } else { child_dir(dir, name, user, false)? }
             defer std.os.DirFd.close_quiet(move child)
             if std.sys.stat_meta(child.borrow().fstat()?) != m { fail Refusal.Blocked("Directory replaced during review.") }
             if depth == 0 { fingerprint(child, user, key, name, depth + 1, mut tree)? }

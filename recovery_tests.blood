@@ -3,6 +3,7 @@ namespace purge
 priv layer TestTools(ok: bool): Tools {
     fn admin_ready(_fresh: bool) -> str { "Not in tests." }
     fn admin_move(_from: str, _to: str) -> bool { false }
+    fn delete_staged(_target: str) -> bool { false }
     fn unload_service(_key: str, _path: str) -> Option<bool> { .Some(false) }
     fn reload_service(_key: str, _path: str) -> bool { true }
     fn idle(_key: str) -> bool { ok }

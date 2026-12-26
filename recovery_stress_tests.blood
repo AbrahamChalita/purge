@@ -207,3 +207,50 @@ test "stage records staged_id and undo_ids_direct restores multiple caches" {
         assert path_state("$home/.npm/_logs/2026-12-23T22_15_57_640Z-debug-0.log", .File) is .Present
     }
 }
+
+priv layer DeleteTestTools(vault_prefix: str): Tools needs { std.sys.Process } {
+    fn idle(_key: str) -> bool { true }
+    fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
+    fn sealed(_key: str, _path: str) -> bool { true }
+    fn identity(_path: str) -> Option<AppIdentity> { .None }
+    fn admin_ready(_fresh: bool) -> str { "Not in tests." }
+    fn admin_move(_from: str, _to: str) -> bool { false }
+    fn unload_service(_key: str, _path: str) -> Option<bool> { .Some(false) }
+    fn reload_service(_key: str, _path: str) -> bool { true }
+    fn delete_staged(target: str) -> bool {
+        if !target.starts_with(vault_prefix) || !(target.ends_with("/payload") || target.ends_with("/payload.app")) { return false }
+        capture("/bin/rm", ["-rf", "--", target.clone()]) is .Some(_)
+    }
+}
+
+test "delete_staged_payload permanently removes verified payload and blocks undo or protected paths" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-delete")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = recovery_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let id = stage_test(home, dev)?
+        // Protected path must block permanent delete too.
+        std.sys.Fs.make_dir_all("$home/$PROTECT_DIR")?
+        std.sys.write_text("$home/$PROTECT_REL", "$home/Library/Caches/go-build\n")?
+        provide { DeleteTestTools("$home/$VAULT/") } {
+            let (ok_prot, _, _) = delete_staged_payload(home, dev, id)
+            assert !ok_prot
+        }
+        assert path_state("$home/$VAULT/$id/payload", .Dir) is .Present
+        // Unprotect and permanently delete.
+        std.sys.Fs.remove("$home/$PROTECT_REL")?
+        provide { DeleteTestTools("$home/$VAULT/") } {
+            let (ok_n, ok_b, bad_n) = delete_ids_direct(home, dev, [id.clone()], Screen {})
+            assert ok_n == 1 && bad_n == 0 && ok_b > 0
+        }
+        assert path_state("$home/$VAULT/$id/payload", .Dir) is .Missing
+        assert path_state("$home/$VAULT/$id/deleted", .Dir) is .Present
+        let root_fd = open_root(home, "", dev)?
+        defer std.os.DirFd.close_quiet(move root_fd)
+        let user = account_for(root_fd, dev)?
+        assert history(root_fd, user)?.contains("Deleted")
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 1
+    }
+}

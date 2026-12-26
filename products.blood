@@ -392,6 +392,7 @@ priv fn check_product(home: str, dev: u64, ui: Screen, key: str, path: str, stag
     if svc_key(key) { return check_service(home, key, path, staging) }
     if sys_key(key) { return check_sys(home, key, path, staging) }
     if orphan_key(key) { return check_orphan(home, dev, ui, key, path, staging) }
+    if orphan_data_key(key) { return check_orphan_data(home, dev, key, path, staging, open_files()) }
     if project_key(key) { return check_project(home, dev, key, path, staging, open_files()) }
     if item_key(key) { return check_item(key, path, staging, open_files()) }
     if web_key(key) { return check_web(home, key, path, staging, open_files()) }

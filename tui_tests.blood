@@ -220,10 +220,44 @@ test "tui_multi_step_ex supports inspect in normal and blocked views and tui_uni
     assert tui_uninstall_step(mut scroll, key_ev('u', 0), false, false, 0).is_empty()
     assert tui_uninstall_step(mut scroll, key_ev('u', 0), true, true, 3) == "undo"
     assert tui_uninstall_step(mut scroll, key_ev('t', 0), true, true, 3) == "trash"
+    assert tui_uninstall_step(mut scroll, key_ev('x', 0), false, true, 3).is_empty()
+    assert tui_uninstall_step(mut scroll, key_ev('x', 0), true, true, 3) == "delete"
     assert tui_uninstall_step(mut scroll, key_ev('j', 0), true, true, 2).is_empty() && scroll == 1
     assert tui_uninstall_step(mut scroll, key_ev('j', 0), true, true, 2).is_empty() && scroll == 1
     assert tui_uninstall_step(mut scroll, key_ev('k', 0), true, true, 2).is_empty() && scroll == 0
     assert tui_uninstall_step(mut scroll, key_ev(terminal.KEY_ENTER, 0), true, true, 2) == "done"
     assert tui_uninstall_step(mut scroll, key_ev(terminal.KEY_ESCAPE, 0), true, true, 2) == "done"
     assert tui_uninstall_step(mut scroll, key_ev('c', terminal.MOD_CTRL), true, true, 2) == "done"
+}
+
+test "tui_confirm_mode_step, tui_confirm_delete_step, quick o/x and tertiary x work safely" {
+    assert tui_confirm_mode_step(key_ev(terminal.KEY_ENTER, 0)) == "stage"
+    assert tui_confirm_mode_step(key_ev('t', 0)) == "trash"
+    assert tui_confirm_mode_step(key_ev('T', 0)) == "trash"
+    assert tui_confirm_mode_step(key_ev('x', 0)) == "delete"
+    assert tui_confirm_mode_step(key_ev('X', 0)) == "delete"
+    assert tui_confirm_mode_step(key_ev(terminal.KEY_ESCAPE, 0)) == "cancel"
+    assert tui_confirm_mode_step(key_ev('q', 0)) == "cancel"
+    assert tui_confirm_mode_step(key_ev('c', terminal.MOD_CTRL)) == "cancel"
+
+    // Enter must NEVER confirm permanent deletion.
+    assert tui_confirm_delete_step(key_ev(terminal.KEY_ENTER, 0)) == 0
+    assert tui_confirm_delete_step(key_ev('y', 0)) == 1
+    assert tui_confirm_delete_step(key_ev('Y', 0)) == 1
+    assert tui_confirm_delete_step(key_ev('n', 0)) == -1
+    assert tui_confirm_delete_step(key_ev(terminal.KEY_ESCAPE, 0)) == -1
+    assert tui_confirm_delete_step(key_ev('q', 0)) == -1
+
+    let scroll: u64 = 0
+    let show_kept = false
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('o', 0), false, false, 0) == "leftovers"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('x', 0), false, false, 0).is_empty()
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('x', 0), true, false, 2) == "delete"
+
+    let items: Vec<TuiItem> = [TuiItem { key: "id1", name: "Item", bytes: 100, group: "Active" }]
+    let s = MultiState {}
+    tui_multi_step_ex(mut s, key_ev('x', 0), items, ["Active", "History"], true, true, false, "History", false)
+    assert !s.tertiary && !s.done
+    tui_multi_step_ex(mut s, key_ev('x', 0), items, ["Active", "History"], true, true, false, "History", true)
+    assert s.tertiary && s.done && tui_multi_result(items, s) == ["id1"]
 }

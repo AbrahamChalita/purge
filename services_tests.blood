@@ -9,6 +9,7 @@ priv layer FakeSvcTools(loaded: bool, unload_ok: bool): Tools {
     fn identity(_path: str) -> Option<AppIdentity> { .None }
     fn admin_ready(_fresh: bool) -> str { "Not in tests." }
     fn admin_move(_from: str, _to: str) -> bool { false }
+    fn delete_staged(_target: str) -> bool { false }
     fn unload_service(_key: str, _path: str) -> Option<bool> {
         if !unload_ok { return .None }
         if loaded {

@@ -58,8 +58,10 @@ priv fn record_line(base: std.os.DirFd, id: str, user: Account) -> str needs { s
     let staged = node_at(op, payload(item.key))? is .Some(_)
     let restored = node_at(op, "restored")? is .Some(_)
     let sent = node_at(op, "trashed")? is .Some(_)
+    let deleted = node_at(op, "deleted")? is .Some(_)
     let state = if restored && !staged { "Restored" }
-        else if staged && !restored && !sent && node_at(op, "staged")? is .Some(_) { "Staged" }
+        else if deleted && !staged { "Deleted" }
+        else if staged && !restored && !sent && !deleted && node_at(op, "staged")? is .Some(_) { "Staged" }
         else if !staged && sent { "Sent to Trash" }
         // The record is written first, so a cancelled password leaves one behind.
         else if !staged && node_at(op, "staged")? is .None && node_at(op, "sending")? is .None { "Nothing moved" }
@@ -119,6 +121,7 @@ priv service Tools {
     // undo and Trash only finish what an earlier opt-in began.
     fn admin_ready(fresh: bool) -> str
     fn admin_move(from: str, to: str) -> bool
+    fn delete_staged(target: str) -> bool
     // Some(true) if loaded and unloaded, Some(false) if already unloaded, None on failure.
     fn unload_service(key: str, path: str) -> Option<bool>
     fn reload_service(key: str, path: str) -> bool
@@ -142,6 +145,20 @@ priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs 
     }
     fn admin_ready(fresh: bool) -> str { admin_block(admin || !fresh) }
     fn admin_move(from: str, to: str) -> bool { run_admin(.Move { from: from.clone(), to: to.clone() }) }
+    fn delete_staged(target: str) -> bool {
+        let prefix = "$home/$VAULT/"
+        if !canonical_path(target) || !target.starts_with(prefix) { return false }
+        if !(target.ends_with("/payload") || target.ends_with("/payload.app")) { return false }
+        let rest = target[prefix.len()..target.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() != 2 || operation_cache(parts[0]) is .None { return false }
+        let _ = capture("/bin/chmod", ["-R", "u+w", "--", target.clone()])
+        let cmd = std.sys.command("/bin/rm")
+        for arg in ["-rf", "--", target.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 30_000_000_000
+        let res = try { std.sys.run_bytes(cmd, 4096)? } catch { std.sys.IoError { .. } => return false }
+        !res.timed_out && res.status is .Code(0)
+    }
     fn unload_service(key: str, path: str) -> Option<bool> { live_unload_service(key, path, admin) }
     fn reload_service(key: str, path: str) -> bool { live_reload_service(key, path) }
 }
@@ -386,6 +403,7 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
         else if desk_key(cache.key) { desk_note(cache.key) }
         else if web_key(cache.key) { "Moves one cache folder. Sign-ins, history and site data stay in place." }
         else if dev_index(cache.key) is .Some(i) { DEV_CACHES[i].note.clone() }
+        else if orphan_data_key(cache.key) { "Moves leftover data of an uninstalled app. Restore anytime with Undo." }
         else if orphan_key(cache.key) { "Last change: ${if age / DAY_NS == 1 { "1 day" } else { "${age / DAY_NS} days" }} ago. Moves only this folder. Profiles, settings and other data stay in place." }
         else if cache.parent == "Library/Logs" || cache.key == "npm.logs" { "Moves the entire log folder. Keep any logs needed for troubleshooting." }
         else { "Moves the entire cache. Builds may take longer or need downloads." }
@@ -438,6 +456,7 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     let op = child_dir(base, id, user, true)?
     defer std.os.DirFd.close_quiet(move op)
     if node_at(op, "restored")? is .Some(_) { fail Refusal.Blocked("Already restored.") }
+    if node_at(op, "deleted")? is .Some(_) { fail Refusal.Blocked("Already permanently deleted.") }
     // Restore eligible app cache/logs before restoring the catalog bundle itself.
     if undo && bundle_key(cache.key) && !slim_key(cache.key) {
         if product_key(cache.key) is .Some(p) {
@@ -627,6 +646,80 @@ priv fn execute_batch(path: str, dev: u64, cmd: str, ready: Vec<BatchReview>) ->
     0
 }
 
+priv fn delete_staged_payload(path: str, dev: u64, id: str) -> (bool, u64, str)
+    needs { std.os.Libc, MoveSys, Tools } {
+    try {
+        let .Some(item) = operation_cache(id) else { return (false, 0, "Invalid operation ID.") }
+        let home = open_root(path, "", dev)?
+        defer std.os.DirFd.close_quiet(move home)
+        let user = account_for(home, dev)?
+        let base = child_dir(home, VAULT, user, true)?
+        defer std.os.DirFd.close_quiet(move base)
+        let op = child_dir(base, id, user, true)?
+        defer std.os.DirFd.close_quiet(move op)
+        if node_at(op, "restored")? is .Some(_) { return (false, 0, "Already restored.") }
+        if node_at(op, "deleted")? is .Some(_) { return (false, 0, "Already deleted.") }
+        let fields = read_record(op, user)?.split(" ")
+        let bytes = if fields.len() >= 6 { std.text.parse_u64(fields[5]) ?? 0 } else { 0 }
+        let leaf = payload(item.key)
+        let .Some(st) = node_at(op, leaf)? else { return (false, 0, "Payload is not in staging.") }
+        if std.sys.stat_uid(st) != user.uid {
+            return (false, 0, "Owned by administrator · send to Trash instead.")
+        }
+        check_protected(home, path, original(path, item))?
+        let target = "$path/$VAULT/$id/$leaf"
+        if !Tools.delete_staged(target) {
+            return (false, 0, "Could not delete staged payload.")
+        }
+        if node_at(op, leaf)? is .Some(_) {
+            return (false, 0, "Payload still exists after delete.")
+        }
+        make_private(op, "deleted")?
+        (true, bytes, "")
+    } catch {
+        Refusal.Blocked(reason) => (false, 0, reason),
+        std.os.Errno { code } => (false, 0, fs_reason(code)),
+    }
+}
+
+priv fn delete_ids_direct(path: str, dev: u64, ids: Vec<str>, ui: Screen) -> (u64, u64, u64)
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Stdio } {
+    let deleted: u64 = 0
+    let bytes: u64 = 0
+    let failed: u64 = 0
+    for id in ids {
+        show_status(ui, "Deleting ${batch_label(id, "trash")}…")
+        let (ok, b, _) = delete_staged_payload(path, dev, id)
+        if ok { deleted += 1; bytes = bytes.saturating_add(b) } else { failed += 1 }
+    }
+    clear_status(ui)
+    (deleted, bytes, failed)
+}
+
+priv fn trash_ids_direct(path: str, dev: u64, ids: Vec<str>, ui: Screen) -> (u64, u64, u64)
+    needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } {
+    let trashed: u64 = 0
+    let bytes: u64 = 0
+    let failed: u64 = 0
+    for id in ids {
+        show_status(ui, "Moving ${batch_label(id, "trash")} to Trash…")
+        let probe = Gate { apply: false, quiet: true }
+        if recover_item(path, dev, "trash", id, true, mut probe) != 0 || probe.digest.is_empty() {
+            failed += 1
+            continue
+        }
+        let run = Gate { apply: true, quiet: true, approved: probe.digest.clone() }
+        if recover_item(path, dev, "trash", id, true, mut run) == 0 {
+            trashed += 1
+            bytes = bytes.saturating_add(probe.bytes)
+        } else {
+            failed += 1
+        }
+    }
+    clear_status(ui)
+    (trashed, bytes, failed)
+}
+
 priv fn undo_ids_direct(path: str, dev: u64, ids: Vec<str>, ui: Screen) -> (u64, u64, u64)
     needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio } {
     let restored: u64 = 0
@@ -653,7 +746,8 @@ priv fn undo_ids_direct(path: str, dev: u64, ids: Vec<str>, ui: Screen) -> (u64,
     (restored, bytes, failed)
 }
 
-// Returns 0 on success, 1 on failure or nothing movable, 2 if cancelled.
+// Returns 0 on success (stage/undo/trash), 1 on failure or nothing movable,
+// 2 if cancelled, 3 if clean->Trash succeeded, 4 if clean->Delete succeeded.
 priv fn recover_batch_tui_result(path: str, dev: u64, cmd: str, keys: Vec<str>, ui: Screen) -> u8
     needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio, terminal.HostSys, std.os.ExitCleanup }
     fails { std.sys.IoError } {
@@ -683,10 +777,37 @@ priv fn recover_batch_tui_result(path: str, dev: u64, cmd: str, keys: Vec<str>, 
         return 1
     }
     let count = "${ready.len()} item${if ready.len() == 1 { "" } else { "s" }}"
-    let note = if cmd == "clean" { "Moves to ~/.purge-mac (staging frees no space). Restore anytime with Undo." }
-        else if cmd == "trash" { "Emptying Trash, including automatic emptying, ends recovery." }
-        else { "Restores exact original contents without replacing anything." }
     let action = "$verb $count (${size(total)})"
+    if cmd == "clean" {
+        let note = "Choose: stage (undoable), send to Trash, or delete permanently."
+        let mode = tui_confirm_mode("Review $count (${size(total)})", lines, note, "$count (${size(total)})", ui.color)
+        if mode == "cancel" {
+            std.sys.Stdio.write_out("\n  Cancelled. Nothing moved.\n\n")?
+            return 2
+        }
+        if mode == "delete" && !tui_confirm_delete("$count (${size(total)})", ui.color) {
+            std.sys.Stdio.write_out("\n  Cancelled. Nothing moved.\n\n")?
+            return 2
+        }
+        if mode == "stage" { return execute_batch(path, dev, cmd, ready)? }
+        let staged_ids: Vec<str> = []
+        for item in ready {
+            let gate = Gate { apply: true, quiet: true, approved: item.digest.clone() }
+            if recover_item(path, dev, "clean", item.key, true, mut gate) != 0 || gate.staged_id.is_empty() {
+                std.sys.Stdio.eprintln("  Stopped at ${item.label}: ${gate.reason}")
+                return 1
+            }
+            staged_ids.push(gate.staged_id.clone())
+        }
+        if mode == "trash" {
+            let (_, _, bad) = trash_ids_direct(path, dev, staged_ids, ui)
+            return if bad == 0 { 3 } else { 1 }
+        }
+        let (_, _, bad) = delete_ids_direct(path, dev, staged_ids, ui)
+        return if bad == 0 { 4 } else { 1 }
+    }
+    let note = if cmd == "trash" { "Emptying Trash, including automatic emptying, ends recovery." }
+        else { "Restores exact original contents without replacing anything." }
     if !tui_confirm("Review $action", lines, note, action, ui.color) {
         std.sys.Stdio.write_out("\n  Cancelled. Nothing moved.\n\n")?
         return 2
@@ -698,7 +819,7 @@ priv fn recover_batch_tui(path: str, dev: u64, cmd: str, keys: Vec<str>, ui: Scr
     needs { std.os.Libc, MoveSys, Tools, std.sys.Clock, std.sys.Stdio, terminal.HostSys, std.os.ExitCleanup }
     fails { std.sys.IoError } {
     let rc = recover_batch_tui_result(path, dev, cmd, keys, ui)?
-    if rc == 2 { 0 } else { rc }
+    if rc == 2 || rc == 3 || rc == 4 { 0 } else { rc }
 }
 
 // Review everything, ask once, then move only what was reviewed.

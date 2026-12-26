@@ -5,7 +5,7 @@ namespace purge
 priv const ITEM_PATH_MAX: u64 = 156
 
 priv fn item_key(key: str) -> bool { key.starts_with("item.") }
-priv fn file_item(key: str) -> bool { key.starts_with("item.f.") || svc_key(key) }
+priv fn file_item(key: str) -> bool { key.starts_with("item.f.") || svc_key(key) || key.starts_with(ORPHAN_FILE) }
 
 // Empty when the path may be moved. Decoding a key repeats these rules.
 priv fn item_block(rel: str) -> str {

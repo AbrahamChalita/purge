@@ -255,3 +255,48 @@ test "leftover authorization binds the key to its path and always permits restor
         assert check_orphan(home, dev, Screen {}, "orphan.cache.com.apple.Safari", "$home/Library/Caches/com.apple.Safari", true).contains("Unsupported")
     }
 }
+
+test "orphan_data keys, entry rules and plain-name App Support evidence work safely" {
+    let .Some(hermes) = orphan_data_item("Application Support/Hermes", true) else { assert false; return }
+    assert orphan_data_key(hermes.key) && !file_item(hermes.key)
+    assert orphan_data_cache(hermes.key) is .Some(_) && cache_for(hermes.key) is .Some(_)
+    assert original("/Users/me", hermes) == "/Users/me/Library/Application Support/Hermes"
+
+    let .Some(pref) = orphan_data_item("Preferences/com.example.gone.plist", false) else { assert false; return }
+    assert orphan_data_key(pref.key) && file_item(pref.key) && orphan_data_cache(pref.key) is .Some(_)
+
+    for bad in ["Application Support/com.apple.Safari", "Application Support/1Password", "Application Support/Mail", "Application Support/../x", "Caches/.hidden"] {
+        assert orphan_data_item(bad, true) is .None
+    }
+    assert orphan_data_item("Preferences/not-a-plist", false) is .None
+
+    assert orphan_data_entry("Cookies", false)
+    assert orphan_data_entry("Local Storage", true)
+    assert orphan_data_entry("Devin Computer Use.app", true)
+    for bad in [".git", ".ssh", ".gnupg", ".env"] { assert !orphan_data_entry(bad, true) }
+    for bad in ["id_rsa", "secret.kdbx", "cert.pem", "private.key"] { assert !orphan_data_entry(bad, false) }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-app-support")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        // Two Electron markers -> positive app-profile evidence.
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Hermes")?
+        std.sys.write_text("$home/Library/Application Support/Hermes/Local State", "{}")?
+        std.sys.write_text("$home/Library/Application Support/Hermes/Preferences", "{}")?
+        assert app_support_profile_evidence(home, dev, "Hermes")
+        // Embedded .app -> positive evidence.
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Devin Computer Use/Devin Computer Use.app")?
+        assert app_support_profile_evidence(home, dev, "Devin Computer Use")
+        // Empty / arbitrary folder -> negative.
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/Notes")?
+        std.sys.write_text("$home/Library/Application Support/Notes/readme.txt", "keep")?
+        assert !app_support_profile_evidence(home, dev, "Notes")
+        // Installed owner check catches plain name.
+        let owners = Owners {}
+        let _ = owners.names.insert("installed")
+        assert plain_owner_match("Installed", owners)
+        assert !plain_owner_match("Hermes", owners)
+    }
+}
