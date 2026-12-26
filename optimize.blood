@@ -27,8 +27,8 @@ priv fn upkeep_key(name: str) -> bool {
 
 priv fn upkeep_tier(key: str) -> str {
     match key {
-        "thumbnails" | "openwith" | "prefs" | "simulators" | "docker" => "auto",
-        "dns" | "fonts" | "snapshots" => "admin",
+        "thumbnails" | "openwith" | "prefs" | "simulators" | "docker" | "sqlite" => "auto",
+        "dns" | "fonts" => "admin",
         _ => "manual",
     }
 }
@@ -42,13 +42,29 @@ priv struct AutoResult {
 
 // Runs non-disruptive, password-free upkeep tasks automatically and gathers
 // safe admin tasks for an optional single-prompt batch.
-priv fn run_auto_upkeep(tasks: Vec<Upkeep>, has_snapshots: bool) -> (Vec<AutoResult>, Vec<Upkeep>)
-    needs { Tuner, std.sys.Fs } {
+priv fn run_auto_upkeep(tasks: Vec<Upkeep>, home: str = "", vpn_state: u8 = 0) -> (Vec<AutoResult>, Vec<Upkeep>)
+    needs { Tuner, std.sys.Fs, std.sys.Process } {
     let results: Vec<AutoResult> = []
     let pending_admin: Vec<Upkeep> = []
     for task in tasks {
         let tier = upkeep_tier(task.key)
         if tier == "auto" {
+            if task.key == "sqlite" {
+                if home.is_empty() {
+                    results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Home directory unavailable" })
+                    continue
+                }
+                let (compacted, saved) = sqlite_vacuum_safe(home)
+                if compacted == 0 {
+                    results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "No closed databases needed compaction" })
+                } else {
+                    results.push(AutoResult {
+                        key: task.key.clone(), name: task.name.clone(), status: "ok",
+                        detail: "Compacted $compacted database${if compacted == 1 { "" } else { "s" }}, saved ${size(saved)}",
+                    })
+                }
+                continue
+            }
             if task.key == "simulators" && !(path_state("/usr/bin/xcrun", .File) is .Present) {
                 results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Xcode CLI tools not installed" })
                 continue
@@ -81,8 +97,12 @@ priv fn run_auto_upkeep(tasks: Vec<Upkeep>, has_snapshots: bool) -> (Vec<AutoRes
                 detail: if ok { "Applied" } else { "macOS tool reported an error" },
             })
         } else if tier == "admin" {
-            if task.key == "snapshots" && !has_snapshots {
-                results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "No local snapshots to thin" })
+            if task.key == "dns" && vpn_state == 1 {
+                results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Active VPN detected (skipped to avoid disconnect)" })
+                continue
+            }
+            if task.key == "dns" && vpn_state == 2 {
+                results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "VPN state could not be checked" })
                 continue
             }
             results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "pending", detail: "Press a to run with one password prompt" })
@@ -180,7 +200,7 @@ priv fn upkeep(quiet: bool) -> Vec<Upkeep> {
             steps: [], admin: true },
         Upkeep { key: "touchid", name: "Enable Touch ID for sudo", detail: "Uses Apple's update-safe /etc/pam.d/sudo_local template so admin prompts accept your fingerprint.",
             steps: [], admin: true },
-        Upkeep { key: "sqlite", name: "Compact closed app SQLite databases", detail: "Runs backup-verified WAL checkpoint and VACUUM on closed Safari, Messages and Chrome databases.",
+        Upkeep { key: "sqlite", name: "Compact closed app SQLite databases", detail: "Runs backup-verified WAL checkpoint and VACUUM on closed Safari, Messages, Mail and Chromium browser databases.",
             steps: [] },
     ]
 }
@@ -316,6 +336,19 @@ priv fn health(home: str) -> Vec<Check> needs { std.sys.Fs, std.sys.Process, std
         for m in ollama { model_names.push("${m.0} (${m.1})") }
         list.push(Check { name: "Ollama models", grade: .Note, text: "${ollama.len()} installed: ${listed(model_names)}. Remove via `ollama rm` (never raw-delete blobs)." })
     }
+    let mounts = mounted_user_images()
+    if !mounts.is_empty() {
+        let vol_names: Vec<str> = []
+        for m in mounts { vol_names.push(tail_after(m.1, "/")) }
+        list.push(Check { name: "Mounted images", grade: .Note, text: "${mounts.len()} mounted disk image${if mounts.len() == 1 { "" } else { "s" }}: ${listed(vol_names)}. Eject in Finder when done." })
+    }
+    let (spot_cpu, gate_cpu) = diag_background_cpu()
+    if spot_cpu >= 50 || gate_cpu >= 50 {
+        let cpu_parts: Vec<str> = []
+        if spot_cpu >= 50 { cpu_parts.push("Spotlight indexing (${spot_cpu}% CPU)") }
+        if gate_cpu >= 50 { cpu_parts.push("Gatekeeper / syspolicyd (${gate_cpu}% CPU)") }
+        list.push(Check { name: "Background CPU", grade: .Note, text: "Elevated activity: ${listed(cpu_parts)}." })
+    }
     move list
 }
 
@@ -330,8 +363,13 @@ priv fn health_json(list: Vec<Check>, tasks: Vec<Upkeep>) -> str {
     "{\"read_only\":true,\"checks\":[$checks],\"tasks\":[$keys]}\n"
 }
 
-priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool, home_override: str = "") -> u8 needs { Tuner, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool, home_override: str = "", vpn_state: u8 = 0) -> u8 needs { Tuner, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("\n  ${task.name}\n  ${task.detail}\n\n")?
+    if task.key == "dns" && apply && vpn_state != 0 {
+        let why = if vpn_state == 1 { "active VPN detected (flushing DNS can disconnect VPNs)" } else { "VPN state could not be checked" }
+        std.sys.Stdio.write_out("  Skipped: $why.\n\n")?
+        return 0
+    }
     if task.admin {
         if upkeep_admin_job(task.key) is .Some(job) && admin_command(job) is .Some(args) {
             let shown = args[0].split("/")
@@ -420,9 +458,14 @@ priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool, home_override: str = 
     0
 }
 
-priv fn run_upkeep_tui(task: Upkeep, quiet: bool, ui: Screen, home_override: str = "") -> u8
+priv fn run_upkeep_tui(task: Upkeep, quiet: bool, ui: Screen, home_override: str = "", vpn_state: u8 = 0) -> u8
     needs { Tuner, std.sys.Stdio, std.sys.Fs, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
     fails { std.sys.IoError } {
+    if task.key == "dns" && vpn_state != 0 {
+        let why = if vpn_state == 1 { "active VPN detected (flushing DNS can disconnect VPNs)" } else { "VPN state could not be checked" }
+        std.sys.Stdio.write_out("\n  Skipped: $why.\n\n")?
+        return 0
+    }
     let rows: Vec<(str, str)> = [
         ("plain", task.name.clone()),
         ("muted", task.detail.clone()),
@@ -506,8 +549,9 @@ priv fn optimize(home: str, ui: Screen, name: str, apply: bool, json: bool) -> u
     let quiet = Tuner.quiet_finder()
     let tasks = upkeep(quiet)
     if !name.is_empty() {
-        for task in tasks { if task.key == name { return run_upkeep(task, quiet, apply, home)? } }
-        std.sys.Stdio.eprintln("Unknown task. Choose thumbnails, openwith, dsstore, dns, fonts, dock, finder, menubar, audio, bluetooth, prefs, spotlight, simulators, docker or snapshots.")
+        let vpn = if name == "dns" && apply { vpn_active_state() } else { 0u8 }
+        for task in tasks { if task.key == name { return run_upkeep(task, quiet, apply, home, vpn)? } }
+        std.sys.Stdio.eprintln("Unknown task. Choose thumbnails, openwith, dsstore, dns, fonts, dock, finder, menubar, audio, bluetooth, prefs, spotlight, simulators, docker, snapshots, touchid or sqlite.")
         return 2
     }
     show_status(if json { Screen {} } else { ui }, "Checking this Mac…")
@@ -531,7 +575,7 @@ priv fn optimize(home: str, ui: Screen, name: str, apply: bool, json: bool) -> u
         }
         let choice = tui_select_one("Optimize", sub, items, false, ui.color)
         if choice.is_empty() { return 0 }
-        for task in tasks { if task.key == choice { return run_upkeep_tui(task, quiet, ui, home)? } }
+        for task in tasks { if task.key == choice { let vpn = if choice == "dns" { vpn_active_state() } else { 0u8 }; return run_upkeep_tui(task, quiet, ui, home, vpn)? } }
         return 0
     }
     std.sys.Stdio.write_out(heading(ui, "Optimize"))?
@@ -548,6 +592,6 @@ priv fn optimize(home: str, ui: Screen, name: str, apply: bool, json: bool) -> u
     std.sys.Stdio.write_out("\n")?
     if !console() { std.sys.Stdio.write_out("  Preview one with purge-mac optimize TASK. Nothing changed.\n\n")?; return 0 }
     let choice = pick(options)?
-    for task in tasks { if task.key == choice { return run_upkeep(task, quiet, true, home)? } }
+    for task in tasks { if task.key == choice { let vpn = if choice == "dns" { vpn_active_state() } else { 0u8 }; return run_upkeep(task, quiet, true, home, vpn)? } }
     0
 }

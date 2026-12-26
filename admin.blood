@@ -119,7 +119,24 @@ priv fn admin_route(from: str, to: str) -> bool {
         (fc && ts == 3) || (fs == 3 && tc) || (fs == 3 && ts == 3 && from != to)
 }
 
+priv fn mdns_service_label(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed == "com.apple.mDNSResponder" || trimmed == "com.apple.mDNSResponder.reloaded" {
+        return .Some(trimmed.clone())
+    }
+    .None
+}
+
+priv fn mdns_plist_valid() -> bool needs { std.sys.Process } {
+    let .Some(out) = capture("/usr/bin/plutil", [
+        "-extract", "Label", "raw", "-o", "-",
+        "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist",
+    ]) else { return false }
+    mdns_service_label(out) is .Some(_)
+}
+
 priv fn run_admin(job: AdminJob) -> bool needs { std.sys.Process } {
+    let is_flush = job is .FlushNames
     let .Some(args) = admin_command(job) else { return false }
     let cmd = std.sys.command("/usr/bin/sudo")
     for arg in ["-k", "-p", "  Password for %p, read by sudo: ", "--"] { std.sys.arg(mut cmd, arg) }
@@ -129,7 +146,21 @@ priv fn run_admin(job: AdminJob) -> bool needs { std.sys.Process } {
     // No limit of our own: sudo stops waiting for a password after a few minutes.
     cmd.timeout_ns = 0
     let result = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
-    result.status is .Code(0)
+    if result.status is .Code(0) { return true }
+    // macOS 27 may block root signaling mDNSResponder directly; retry as _mdnsresponder.
+    if is_flush && mdns_plist_valid() {
+        let fb = std.sys.command("/usr/bin/sudo")
+        for arg in ["-k", "-p", "  Password for %p, read by sudo: ", "-u", "_mdnsresponder", "--",
+                    "/usr/bin/killall", "-u", "_mdnsresponder", "-HUP", "mDNSResponder"] {
+            std.sys.arg(mut fb, arg)
+        }
+        fb.stdout = .Inherit
+        fb.stderr = .Inherit
+        fb.timeout_ns = 0
+        let r2 = try { std.sys.Process.run_status(fb)? } catch { std.sys.IoError { .. } => return false }
+        return r2.status is .Code(0)
+    }
+    false
 }
 
 // Authenticate once with sudo -v, run each pre-validated job with sudo -n, and
@@ -138,12 +169,15 @@ priv fn run_admin_batch(jobs: Vec<AdminJob>) -> Vec<bool> needs { std.sys.Proces
     let out: Vec<bool> = []
     if jobs.is_empty() { return move out }
     let cmds: Vec<Vec<str>> = []
+    let flush_flags: Vec<bool> = []
     for job in jobs {
+        let is_flush = job is .FlushNames
         let .Some(args) = admin_command(job) else {
             for _ in 0..jobs.len() { out.push(false) }
             return move out
         }
         cmds.push(move args)
+        flush_flags.push(is_flush)
     }
     let auth = std.sys.command("/usr/bin/sudo")
     for arg in ["-v", "-p", "  Password for %p (one-time for Optimize): "] { std.sys.arg(mut auth, arg) }
@@ -156,16 +190,28 @@ priv fn run_admin_batch(jobs: Vec<AdminJob>) -> Vec<bool> needs { std.sys.Proces
         return move out
     }
     defer { let _ = capture("/usr/bin/sudo", ["-k"]) }
-    for args in cmds {
+    for i in 0..cmds.len() {
         let cmd = std.sys.command("/usr/bin/sudo")
         std.sys.arg(mut cmd, "-n")
         std.sys.arg(mut cmd, "--")
-        for arg in args { std.sys.arg(mut cmd, arg) }
+        for arg in cmds[i] { std.sys.arg(mut cmd, arg) }
         cmd.timeout_ns = 60_000_000_000
         let ok = try {
             let r = std.sys.run_bytes(cmd, 65_536)?
             !r.timed_out && r.status is .Code(0)
         } catch { std.sys.IoError { .. } => false }
+        if !ok && flush_flags[i] && mdns_plist_valid() {
+            let fb = std.sys.command("/usr/bin/sudo")
+            for arg in ["-n", "-u", "_mdnsresponder", "--",
+                        "/usr/bin/killall", "-u", "_mdnsresponder", "-HUP", "mDNSResponder"] {
+                std.sys.arg(mut fb, arg)
+            }
+            fb.timeout_ns = 60_000_000_000
+            ok = try {
+                let r2 = std.sys.run_bytes(fb, 65_536)?
+                !r2.timed_out && r2.status is .Code(0)
+            } catch { std.sys.IoError { .. } => false }
+        }
         out.push(ok)
     }
     move out

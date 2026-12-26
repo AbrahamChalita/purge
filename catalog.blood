@@ -14,7 +14,7 @@ priv struct DevCache {
     note: str,
 }
 
-priv const DEV_CACHES: [DevCache; 25] = [
+priv const DEV_CACHES: [DevCache; 31] = [
     DevCache { key: "golangci", parent: "Library/Caches", leaf: "golangci-lint", busy: "golangci-lint*", marker: "", note: "The next lint run starts from scratch." },
     DevCache { key: "homebrew", parent: "Library/Caches", leaf: "Homebrew", busy: "brew ruby", marker: "", note: "Reinstalling a formula or cask downloads it again." },
     DevCache { key: "uv", parent: ".cache", leaf: "uv", busy: "uv uvx python*", marker: "CACHEDIR.TAG", note: "Python packages download again when needed." },
@@ -40,6 +40,12 @@ priv const DEV_CACHES: [DevCache; 25] = [
     DevCache { key: "ruff", parent: "Library/Caches", leaf: "ruff", busy: "ruff*", marker: "", note: "Ruff rebuilds its lint cache automatically." },
     DevCache { key: "swiftpm", parent: "Library/Caches", leaf: "org.swift.swiftpm", busy: "swift* xcode* sourcekit*", marker: "", note: "Swift Package Manager downloads packages again on build." },
     DevCache { key: "pre-commit", parent: ".cache", leaf: "pre-commit", busy: "pre-commit* python*", marker: "", note: "pre-commit reinstalls hook environments on next commit." },
+    DevCache { key: "jetbrains.caches", parent: "Library/Caches", leaf: "JetBrains", busy: "idea* goland* datagrip* pycharm* webstorm* clion* rider* rustrover* phpstorm* rubymine* studio* jetbrains*", marker: "", note: "JetBrains IDEs rebuild indexes and caches on next launch." },
+    DevCache { key: "vscode.cache", parent: "Library/Application Support/Code", leaf: "CachedData", busy: "Code* Electron*", marker: "", note: "VS Code regenerates V8 bytecode caches on next launch." },
+    DevCache { key: "cursor.cache", parent: "Library/Application Support/Cursor", leaf: "CachedData", busy: "Cursor*", marker: "", note: "Cursor regenerates V8 bytecode caches on next launch." },
+    DevCache { key: "typescript", parent: "Library/Caches", leaf: "typescript", busy: "node tsserver* Code* Cursor*", marker: "", note: "TypeScript downloads automatic type definitions again as needed." },
+    DevCache { key: "turbo", parent: "Library/Caches", leaf: "turbo", busy: "turbo*", marker: "", note: "Turborepo rebuilds local task cache artifacts on next run." },
+    DevCache { key: "codex.cache", parent: ".codex", leaf: "cache", busy: "codex*", marker: "", note: "Codex CLI rebuilds cache files automatically. Sessions and auth stay put." },
 ]
 
 priv fn dev_index(key: str) -> Option<u64> {
@@ -82,6 +88,15 @@ priv fn derived_entry(name: str, folder: bool) -> bool {
     if hash.len() != 28 { return false }
     for i in 0..hash.len() { if hash.byte(i) < 'a' || hash.byte(i) > 'z' { return false } }
     true
+}
+
+priv fn jetbrains_dir(name: str) -> bool {
+    for prefix in ["IntelliJIdea", "GoLand", "DataGrip", "PyCharm", "WebStorm", "CLion",
+                   "Rider", "RustRover", "PhpStorm", "RubyMine", "AndroidStudio",
+                   "Fleet", "Toolbox", "Aqua", "Writerside"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
 }
 
 priv fn dev_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
@@ -130,6 +145,20 @@ priv fn dev_entry(key: str, section: str, name: str, depth: u64, folder: bool) -
         "ruff" => if folder { name.split(".").len() >= 2 && all_digits(name.split(".")[0]) } else { name == "CACHEDIR.TAG" || name == ".gitignore" || name == ".DS_Store" },
         "swiftpm" => if folder { name == "repositories" || name == "manifests" || name == "artifacts" || name == "ModuleCache" } else { name == ".DS_Store" },
         "pre-commit" => if folder { name.starts_with("repo") } else { name == "db.db" || name == "README" },
+        "jetbrains.caches" => if folder { jetbrains_dir(name) } else { name == ".DS_Store" },
+        "vscode.cache" | "cursor.cache" => if folder { name.len() == 40 && std.enc.is_lower_hex(name) } else { name == ".DS_Store" },
+        "typescript" => if folder {
+            let parts = name.split(".")
+            parts.len() == 2 && all_digits(parts[0]) && all_digits(parts[1])
+        } else { name == ".DS_Store" },
+        "turbo" => if folder { name == "logs" } else {
+            name == ".DS_Store" || ((name.ends_with(".tar.zst") || name.ends_with(".tar.gz") || name.ends_with("-meta.json")) && std.text.is_ascii(name))
+        },
+        "codex.cache" => if folder {
+            name == "tmp" || name == "http" || name == "models" || name == "packages" || name == "responses" || (name.len() == 2 && std.enc.is_lower_hex(name))
+        } else {
+            name == ".DS_Store" || name.ends_with(".json") || name.ends_with(".cache") || name.ends_with(".bin") || name.ends_with(".tmp")
+        },
         _ => true,
     }
 }

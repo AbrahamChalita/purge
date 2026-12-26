@@ -1517,7 +1517,7 @@ priv fn tui_confirm_delete(summary: str, color: bool) -> bool
     }
 }
 
-// Returns: "" = stay, "done", "undo", "trash", "delete", "custom", or "leftovers".
+// Returns: "" = stay, "done", "undo", "trash", "delete", "custom", "leftovers", or "explore".
 priv fn tui_quick_step(mut scroll: u64, mut show_kept: bool, event: terminal.Event,
                        has_staged: bool, has_kept: bool, row_count: u64) -> str {
     let .Key { code, mods, kind, .. } = event else { return "" }
@@ -1531,6 +1531,7 @@ priv fn tui_quick_step(mut scroll: u64, mut show_kept: bool, event: terminal.Eve
         if has_staged && (event.types('x') || event.types('X')) { return "delete" }
         if event.types('c') || event.types('C') { return "custom" }
         if event.types('o') || event.types('O') { return "leftovers" }
+        if event.types('e') || event.types('E') { return "explore" }
         if (has_kept || show_kept) && (event.types('b') || event.types('B')) {
             show_kept = !show_kept
             scroll = 0
@@ -1553,7 +1554,7 @@ priv fn tui_quick_step(mut scroll: u64, mut show_kept: bool, event: terminal.Eve
 }
 
 priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes: u64,
-                          summary_bar: str, color: bool, leftover_hint: str = "") -> str
+                          summary_bar: str, color: bool, leftover_hint: str = "", disk_hint: str = "") -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
@@ -1609,11 +1610,13 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
             let wrap_w = cols.saturating_sub(2)
             let show_leftover = !leftover_hint.is_empty() && !show_kept && height >= 12
             let leftover_rows: u64 = if show_leftover { 1 } else { 0 }
+            let show_disk = !disk_hint.is_empty() && !show_kept && height >= 13
+            let disk_rows: u64 = if show_disk { 1 } else { 0 }
             let note_lines: Vec<str> = if height >= 11 && !cleaned.is_empty() && !show_kept {
                 tui_wrap_line("Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", wrap_w)
             } else { [] }
             let note_cap = std.num.min(2u64, note_lines.len())
-            let cap = height.saturating_sub(start_y + 2 + note_cap + leftover_rows)
+            let cap = height.saturating_sub(start_y + 2 + note_cap + leftover_rows + disk_rows)
             if scroll + cap > active_len { scroll = active_len.saturating_sub(cap) }
             let shown_n = std.num.min(cap, active_len.saturating_sub(scroll))
             let range_text = tui_scroll_range(scroll, shown_n, active_len)
@@ -1667,6 +1670,9 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
                     }
                 }
             }
+            if show_disk {
+                line(mut screen, height - 2 - note_cap - leftover_rows - 1, "  ! $disk_hint", warn)
+            }
             if show_leftover {
                 line(mut screen, height - 2 - note_cap - 1, "  ● $leftover_hint", accent)
             }
@@ -1681,10 +1687,12 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
                     ("Enter", "done"), ("u", "undo"), ("t", "Trash"),
                     ("x", "delete"), ("o", "leftovers"), ("c", "custom"),
                 ]
+                if !disk_hint.is_empty() { pairs.push(("e", "explore")) }
                 if !kept.is_empty() { pairs.push(("b", "kept(${kept.len()})")) }
                 move pairs
             } else {
                 let pairs: Vec<(str, str)> = [("Enter", "done"), ("o", "leftovers"), ("c", "custom")]
+                if !disk_hint.is_empty() { pairs.push(("e", "explore")) }
                 if !kept.is_empty() { pairs.push(("b", "kept(${kept.len()})")) }
                 move pairs
             }

@@ -134,3 +134,11 @@ test "administrator commands validate fixed upkeep jobs and system cache routes"
     assert admin_command(.Move { from: "/Library/Caches/a/b", to: vault.clone() }) is .None
     assert admin_command(.Move { from: "/Library/Caches/org.example.Cache", to: "/Users/me/$VAULT/$id/payload.app" }) is .None
 }
+
+test "mdns_service_label accepts only Apple mDNSResponder labels" {
+    assert mdns_service_label("com.apple.mDNSResponder\n") == .Some("com.apple.mDNSResponder")
+    assert mdns_service_label("  com.apple.mDNSResponder.reloaded  ") == .Some("com.apple.mDNSResponder.reloaded")
+    assert mdns_service_label("com.apple.other") is .None
+    assert mdns_service_label("org.evil.mDNSResponder") is .None
+    assert mdns_service_label("") is .None
+}

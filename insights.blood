@@ -863,3 +863,181 @@ priv fn fast_remove_tree(target: str) -> bool needs { std.os.Libc, std.tasks.Tas
         true
     } catch { std.os.Errno { .. } => false }
 }
+
+// ---------------------------------------------------------------------------
+// VPN detection, read-only diagnostics & critical-disk hint
+// ---------------------------------------------------------------------------
+
+priv fn parse_vpn_scutil(output: str) -> bool {
+    for raw in output.lines() {
+        if raw.trim().starts_with("* (Connected)") { return true }
+    }
+    false
+}
+
+// Returns 0 = no active VPN, 1 = active VPN, 2 = unknown.
+priv fn parse_vpn_default_route(output: str) -> u8 {
+    for raw in output.lines() {
+        let line = raw.trim()
+        if line.starts_with("interface:") {
+            let iface = line["interface:".len()..line.len()].trim()
+            if iface.is_empty() { continue }
+            if iface.starts_with("utun") && iface.len() > 4 && all_digits(iface[4..iface.len()]) {
+                return 1
+            }
+            return 0
+        }
+    }
+    if output.contains("not in table") { return 0 }
+    2
+}
+
+// Returns 0 = no active VPN, 1 = active VPN, 2 = unknown.
+priv fn vpn_active_state() -> u8 needs { std.sys.Process } {
+    let .Some(scutil) = capture("/usr/sbin/scutil", ["--nc", "list"]) else { return 2 }
+    if parse_vpn_scutil(scutil) { return 1 }
+    let cmd = std.sys.command("/sbin/route")
+    for arg in ["-n", "get", "default"] { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 3_000_000_000
+    let result = try { std.sys.run_bytes(cmd, 32_768)? } catch { std.sys.IoError { .. } => return 2 }
+    if result.timed_out { return 2 }
+    let combined = "${std.text.from_utf8(result.stdout) ?? ""}\n${std.text.from_utf8(result.stderr) ?? ""}"
+    parse_vpn_default_route(combined)
+}
+
+priv fn user_disk_image_ext(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with(".dmg") || lower.ends_with(".iso") || lower.ends_with(".img") ||
+        lower.ends_with(".cdr") || lower.ends_with(".sparseimage") || lower.ends_with(".sparsebundle")
+}
+
+priv fn system_managed_image(image_path: str, mount_path: str) -> bool {
+    image_path.starts_with("/System/") ||
+        image_path.starts_with("/Library/Apple/") ||
+        image_path.starts_with("/private/var/run/com.apple.security.cryptexd/") ||
+        mount_path.starts_with("/Library/Developer/CoreSimulator/Volumes/") ||
+        mount_path.starts_with("/private/var/run/com.apple.security.cryptexd/")
+}
+
+priv fn extract_volume_mount(line: str) -> str {
+    if !line.starts_with("/dev/disk") { return "" }
+    let marker = "/Volumes/"
+    for i in 0..line.len() {
+        if i + marker.len() <= line.len() && line[i..(i + marker.len())] == marker {
+            if i == 0 || line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t' {
+                return line[i..line.len()].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn flush_image_block(image: str, mounts: Vec<str>, mut out: Vec<(str, str)>, mut seen: Set<str>) {
+    if image.is_empty() || !user_disk_image_ext(image) { return }
+    for mp in mounts {
+        if !mp.starts_with("/Volumes/") || system_managed_image(image, mp) { continue }
+        let dedup_key = "$image\n$mp"
+        if seen.insert(dedup_key) {
+            out.push((image.clone(), mp.clone()))
+        }
+    }
+}
+
+priv fn parse_mounted_user_images(hdiutil_out: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    let image = ""
+    let mounts: Vec<str> = []
+    for raw in hdiutil_out.lines() {
+        let line = raw.trim()
+        if line.len() >= 4 && line.starts_with("====") {
+            flush_image_block(image, mounts, mut out, mut seen)
+            image = ""
+            mounts = []
+            continue
+        }
+        if line.starts_with("image-path") {
+            let colon_pos: u64 = 0
+            let found = for i in 0..line.len() {
+                if line.byte(i) == ':' { colon_pos = i; break true }
+            } else { false }
+            if found {
+                image = line[(colon_pos + 1)..line.len()].trim().clone()
+            }
+            continue
+        }
+        let mp = extract_volume_mount(line)
+        if !mp.is_empty() { mounts.push(move mp) }
+    }
+    flush_image_block(image, mounts, mut out, mut seen)
+    move out
+}
+
+priv fn mounted_user_images() -> Vec<(str, str)> needs { std.sys.Process } {
+    let .Some(out) = capture("/usr/bin/hdiutil", ["info"]) else { return [] }
+    parse_mounted_user_images(out)
+}
+
+priv fn parse_cpu_tenths(tok: str) -> u64 {
+    let whole: u64 = 0
+    let tenth: u64 = 0
+    let after_dot = false
+    let saw_tenth = false
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b == '.' {
+            if after_dot { break }
+            after_dot = true
+            continue
+        }
+        if !std.text.is_ascii_digit(b) { break }
+        let d = (b - '0').to_u64()
+        if after_dot {
+            if !saw_tenth { tenth = d; saw_tenth = true }
+        } else {
+            whole = whole.saturating_mul(10).saturating_add(d)
+        }
+    }
+    whole.saturating_mul(10).saturating_add(tenth)
+}
+
+// Parses `ps -Aceo pcpu=,comm=` lines and returns (spotlight_pct, syspolicy_pct).
+priv fn parse_diag_cpu(ps_out: str) -> (u64, u64) {
+    let spot_tenths: u64 = 0
+    let gate_tenths: u64 = 0
+    for raw in ps_out.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let sp: u64 = 0
+        let found_sp = for i in 0..line.len() {
+            let b = line.byte(i)
+            if b == ' ' || b == '\t' { sp = i; break true }
+        } else { false }
+        if !found_sp { continue }
+        let cpu_t = parse_cpu_tenths(line[0..sp])
+        let cmd = std.text.ascii_lower_str(line[sp..line.len()].trim())
+        let base = if cmd.contains("/") { tail_after(cmd, "/") } else { cmd.clone() }
+        if base == "syspolicyd" {
+            gate_tenths = gate_tenths.saturating_add(cpu_t)
+        } else if base == "mds" || base == "mdworker" || base == "mdworker_shared" ||
+                  base == "mds_stores" || base == "mdbulkimport" ||
+                  cmd.contains("mdworker") || cmd.contains("mds_stores") || cmd.contains("mdbulkimport") {
+            spot_tenths = spot_tenths.saturating_add(cpu_t)
+        }
+    }
+    (spot_tenths / 10, gate_tenths / 10)
+}
+
+priv fn diag_background_cpu() -> (u64, u64) needs { std.sys.Process } {
+    let .Some(out) = capture("/bin/ps", ["-Aceo", "pcpu=,comm="]) else { return (0, 0) }
+    parse_diag_cpu(out)
+}
+
+priv fn critical_disk_hint(total: u64, free: u64) -> str {
+    if total == 0 || free > total { return "" }
+    let used_pct = tui_disk_used_pct(total, free)
+    if used_pct >= 90 && free < 30_000_000_000 {
+        return "Disk is still $used_pct% full (${size(free)} free) · press e to Explore biggest folders"
+    }
+    ""
+}

@@ -129,3 +129,28 @@ test "tui_fuzzy_positions, treemap_hit and ollama_name_ok validate accurately" {
     assert !ollama_name_ok("a b")
     assert !ollama_name_ok("foo;rm")
 }
+
+test "VPN detection, disk image diagnostics, background CPU and critical disk hint" {
+    assert parse_vpn_scutil("* (Disconnected) 123 VPN \"Work\"\n") == false
+    assert parse_vpn_scutil("* (Connected)    456 VPN \"Tailscale\"\n") == true
+
+    assert parse_vpn_default_route("   route to: default\n  interface: en0\n") == 0
+    assert parse_vpn_default_route("   route to: default\n  interface: utun4\n") == 1
+    assert parse_vpn_default_route("route: writing to routing socket: not in table\n") == 0
+    assert parse_vpn_default_route("unexpected output") == 2
+
+    let hdi = "framework : 1\n====\nimage-path : /Users/me/Downloads/Foo.dmg\n/dev/disk4s1 Apple_HFS /Volumes/Foo\n====\nimage-path : /System/Library/CoreSimulator/Runtime.dmg\n/dev/disk5s1 Apple_APFS /Library/Developer/CoreSimulator/Volumes/iOS_22\n====\nimage-path : /private/var/run/com.apple.security.cryptexd/x.dmg\n/dev/disk6s1 Apple_APFS /Volumes/Cryptex\n====\nimage-path : /Users/me/Downloads/Bar.iso\nicon-path : /Volumes/Phantom\n/dev/disk7s1 ISO9660 /Volumes/Bar Disk\n"
+    let imgs = parse_mounted_user_images(hdi)
+    assert imgs.len() == 2
+    assert imgs[0] == ("/Users/me/Downloads/Foo.dmg", "/Volumes/Foo")
+    assert imgs[1] == ("/Users/me/Downloads/Bar.iso", "/Volumes/Bar Disk")
+
+    let ps = " 32.4 /System/Library/Frameworks/CoreServices.framework/mds_stores\n 28.6 mdworker_shared\n 55.2 /usr/libexec/syspolicyd\n  1.0 /bin/zsh\n"
+    let (spot, gate) = parse_diag_cpu(ps)
+    assert spot == 61 && gate == 55
+
+    assert critical_disk_hint(0, 0).is_empty()
+    assert critical_disk_hint(500_000_000_000, 100_000_000_000).is_empty()
+    assert critical_disk_hint(500_000_000_000, 20_000_000_000).contains("press e to Explore")
+    assert critical_disk_hint(100_000_000_000, 5_000_000_000).contains("95% full")
+}

@@ -97,6 +97,12 @@ test "developer caches need their exact layout and keep signed-in Playwright pro
     assert dev_entry("uv", "sdists-v9", ".git", 1, false) && dev_entry("xcode.derived", "A", ".git", 4, true) && !dev_entry("playwright", "A", ".git", 1, false)
     assert dev_entry("yarn", "", "v6", 0, true) && !dev_entry("yarn", "", "vendor", 0, true)
     assert dev_entry("golangci", "0a", "0a${std.text.repeat("0", 62)}-d", 1, false) && !dev_entry("golangci", "0b", "0a${std.text.repeat("0", 62)}-d", 1, false)
+    assert dev_entry("jetbrains.caches", "", "GoLand2025.3", 0, true) && !dev_entry("jetbrains.caches", "", "Personal", 0, true)
+    assert dev_entry("vscode.cache", "", std.text.repeat("a", 40), 0, true) && !dev_entry("vscode.cache", "", "short", 0, true)
+    assert dev_entry("cursor.cache", "", std.text.repeat("0", 40), 0, true) && !dev_entry("cursor.cache", "", "Personal", 0, true)
+    assert dev_entry("typescript", "", "5.7", 0, true) && !dev_entry("typescript", "", "node_modules", 0, true)
+    assert dev_entry("turbo", "", "logs", 0, true) && dev_entry("turbo", "", "abc123.tar.zst", 0, false) && !dev_entry("turbo", "", "Personal", 0, true)
+    assert dev_entry("codex.cache", "", "tmp", 0, true) && dev_entry("codex.cache", "", "ab", 0, true) && !dev_entry("codex.cache", "", "sessions", 0, true)
     for cache in DEV_CACHES {
         assert cache_for(cache.key) is .Some(_) && !dev_entry(cache.key, "x", ".git", 2, true)
         let open = cache.key == "homebrew" || cache.key == "uv" || cache.key == "bun.packages" || cache.key == "gradle"

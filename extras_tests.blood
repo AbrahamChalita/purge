@@ -156,7 +156,7 @@ test "health checks name damaged settings and keep them" {
     let _ = std.json.Value.parse(health_json([Check { name: "x", grade: .Note, text: "a \"b\"" }], upkeep(true)))?
 }
 
-test "upkeep_tier classifies all 15 tasks and run_auto_upkeep skips missing snapshots" {
+test "upkeep_tier classifies all 17 tasks and run_auto_upkeep guards DNS on VPN" {
     let tasks = upkeep(false)
     let auto_n: u64 = 0
     let admin_n: u64 = 0
@@ -169,15 +169,27 @@ test "upkeep_tier classifies all 15 tasks and run_auto_upkeep skips missing snap
             _ => assert false,
         }
     }
-    assert auto_n == 5 && admin_n == 3 && manual_n == 9
-    provide { std.sys.SystemFs, FakeTuner(true) } {
-        let (res_no_snap, pending_no_snap) = run_auto_upkeep(tasks, false)
-        assert pending_no_snap.len() == 2
-        assert res_no_snap.any { r => r.key == "snapshots" && r.status == "skipped" }
-        assert res_no_snap.any { r => r.key == "thumbnails" && r.status == "ok" }
+    assert auto_n == 6 && admin_n == 2 && manual_n == 9
+    assert upkeep_tier("snapshots") == "manual"
+    assert upkeep_tier("sqlite") == "auto"
+    provide { std.sys.SystemFs, std.sys.SystemProcess, FakeTuner(true), std.sys.Stdio.Capture } {
+        let (res_clear, pending_clear) = run_auto_upkeep(tasks, "", 0)
+        assert pending_clear.len() == 2
+        assert res_clear.any { r => r.key == "dns" && r.status == "pending" }
+        assert res_clear.any { r => r.key == "fonts" && r.status == "pending" }
+        assert res_clear.any { r => r.key == "sqlite" && r.status == "skipped" }
+        assert res_clear.any { r => r.key == "thumbnails" && r.status == "ok" }
 
-        let (res_snap, pending_snap) = run_auto_upkeep(tasks, true)
-        assert pending_snap.len() == 3
-        assert res_snap.any { r => r.key == "snapshots" && r.status == "pending" }
+        let (res_vpn, pending_vpn) = run_auto_upkeep(tasks, "", 1)
+        assert pending_vpn.len() == 1
+        assert pending_vpn[0].key == "fonts"
+        assert res_vpn.any { r => r.key == "dns" && r.status == "skipped" && r.detail.contains("VPN") }
+
+        let (res_unk, pending_unk) = run_auto_upkeep(tasks, "", 2)
+        assert pending_unk.len() == 1
+        assert res_unk.any { r => r.key == "dns" && r.status == "skipped" }
+
+        // Direct CLI DNS task skips cleanly when VPN is active.
+        assert run_upkeep(upkeep(false)[3], false, true, "", 1)? == 0
     }
 }

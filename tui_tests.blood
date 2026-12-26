@@ -260,6 +260,8 @@ test "tui_confirm_mode_step, tui_confirm_delete_step, quick o/x and tertiary x w
     let scroll: u64 = 0
     let show_kept = false
     assert tui_quick_step(mut scroll, mut show_kept, key_ev('o', 0), false, false, 0) == "leftovers"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('e', 0), false, false, 0) == "explore"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('E', 0), true, false, 2) == "explore"
     assert tui_quick_step(mut scroll, mut show_kept, key_ev('x', 0), false, false, 0).is_empty()
     assert tui_quick_step(mut scroll, mut show_kept, key_ev('x', 0), true, false, 2) == "delete"
 
