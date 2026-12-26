@@ -195,7 +195,7 @@ priv fn slim_eligible_reason(home: str, app_path: str, uid: u32, ps: str) -> str
     if !(path_state("$app_path/Contents/_MASReceipt/receipt", .File) is .Missing) {
         return "App Store app · keep Apple signature intact."
     }
-    if registers_services(app_path) { return "Installs background items · kept in place." }
+    if registers_services(app_path) || has_login_items(app_path) { return "Installs background items · kept in place." }
     if !ps.trim().is_empty() && ps.contains("$app_path/") { return "Running · quit it first." }
     let home_fd = try { std.os.DirFd.open_dir_nofollow(home)? } catch {
         std.os.Errno { .. } => return "Cannot check protection list."

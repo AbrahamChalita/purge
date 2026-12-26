@@ -184,9 +184,15 @@ test "app_layout_ok and admin_owned check bundle structure without subprocesses"
 
         let blocked = "$root/Blocked.app"
         std.sys.Fs.make_dir_all("$blocked/Contents/MacOS")?
-        std.sys.Fs.make_dir_all("$blocked/Contents/LoginItems")?
+        std.sys.Fs.make_dir_all("$blocked/Contents/LaunchAgents")?
         std.sys.write_text("$blocked/Contents/Info.plist", "plist")?
         assert !app_layout_ok(blocked)
+
+        let login_app = "$root/Login.app"
+        std.sys.Fs.make_dir_all("$login_app/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("$login_app/Contents/Library/LoginItems")?
+        std.sys.write_text("$login_app/Contents/Info.plist", "plist")?
+        assert app_layout_ok(login_app) && has_login_items(login_app)
     }
 }
 

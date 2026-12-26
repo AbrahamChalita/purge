@@ -333,7 +333,19 @@ priv fn generic_candidate(home: str, value: str) -> Option<Cache>
     let matches: Vec<str> = []
     for path in paths {
         if system_safari(path) { continue }
-        let .Some(id) = plist("$path/Contents/Info.plist", true) else { return .None }
+        let check_path = match path_state(path, .Dir) {
+            .Present => path.clone(),
+            .Missing => continue,
+            .Skipped(reason) => {
+                if reason != "symbolic link" { return .None }
+                let resolved = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => continue }
+                if resolved.starts_with("/Applications/") || resolved.starts_with("$home/Applications/") { continue }
+                if !(path_state(resolved, .Dir) is .Present) { continue }
+                move resolved
+            },
+            .Error(_) => return .None,
+        }
+        let .Some(id) = plist("$check_path/Contents/Info.plist", true) else { return .None }
         if std.text.eq_ignore_ascii_case(id, value) { matches.push(path.clone()) }
     }
     if matches.len() != 1 { return .None }
@@ -545,7 +557,12 @@ priv fn collect_product_items(home: str, dev: u64, ui: Screen) -> (Vec<TuiItem>,
             sz = if mdls_sizes.lookup(app_path) is .Some(raw_sz) { std.text.parse_u64(raw_sz) ?? 0 } else { 0 }
             if sz == 0 { sz = app_bytes(home, dev, app_path) }
         }
-        let badge = if reason.is_empty() && admin_owned(app_path) { "password" } else { "" }
+        let is_admin = reason.is_empty() && admin_owned(app_path)
+        let is_login = reason.is_empty() && has_login_items(app_path)
+        let badge = if is_admin && is_login { "password · login item" }
+            else if is_admin { "password" }
+            else if is_login { "login item" }
+            else { "" }
         items.push(TuiItem { key, name: p.name.clone(), bytes: sz, detail: p.id.clone(), badge, blocked: reason })
     }
     let declared_ids: Vec<str> = []
@@ -587,7 +604,12 @@ priv fn collect_product_items(home: str, dev: u64, ui: Screen) -> (Vec<TuiItem>,
         }
         let sz = if mdls_sizes.lookup(path) is .Some(raw_sz) { std.text.parse_u64(raw_sz) ?? 0 } else { 0 }
         if sz == 0 { sz = app_bytes(home, dev, path) }
-        let badge = if admin_owned(path) { "password" } else { "" }
+        let is_admin = admin_owned(path)
+        let is_login = has_login_items(path)
+        let badge = if is_admin && is_login { "password · login item" }
+            else if is_admin { "password" }
+            else if is_login { "login item" }
+            else { "" }
         items.push(TuiItem { key: cache.key.clone(), name: cache.leaf.clone(), bytes: sz, detail: declared_ids[i].clone(), badge })
     }
     clear_status(ui)
@@ -663,10 +685,15 @@ priv fn remove_interactive(home: str, dev: u64, ui: Screen) -> u8
         if is_admin { needs_admin = true }
         let team = if product_key(key) is .Some(p) { p.team } else if generic_identity(app_path) is .Some(id) { id.team } else { "" }
         total = total.saturating_add(gate.bytes)
+        let login_item = has_login_items(app_path)
         let svc_tag = if svc_keys.is_empty() { "" } else { " · +${svc_keys.len()} launch job${if svc_keys.len() == 1 { "" } else { "s" }}" }
+        let login_tag = if login_item { " · login item" } else { "" }
         let admin_tag = if is_admin { " · password" } else { "" }
-        lines.push(("ok", "✓ ${pad(size(gate.bytes), 10)}  ${cache.leaf}$svc_tag$admin_tag"))
+        lines.push(("ok", "✓ ${pad(size(gate.bytes), 10)}  ${cache.leaf}$svc_tag$login_tag$admin_tag"))
         lines.push(("muted", "              ${selected.id}${if team.is_empty() { "" } else { " · Team $team" }} · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"))
+        if login_item {
+            lines.push(("muted", "              Bundles a Login Item · check System Settings → Login Items"))
+        }
         ready.push(VerifiedApp {
             key: key.clone(), label: cache.leaf.clone(), bytes: gate.bytes, digest: gate.digest.clone(),
             admin: is_admin, team, id: selected.id.clone(), data_count, svc_keys,
@@ -1298,10 +1325,15 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
         if is_admin { needs_admin = true }
         let team = if product_key(key) is .Some(p) { p.team } else if generic_identity(app_path) is .Some(id) { id.team } else { "" }
         total = total.saturating_add(gate.bytes)
+        let login_item = has_login_items(app_path)
         let svc_tag = if svc_keys.is_empty() { "" } else { " · +${svc_keys.len()} launch job${if svc_keys.len() == 1 { "" } else { "s" }}" }
+        let login_tag = if login_item { " · login item" } else { "" }
         let admin_tag = if is_admin { " · password" } else { "" }
-        lines.push(("ok", "✓ ${pad(size(gate.bytes), 10)}  ${cache.leaf}$svc_tag$admin_tag"))
+        lines.push(("ok", "✓ ${pad(size(gate.bytes), 10)}  ${cache.leaf}$svc_tag$login_tag$admin_tag"))
         lines.push(("muted", "              ${selected.id}${if team.is_empty() { "" } else { " · Team $team" }} · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"))
+        if login_item {
+            lines.push(("muted", "              Bundles a Login Item · check System Settings → Login Items"))
+        }
         ready.push(VerifiedApp {
             key: key.clone(), label: cache.leaf.clone(), bytes: gate.bytes, digest: gate.digest.clone(),
             admin: is_admin, team, id: selected.id.clone(), data_count, svc_keys,

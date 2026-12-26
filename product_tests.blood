@@ -11,7 +11,8 @@ test "product aliases, fixed paths and pinned publisher are independent of user 
         assert cache_for(bad) is .None
     }
     assert !candidate_path("/home", "/home/.purge-mac/123/payload.app", false)
-    assert !cache_entry("local.zed", "Contents", "LoginItems", 2, true)
+    assert !cache_entry("local.zed", "Contents", "LaunchAgents", 2, true)
+    assert cache_entry("local.zed", "Contents", "LoginItems", 2, true)
     assert !cache_entry("local.zed", "Contents", "Uninstaller.app", 2, true)
     assert !cache_entry("app.bruno", "", "Personal", 0, true)
 }
@@ -274,7 +275,7 @@ test "generic publisher helpers require Developer ID and reject malformed metada
     let .Some(key) = generic_key_for(true, "Fixture") else { assert false; return }
     assert cache_entry(key, "Contents", "Helpers", 2, true)
     assert cache_entry(key, "Contents", "Embedded.app", 4, true)
-    assert !cache_entry(key, "Contents", "LoginItems", 2, true)
+    assert cache_entry(key, "Contents", "LoginItems", 2, true)
     assert !cache_entry(key, "Contents", "Net.systemextension", 3, true)
     assert !cache_entry(key, "Contents", "Uninstall Tool", 3, false)
     assert cache_entry(key, "Contents", "XPCServices", 3, true)
@@ -283,10 +284,10 @@ test "generic publisher helpers require Developer ID and reject malformed metada
     assert !cache_entry(key, "Contents", "Driver.kext", 3, true)
     assert cache_entry(key, "Contents", "Resources", 2, true)
     assert cache_entry(key, "Contents", "Info.plist", 2, false)
-    for name in ["Uninstall Helper", "LoginItems", "launchagents", "PrivilegedHelperTools", "net.SystemExtension", "Tool.prefPane"] {
+    for name in ["Uninstall Helper", "launchagents", "LaunchDaemons", "PrivilegedHelperTools", "net.SystemExtension", "Tool.prefPane"] {
         assert generic_name_blocked(name)
     }
-    for name in ["Library", "Resources", "Helper.app", "Sync.xpc", "Share.appex", "PlugIns"] { assert !generic_name_blocked(name) }
+    for name in ["Library", "Resources", "LoginItems", "Helper.app", "Sync.xpc", "Share.appex", "PlugIns"] { assert !generic_name_blocked(name) }
     assert cache_entry(key, "Contents", "Frameworks", 1, true)
     assert cache_entry(key, "Contents", "Test.framework", 2, true)
     assert cache_entry(key, "Contents", "Versions", 3, true)
@@ -372,7 +373,7 @@ test "generic layout rejects anything that registers with macOS before moving" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let home = std.sys.Fs.resolve(tmp.path())?
         let dev = std.sys.Fs.lstat(home)?.dev
-        for (name, rel) in [("LoginFixture", "Contents/Library/LoginItems/Helper.app/Contents/Info.plist"),
+        for (name, rel) in [("DaemonFixture", "Contents/Library/LaunchDaemons/com.example.job.plist"),
                             ("ToolFixture", "Contents/Library/LaunchServices/com.example.tool"),
                             ("DriverFixture", "Contents/Resources/Driver.kext/data"),
                             ("LaunchFixture", "Contents/Resources/LaunchAgents/job.plist"),
@@ -397,6 +398,15 @@ test "generic layout rejects anything that registers with macOS before moving" {
             assert std.sys.Fs.read_text("$bundle/Contents/MacOS/$name")? == "binary"
             assert probe(home, dev, VAULT, .Dir) is .Missing
         }
+        // Embedded LoginItems helper alone moves with the app bundle.
+        let login_bundle = "$home/Applications/LoginFixture.app"
+        std.sys.Fs.make_dir_all("$login_bundle/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("$login_bundle/Contents/Library/LoginItems/Helper.app/Contents")?
+        std.sys.write_text("$login_bundle/Contents/Info.plist", "metadata")?
+        std.sys.write_text("$login_bundle/Contents/MacOS/LoginFixture", "binary")?
+        std.sys.write_text("$login_bundle/Contents/Library/LoginItems/Helper.app/Contents/Info.plist", "helper")?
+        let .Some(login_key) = generic_key_for(false, "LoginFixture") else { assert false; return }
+        assert recover_command(home, dev, "clean", login_key, false) == 0
     }
 }
 
@@ -490,6 +500,13 @@ test "generic resolution limits candidates, canonical casing and ambiguous IDs" 
         assert by_upper_suffix.key == canonical
         let .Some(by_id) = generic_candidate(home, "com.example.purgefixture") else { assert false; return }
         assert by_id.key == canonical
+        // A symlinked alias inside Applications pointing to an existing bundle
+        // must not fail closed or count as a duplicate copy.
+        let alias = "$home/Applications/Purge Alias Fixture.app"
+        std.sys.Fs.symlink(path, alias)?
+        let .Some(by_id_with_alias) = generic_candidate(home, "com.example.purgefixture") else { assert false; return }
+        assert by_id_with_alias.key == canonical
+        std.sys.Fs.remove(alias)?
         // Unsigned candidates resolve to a path but never authorize removal.
         assert resolve_generic_key(home, lower_leaf) is .None
         // A bundle ID with two matching candidates never resolves.

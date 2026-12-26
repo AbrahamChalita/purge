@@ -60,11 +60,14 @@ test "slim rejects App Store apps, failed thinning leaves original untouched, an
         let home = std.sys.Fs.resolve(tmp.path())?
         let dev = std.sys.Fs.lstat(home)?.dev
         std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
-        // App Store app must be refused.
+        // App Store app and apps with bundled LoginItems must be refused.
         let store = "$home/Applications/Store.app"
         std.sys.Fs.make_dir_all("$store/Contents/_MASReceipt")?
         std.sys.write_text("$store/Contents/_MASReceipt/receipt", "receipt")?
         assert slim_eligible_reason(home, store, std.os.current_euid() ?? 0, "").contains("App Store")
+        let login = "$home/Applications/LoginItem.app"
+        std.sys.Fs.make_dir_all("$login/Contents/Library/LoginItems")?
+        assert slim_eligible_reason(home, login, std.os.current_euid() ?? 0, "").contains("background items")
         // Normal universal app.
         let app = "$home/Applications/Fixture.app"
         std.sys.Fs.make_dir_all("$app/Contents/MacOS")?

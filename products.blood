@@ -159,12 +159,12 @@ priv fn seal_holds(rule: str, path: str) -> bool needs { std.sys.Process } {
     !result.timed_out && result.status is .Code(0)
 }
 
-// Helpers, frameworks and extensions are sealed inside the bundle and move with
-// it. Login items, launch jobs, privileged tools and system extensions register
-// with macOS, which could start them from the recovery folder.
+// Helpers, frameworks, extensions and bundled login items move with the app.
+// Launch jobs, privileged tools and system extensions stay blocked because
+// macOS could start them from the recovery folder.
 priv fn generic_name_blocked(name: str) -> bool {
     let lower = std.text.ascii_lower_str(name)
-    if lower.contains("uninstall") || lower == "loginitems" || lower == "launchagents" ||
+    if lower.contains("uninstall") || lower == "launchagents" ||
         lower == "launchdaemons" || lower == "launchservices" || lower == "privilegedhelpertools" ||
         lower == "systemextensions" { return true }
     for suffix in [".kext", ".systemextension", ".dext", ".prefpane"] {
@@ -189,10 +189,14 @@ priv fn generic_identity(path: str) -> Option<AppIdentity> needs { std.sys.Fs, s
 
 // Folders whose contents macOS registers when the app runs.
 priv fn registers_services(path: str) -> bool needs { std.sys.Fs } {
-    for name in ["LoginItems", "LaunchAgents", "LaunchDaemons", "LaunchServices", "SystemExtensions"] {
+    for name in ["LaunchAgents", "LaunchDaemons", "LaunchServices", "SystemExtensions"] {
         if !(path_state("$path/Contents/Library/$name", .Dir) is .Missing) { return true }
     }
     false
+}
+
+priv fn has_login_items(path: str) -> bool needs { std.sys.Fs } {
+    !(path_state("$path/Contents/Library/LoginItems", .Dir) is .Missing)
 }
 
 // Fast in-process layout check matching declared_identity's structure rules.
@@ -409,7 +413,7 @@ priv fn extra_entry(key: str, section: str, name: str, depth: u64, folder: bool)
     if !bundle_key(key) { return false }
     if depth == 0 { return folder && name == "Contents" }
     let lower = std.text.ascii_lower_str(name)
-    if lower.contains("uninstall") || lower == "loginitems" || lower == "launchagents" ||
+    if lower.contains("uninstall") || lower == "launchagents" ||
         lower == "launchdaemons" || lower == "launchservices" || lower == "privilegedhelpertools" ||
         lower == "systemextensions" || lower.ends_with(".kext") || lower.ends_with(".systemextension") {
         return false

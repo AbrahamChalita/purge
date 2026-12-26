@@ -443,7 +443,7 @@ priv fn tui_select_one(title_text: str, subtitle: str, items: Vec<TuiItem>, is_r
     }
 }
 
-priv fn tui_render_tabs(mut screen: terminal.Screen, y: u64, tabs: Vec<str>, active: u64, cols: u64) {
+priv fn tui_render_tabs(mut screen: terminal.Screen, y: u64, tabs: Vec<str>, active: u64, cols: u64) -> u64 {
     let x: u64 = 1
     let dim = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let sel = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_UNDERLINE }
@@ -454,6 +454,7 @@ priv fn tui_render_tabs(mut screen: terminal.Screen, y: u64, tabs: Vec<str>, act
         let _ = terminal.put_str_clipped(mut screen.grid, x, y, cols.saturating_sub(x + 1), label, if i == active { sel } else { dim })
         x += w + 1
     }
+    x
 }
 
 priv fn tui_tab_needs_load(tabs: Vec<str>, tab_idx: u64, unloaded: Set<str>) -> bool {
@@ -517,7 +518,14 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
                 line(mut screen, 1, "/${state.filter}${if state.typing { "▏" } else { "" }}   ${shown.len()} matches", accent)
                 start_y = 3
             } else if !tabs.is_empty() {
-                tui_render_tabs(mut screen, 1, tabs, state.tab, cols)
+                let end_x = tui_render_tabs(mut screen, 1, tabs, state.tab, cols)
+                if !state.show_blocked && blocked_count > 0 {
+                    let hint = "  ($blocked_count kept · b)"
+                    let hw = hint.char_count()
+                    if end_x + hw + 1 < cols {
+                        let _ = terminal.put_str_clipped(mut screen.grid, end_x, 1, cols.saturating_sub(end_x + 1), hint, muted)
+                    }
+                }
                 start_y = 3
             } else {
                 let sort_tag = if state.sort_by_size { "sorted by size" } else { "sorted by name" }
