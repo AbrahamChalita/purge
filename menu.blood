@@ -647,17 +647,23 @@ priv fn remove_interactive(home: str, dev: u64, ui: Screen) -> u8
         let .Some(cache) = cache_for(key) else { continue }
         let app_path = original(home, cache)
         show_status(ui, "Verifying ${cache.leaf}…")
+        let id_source = ""
+        let id_team = ""
         let selected: Option<Browser> = if product_key(key) is .Some(p) {
             if !signed_product(app_path, p) {
                 lines.push(("warn", "· Kept        ${cache.leaf} — publisher signature unverified"))
                 continue
             }
+            id_source = "Developer ID"
+            id_team = p.team.clone()
             target_for(p.id)
         } else {
             let .Some(identity) = generic_identity(app_path) else {
                 lines.push(("warn", "· Kept        ${cache.leaf} — signature or layout unverified"))
                 continue
             }
+            id_source = identity.source.clone()
+            id_team = identity.team.clone()
             let stem = cache.leaf[0..(cache.leaf.len() - 4)].clone()
             generic_target(identity.id, stem)
         }
@@ -683,20 +689,30 @@ priv fn remove_interactive(home: str, dev: u64, ui: Screen) -> u8
         for f in first.findings { if f.kind == "Personal" || f.kind == "Settings" || f.kind == "Review" { data_count += 1 } }
         let is_admin = admin_owned(app_path) || svc_keys.any { k => svc_admin(k) }
         if is_admin { needs_admin = true }
-        let team = if product_key(key) is .Some(p) { p.team } else if generic_identity(app_path) is .Some(id) { id.team } else { "" }
         total = total.saturating_add(gate.bytes)
         let login_item = has_login_items(app_path)
+        let bundled_uninst = has_bundled_uninstaller(app_path)
         let svc_tag = if svc_keys.is_empty() { "" } else { " · +${svc_keys.len()} launch job${if svc_keys.len() == 1 { "" } else { "s" }}" }
         let login_tag = if login_item { " · login item" } else { "" }
         let admin_tag = if is_admin { " · password" } else { "" }
         lines.push(("ok", "✓ ${pad(size(gate.bytes), 10)}  ${cache.leaf}$svc_tag$login_tag$admin_tag"))
-        lines.push(("muted", "              ${selected.id}${if team.is_empty() { "" } else { " · Team $team" }} · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"))
+        let sig_line = if id_source == "Unsigned" {
+            "${selected.id} · Unsigned (no Apple signature) · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
+        } else if !id_team.is_empty() {
+            "${selected.id} · $id_source · Team $id_team · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
+        } else {
+            "${selected.id} · $id_source · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
+        }
+        lines.push((if id_source == "Unsigned" { "warn" } else { "muted" }, "              $sig_line"))
         if login_item {
             lines.push(("muted", "              Bundles a Login Item · check System Settings → Login Items"))
         }
+        if bundled_uninst {
+            lines.push(("muted", "              Includes a bundled uninstaller helper"))
+        }
         ready.push(VerifiedApp {
             key: key.clone(), label: cache.leaf.clone(), bytes: gate.bytes, digest: gate.digest.clone(),
-            admin: is_admin, team, id: selected.id.clone(), data_count, svc_keys,
+            admin: is_admin, team: id_team, id: selected.id.clone(), data_count, svc_keys,
         })
     }
     clear_status(ui)
@@ -1287,17 +1303,23 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
         let .Some(cache) = cache_for(key) else { continue }
         let app_path = original(home, cache)
         show_status(ui, "Verifying ${cache.leaf}…")
+        let id_source = ""
+        let id_team = ""
         let selected: Option<Browser> = if product_key(key) is .Some(p) {
             if !signed_product(app_path, p) {
                 lines.push(("warn", "· Kept        ${cache.leaf} — publisher signature unverified"))
                 continue
             }
+            id_source = "Developer ID"
+            id_team = p.team.clone()
             target_for(p.id)
         } else {
             let .Some(identity) = generic_identity(app_path) else {
                 lines.push(("warn", "· Kept        ${cache.leaf} — signature or layout unverified"))
                 continue
             }
+            id_source = identity.source.clone()
+            id_team = identity.team.clone()
             let stem = cache.leaf[0..(cache.leaf.len() - 4)].clone()
             generic_target(identity.id, stem)
         }
@@ -1323,20 +1345,30 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
         for f in first.findings { if f.kind == "Personal" || f.kind == "Settings" || f.kind == "Review" { data_count += 1 } }
         let is_admin = admin_owned(app_path) || svc_keys.any { k => svc_admin(k) }
         if is_admin { needs_admin = true }
-        let team = if product_key(key) is .Some(p) { p.team } else if generic_identity(app_path) is .Some(id) { id.team } else { "" }
         total = total.saturating_add(gate.bytes)
         let login_item = has_login_items(app_path)
+        let bundled_uninst = has_bundled_uninstaller(app_path)
         let svc_tag = if svc_keys.is_empty() { "" } else { " · +${svc_keys.len()} launch job${if svc_keys.len() == 1 { "" } else { "s" }}" }
         let login_tag = if login_item { " · login item" } else { "" }
         let admin_tag = if is_admin { " · password" } else { "" }
         lines.push(("ok", "✓ ${pad(size(gate.bytes), 10)}  ${cache.leaf}$svc_tag$login_tag$admin_tag"))
-        lines.push(("muted", "              ${selected.id}${if team.is_empty() { "" } else { " · Team $team" }} · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"))
+        let sig_line = if id_source == "Unsigned" {
+            "${selected.id} · Unsigned (no Apple signature) · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
+        } else if !id_team.is_empty() {
+            "${selected.id} · $id_source · Team $id_team · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
+        } else {
+            "${selected.id} · $id_source · keeps $data_count data path${if data_count == 1 { "" } else { "s" }}"
+        }
+        lines.push((if id_source == "Unsigned" { "warn" } else { "muted" }, "              $sig_line"))
         if login_item {
             lines.push(("muted", "              Bundles a Login Item · check System Settings → Login Items"))
         }
+        if bundled_uninst {
+            lines.push(("muted", "              Includes a bundled uninstaller helper"))
+        }
         ready.push(VerifiedApp {
             key: key.clone(), label: cache.leaf.clone(), bytes: gate.bytes, digest: gate.digest.clone(),
-            admin: is_admin, team, id: selected.id.clone(), data_count, svc_keys,
+            admin: is_admin, team: id_team, id: selected.id.clone(), data_count, svc_keys,
         })
     }
     clear_status(ui)

@@ -393,7 +393,8 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     if bundle_key(cache.key) && product_key(cache.key) is .Some(p) {
         say(gate, "  Verified ${p.id} · Developer ID team ${p.team}\n")?
     } else if generic_key(cache.key) && Tools.identity(original(path, cache)) is .Some(identity) {
-        say(gate, "  Verified ${identity.id} · ${identity.source} team ${identity.team}\n")?
+        let sig = if identity.team.is_empty() { identity.source.clone() } else { "${identity.source} team ${identity.team}" }
+        say(gate, "  Verified ${identity.id} · $sig\n")?
     }
     if holder(source.borrow().fstat()?, user, cache.key).uid != user.uid {
         say(gate, "  Owned by the administrator. $ADMIN_NOTE\n${if gate.apply { "" } else { "  Needs --admin as well as --apply.\n" }}")?

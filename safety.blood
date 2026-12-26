@@ -85,13 +85,15 @@ priv fn holder(st: std.sys.CStat, user: Account, key: str) -> Account {
 }
 
 priv fn check_node(st: std.sys.CStat, user: Account, kind: std.sys.FileKind) fails { Refusal } {
-    check_entry(st, user, kind, false, false)?
+    check_entry(st, user, kind, false, false, false)?
 }
 
 // shared defers the hard link check to the end of the tree. loose accepts
 // group or world write bits on files the person picked: they move into a
-// private folder, so the bits stop mattering.
-priv fn check_entry(st: std.sys.CStat, user: Account, kind: std.sys.FileKind, shared: bool, loose: bool) fails { Refusal } {
+// private folder, so the bits stop mattering. group_ok accepts group-writable
+// entries (0o775/0o664) created by DMG/installer bundles while still blocking
+// world-writable (0o002) and setuid/setgid (0o6000) entries.
+priv fn check_entry(st: std.sys.CStat, user: Account, kind: std.sys.FileKind, shared: bool, loose: bool, group_ok: bool) fails { Refusal } {
     let m = std.sys.stat_meta(st)
     if std.sys.stat_uid(st) != user.uid {
         fail Refusal.Blocked("An entry belongs to another account. Use Finder or the vendor uninstaller. Do not run Purge with sudo.")
@@ -100,7 +102,7 @@ priv fn check_entry(st: std.sys.CStat, user: Account, kind: std.sys.FileKind, sh
         fail Refusal.Blocked("Unexpected volume, link or file type.")
     }
     // Only root is in group 0, so its write bit gives nobody else access.
-    let open = if user.uid == 0 && std.sys.stat_gid(st) == 0 { 0o002u16 } else { 0o022u16 }
+    let open = if (user.uid == 0 && std.sys.stat_gid(st) == 0) || group_ok { 0o002u16 } else { 0o022u16 }
     if (!loose && (m.mode & open) != 0) || (m.mode & 0o6000) != 0 {
         fail Refusal.Blocked("Group/world writable or privileged entry.")
     }
@@ -141,7 +143,7 @@ priv fn open_item(dir: std.os.DirFd, name: str, key: str, user: Account) -> std.
 }
 
 priv fn check_root(st: std.sys.CStat, user: Account, key: str) fails { Refusal } {
-    check_entry(st, holder(st, user, key), if file_item(key) { .File } else { .Dir }, false, item_key(key))?
+    check_entry(st, holder(st, user, key), if file_item(key) { .File } else { .Dir }, false, item_key(key), bundle_key(key))?
 }
 
 priv fn cache_parent(home: std.os.DirFd, cache: Cache, user: Account) -> std.os.DirFd
@@ -349,10 +351,10 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
             tree.hash.update("link:$depth:${name.len()}:$name:${m.inode}:${m.changed.ns}:$target;")
             continue
         }
-        let shared = linked_tree(key) && !folder
+        let shared = (linked_tree(key) || bundle_key(key)) && !folder
         // uv creates its lock files writable by everyone.
         let loose = item_key(key) || (key == "uv" && !folder && name.ends_with(".lock"))
-        check_entry(st, user, if folder { .Dir } else { .File }, shared, loose)?
+        check_entry(st, user, if folder { .Dir } else { .File }, shared, loose, bundle_key(key))?
         if !cache_entry(key, section, name, depth, folder) || (executable && (m.mode & 0o100) == 0) {
             fail Refusal.Blocked("Unrecognized or protected ${key_label(key)} entry: $name. Kept in place.")
         }
@@ -360,7 +362,7 @@ priv fn fingerprint(dir: std.os.DirFd, user: Account, key: str, section: str, de
         if m.modified.ns > tree.newest { tree.newest = m.modified.ns }
         if folder {
             // The entry passed check_entry above. This confirms it is still the same one.
-            let child = if item_key(key) { dir.open_dir_at_nofollow(name)? } else { child_dir(dir, name, user, false)? }
+            let child = if item_key(key) || bundle_key(key) { dir.open_dir_at_nofollow(name)? } else { child_dir(dir, name, user, false)? }
             defer std.os.DirFd.close_quiet(move child)
             if std.sys.stat_meta(child.borrow().fstat()?) != m { fail Refusal.Blocked("Directory replaced during review.") }
             if depth == 0 { fingerprint(child, user, key, name, depth + 1, mut tree)? }

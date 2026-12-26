@@ -35,7 +35,7 @@ test "only bundles in Applications may belong to root" {
         check_root(st, user, "gapp.41")?
         let blocked = try { check_root(st, user, "glocal.41")?; false } catch { Refusal.Blocked(_) => true }
         // A bundle that belongs to root may not hold anyone else's files.
-        let mixed = try { check_entry(st, Account { uid: 501, dev: user.dev, home: 1 }, .Dir, false, false)?; false } catch { Refusal.Blocked(_) => true }
+        let mixed = try { check_entry(st, Account { uid: 501, dev: user.dev, home: 1 }, .Dir, false, false, false)?; false } catch { Refusal.Blocked(_) => true }
         assert blocked && mixed
     }
 }

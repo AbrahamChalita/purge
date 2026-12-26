@@ -129,14 +129,19 @@ priv fn parse_nul_fields(raw: Vec<u8>) -> Option<Vec<str>> {
     .Some(move out)
 }
 
-priv fn capture_stderr(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+priv fn capture_stderr_any(program: str, args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for arg in args { std.sys.arg(mut cmd, arg) }
     cmd.timeout_ns = 3_000_000_000
-    let result = try { std.sys.run_bytes(cmd, 2_097_152)? } catch { std.sys.IoError { .. } => return .None }
-    if result.timed_out || result.truncated || !(result.status is .Code(0)) { return .None }
-    let text = try { std.text.from_utf8(result.stderr)? } catch { std.Malformed { .. } => return .None }
-    .Some(move text)
+    let result = try { std.sys.run_bytes(cmd, 2_097_152)? } catch { std.sys.IoError { .. } => return (false, "") }
+    if result.timed_out || result.truncated { return (false, "") }
+    let text = try { std.text.from_utf8(result.stderr)? } catch { std.Malformed { .. } => return (false, "") }
+    (result.status is .Code(0), move text)
+}
+
+priv fn capture_stderr(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let (ok, text) = capture_stderr_any(program, args)
+    if ok { .Some(move text) } else { .None }
 }
 
 // Extract one fixed string field from a plist. Callees choose the field;
