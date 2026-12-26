@@ -49,6 +49,18 @@ priv fn run_auto_upkeep(tasks: Vec<Upkeep>, home: str = "", vpn_state: u8 = 0) -
     for task in tasks {
         let tier = upkeep_tier(task.key)
         if tier == "auto" {
+            if task.key == "openwith" {
+                let (ok_ow, dropped) = prune_openwith()
+                let detail = if !ok_ow { "macOS tool reported an error" }
+                    else if dropped == 0 { "Database compacted · no missing app entries" }
+                    else { "Dropped $dropped missing app ${if dropped == 1 { "entry" } else { "entries" }} · restart Finder if Open With looks stale" }
+                results.push(AutoResult {
+                    key: task.key.clone(), name: task.name.clone(),
+                    status: if ok_ow { "ok" } else { "failed" },
+                    detail,
+                })
+                continue
+            }
             if task.key == "sqlite" {
                 if home.is_empty() {
                     results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Home directory unavailable" })
@@ -131,8 +143,95 @@ priv fn docker_binary() -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+priv fn ls_bundle_path(line: str) -> str {
+    let raw = line["path:".len()..line.len()].trim()
+    if raw.ends_with(")") {
+        let parts = raw.split(" (0x")
+        if parts.len() >= 2 {
+            let tail = parts[parts.len() - 1]
+            let hex = tail[0..(tail.len() - 1)].clone()
+            if !hex.is_empty() && std.enc.is_lower_hex(std.text.ascii_lower_str(hex)) {
+                let end = raw.len() - tail.len() - " (0x".len()
+                return raw[0..end].trim().clone()
+            }
+        }
+    }
+    raw.clone()
+}
+
+priv fn push_stale_bundle(missing: bool, mounted: bool, root: bool, is_app: bool, path: str, mut seen: Set<str>, mut out: Vec<str>) {
+    if !missing || !mounted || !root || !is_app { return }
+    if path.is_empty() || !canonical_path(path) { return }
+    if !std.text.ascii_lower_str(path).ends_with(".app") { return }
+    if path.starts_with("/Volumes/") || path.starts_with("/Network/") ||
+        path.starts_with("/System/") || path.starts_with("/dev/") ||
+        path.contains("/.Trash/") { return }
+    if seen.insert(path.clone()) { out.push(path.clone()) }
+}
+
+// Parses `lsregister -dump Bundle` and collects deduplicated root-volume `.app`
+// paths that Launch Services already marks missing on disk (`fnfErr`).
+priv fn stale_ls_bundles(dump: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let missing = false
+    let mounted = false
+    let root = false
+    let is_app = false
+    let path = ""
+    for raw in dump.lines() {
+        let line = raw.trim()
+        if line.starts_with("--------") {
+            push_stale_bundle(missing, mounted, root, is_app, path, mut seen, mut out)
+            missing = false
+            mounted = false
+            root = false
+            is_app = false
+            path = ""
+            continue
+        }
+        if line.starts_with("Bundle node not found") {
+            missing = true
+        } else if line.starts_with("mount state:") {
+            mounted = line["mount state:".len()..line.len()].trim() == "mounted"
+        } else if line.starts_with("isOnRootVolume:") {
+            root = line["isOnRootVolume:".len()..line.len()].trim() == "true"
+        } else if line.starts_with("class:") {
+            is_app = line.contains("kLSBundleClassApplication")
+        } else if line.starts_with("path:") && path.is_empty() {
+            path = ls_bundle_path(line)
+        }
+    }
+    push_stale_bundle(missing, mounted, root, is_app, path, mut seen, mut out)
+    move out
+}
+
+// Unregisters only root-volume `.app` records confirmed absent on disk, then compacts.
+priv fn prune_openwith() -> (bool, u64) needs { Tuner, std.sys.Fs } {
+    let dropped: u64 = 0
+    if Tuner.dump_bundles() is .Some(dump) {
+        let missing: Vec<str> = []
+        for path in stale_ls_bundles(dump) {
+            if path_state(path, .Dir) is .Missing { missing.push(path.clone()) }
+        }
+        let i: u64 = 0
+        while i < missing.len() {
+            let end = std.num.min(i + 32, missing.len())
+            let args: Vec<str> = ["-u"]
+            for j in i..end { args.push(missing[j].clone()) }
+            if Tuner.run(LSREGISTER.clone(), args) {
+                dropped += end - i
+            }
+            i = end
+        }
+    }
+    let gc_ok = Tuner.run(LSREGISTER.clone(), ["-gc"])
+    (gc_ok, dropped)
+}
+
 priv shareable service Tuner {
     fn run(program: str, args: Vec<str>) -> bool
+    fn dump_bundles() -> Option<str>
     // Whether Finder is told not to leave .DS_Store files on other drives.
     fn quiet_finder() -> bool
     fn admin_ready() -> str
@@ -146,6 +245,14 @@ priv layer LiveTuner(admin: bool): Tuner needs { std.sys.Process } {
         cmd.timeout_ns = 60_000_000_000
         let result = try { std.sys.run_bytes(cmd, 1_048_576)? } catch { std.sys.IoError { .. } => return false }
         !result.timed_out && result.status is .Code(0)
+    }
+    fn dump_bundles() -> Option<str> {
+        let cmd = std.sys.command(LSREGISTER)
+        for arg in ["-dump", "Bundle"] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 15_000_000_000
+        let result = try { std.sys.run_bytes(cmd, 67_108_864)? } catch { std.sys.IoError { .. } => return .None }
+        if result.timed_out || result.truncated || !(result.status is .Code(0)) { return .None }
+        try { .Some(std.text.from_utf8(result.stdout)?) } catch { std.Malformed { .. } => .None }
     }
     fn quiet_finder() -> bool {
         for key in STORE_KEYS {
@@ -168,7 +275,7 @@ priv fn upkeep(quiet: bool) -> Vec<Upkeep> {
     [
         Upkeep { key: "thumbnails", name: "Reset Quick Look thumbnails", detail: "Fixes blank or wrong previews. Finder makes them again as you browse.",
             steps: [("/usr/bin/qlmanage", ["-r", "cache"]), ("/usr/bin/qlmanage", ["-r"])] },
-        Upkeep { key: "openwith", name: "Tidy the Open With menu", detail: "Drops entries for apps that are gone and compacts the list. Your default apps stay.",
+        Upkeep { key: "openwith", name: "Tidy the Open With menu", detail: "Unregisters missing app entries and compacts the Launch Services list. Your default apps stay.",
             steps: [(LSREGISTER.clone(), ["-gc"])] },
         Upkeep { key: "dsstore", name: if quiet { "Allow .DS_Store files on other drives" } else { "Stop .DS_Store files on other drives" },
             detail: if quiet { "On now for network and USB drives. This returns to the macOS default. Log out to apply." }
@@ -431,6 +538,19 @@ priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool, home_override: str = 
         std.sys.Stdio.eprintln("  The password was cancelled or macOS refused. Nothing changed.")
         return 1
     }
+    if task.key == "openwith" && apply {
+        let (ok_ow, dropped) = prune_openwith()
+        if !ok_ow {
+            std.sys.Stdio.eprintln("  The macOS tool reported a failure. No files were deleted by Purge.")
+            return 1
+        }
+        if dropped == 0 {
+            std.sys.Stdio.write_out("  Compacted Launch Services database. No missing app entries found.\n\n")?
+        } else {
+            std.sys.Stdio.write_out("  Unregistered $dropped missing app ${if dropped == 1 { "entry" } else { "entries" }} and compacted Launch Services.\n  Run purge-mac optimize finder --apply if Finder's Open With menu still looks stale.\n\n")?
+        }
+        return 0
+    }
     if task.key == "sqlite" && apply {
         if home_override.is_empty() {
             std.sys.Stdio.eprintln("  Stopped: home directory unavailable.")
@@ -516,6 +636,19 @@ priv fn run_upkeep_tui(task: Upkeep, quiet: bool, ui: Screen, home_override: str
         if status != "available" { return 1 }
         let outcomes = run_admin_batch([.CopyTouchIdTemplate, .EnableTouchIdPam])
         return if outcomes.len() == 2 && outcomes[0] && outcomes[1] { 0 } else { 1 }
+    }
+    if task.key == "openwith" {
+        let (ok_ow, dropped) = prune_openwith()
+        if !ok_ow {
+            std.sys.Stdio.eprintln("  The macOS tool reported a failure. No files were deleted by Purge.")
+            return 1
+        }
+        if dropped == 0 {
+            std.sys.Stdio.write_out("\n  ✓ Done: ${task.name} (no missing app entries found).\n\n")?
+        } else {
+            std.sys.Stdio.write_out("\n  ✓ Done: unregistered $dropped missing app ${if dropped == 1 { "entry" } else { "entries" }} and compacted Launch Services.\n  Restart Finder from Optimize if Open With still looks stale.\n\n")?
+        }
+        return 0
     }
     if task.key == "sqlite" {
         if home_override.is_empty() { return 1 }

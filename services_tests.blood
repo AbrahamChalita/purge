@@ -22,6 +22,8 @@ priv layer FakeSvcTools(loaded: bool, unload_ok: bool): Tools {
         let _ = reloaded.fetch_add(1, .Relaxed)
         true
     }
+    fn unregister_bundle(_path: str) {}
+    fn register_bundle(_path: str) {}
 }
 
 test "service keys encode fixed launchd folders and reject Apple or unsafe names" {

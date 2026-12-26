@@ -93,6 +93,7 @@ priv layer FakeTuner(works: bool): Tuner {
         if works && program == "/usr/bin/defaults" { on.store(args[0] == "write", .Relaxed) }
         works
     }
+    fn dump_bundles() -> Option<str> { .Some("") }
     fn quiet_finder() -> bool { on.load(.Relaxed) }
 }
 
@@ -195,5 +196,89 @@ test "upkeep_tier classifies all 17 tasks and run_auto_upkeep guards DNS on VPN"
     provide { std.sys.SystemFs, std.sys.SystemProcess, FakeTuner(false), std.sys.Stdio.Capture } {
         let (res_no_xcode, _) = run_auto_upkeep(tasks, "", 0)
         assert res_no_xcode.any { r => r.key == "simulators" && r.status == "skipped" && r.detail.contains("Full Xcode") }
+    }
+}
+
+
+priv layer LsTestTuner(dump: str, log_path: str): Tuner needs { std.sys.Fs } {
+    fn admin_ready() -> str { "Not in tests." }
+    fn run_admin_task(_key: str) -> bool { false }
+    fn quiet_finder() -> bool { false }
+    fn dump_bundles() -> Option<str> { .Some(dump.clone()) }
+    fn run(program: str, args: Vec<str>) -> bool {
+        let prev = if path_state(log_path, .File) is .Present {
+            try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+        } else { "" }
+        let line = "$program"
+        for a in args { line.push("|$a") }
+        let ok = try { std.sys.write_text(log_path, "$prev$line\n")?; true } catch { std.sys.IoError { .. } => false }
+        ok && program == LSREGISTER
+    }
+}
+
+test "stale_ls_bundles parses missing root apps and ignores live, volume or non-app entries" {
+    assert ls_bundle_path("path: /Applications/.Darkline-update-1.5.15/Darkline.app (0x12cdc)") == "/Applications/.Darkline-update-1.5.15/Darkline.app"
+    assert ls_bundle_path("path: /Applications/Helium.app/Helpers/Helium Helper (Aperitif Alerts).app (0x5004)") == "/Applications/Helium.app/Helpers/Helium Helper (Aperitif Alerts).app"
+    assert ls_bundle_path("path: /Users/a/Library/Caches/ms-playwright/chromium-1243/Google Chrome for Testing.app (0x12F08)") == "/Users/a/Library/Caches/ms-playwright/chromium-1243/Google Chrome for Testing.app"
+
+    let sep = "--------------------------------------------------------------------------------\n"
+    let dump = ""
+    // Missing mounted root app.
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: /Applications/.Darkline-update-1.5.15/Darkline.app (0x12cdc)\nclass: kLSBundleClassApplication (0x2)\n")
+    // Duplicate of the first missing path should be deduplicated.
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: /Applications/.Darkline-update-1.5.15/Darkline.app (0x12cdd)\nclass: kLSBundleClassApplication (0x2)\n")
+    // Live app (no "Bundle node not found") must be kept.
+    dump.push(sep)
+    dump.push("mount state: mounted\nisOnRootVolume: true\npath: /Applications/Darkline.app (0x13018)\nclass: kLSBundleClassApplication (0x2)\n")
+    // External / DMG volume must be skipped.
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: /Volumes/Darkline/Darkline.app (0xfca0)\nclass: kLSBundleClassApplication (0x2)\n")
+    // Unmounted volume must be skipped.
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: not mounted\nisOnRootVolume: true\npath: /Applications/Unmounted.app (0x1001)\nclass: kLSBundleClassApplication (0x2)\n")
+    // Non-root volume must be skipped.
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: false\npath: /Applications/NonRoot.app (0x1002)\nclass: kLSBundleClassApplication (0x2)\n")
+    // Trash, System and non-.app entries must be skipped.
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: /Users/a/.Trash/Old.app (0x1003)\nclass: kLSBundleClassApplication (0x2)\n")
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: /System/Applications/Removed.app (0x1004)\nclass: kLSBundleClassApplication (0x2)\n")
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: /Applications/Hermes.app/Contents/dispatcher.service (0x1005)\nclass: kLSBundleClassApplication (0x2)\n")
+    // Final block at EOF without trailing separator must still be captured.
+    dump.push(sep)
+    dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: /Applications/Helium.app/Helpers/Helium Helper (Aperitif Alerts).app (0x1006)\nclass: kLSBundleClassApplication (0x2)\n")
+
+    let found = stale_ls_bundles(dump)
+    assert found == [
+        "/Applications/.Darkline-update-1.5.15/Darkline.app",
+        "/Applications/Helium.app/Helpers/Helium Helper (Aperitif Alerts).app",
+    ]
+}
+
+test "prune_openwith unregisters only confirmed-missing apps and compacts Launch Services" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-ls")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let live_app = "$dir/Live.app"
+        let gone_app = "$dir/Gone (1.5.14).app"
+        let log_path = "$dir/calls.log"
+        std.sys.Fs.make_dir_all(live_app)?
+        let dump = ""
+        dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: $live_app (0x1111)\nclass: kLSBundleClassApplication (0x2)\n")
+        dump.push("--------------------------------------------------------------------------------\n")
+        dump.push("Bundle node not found on disk: fnfErr\nmount state: mounted\nisOnRootVolume: true\npath: $gone_app (0x2222)\nclass: kLSBundleClassApplication (0x2)\n")
+        provide { LsTestTuner(dump, log_path) } {
+            let (ok, dropped) = prune_openwith()
+            assert ok && dropped == 1
+        }
+        let log = std.sys.Fs.read_text(log_path)?
+        assert log.contains("$LSREGISTER|-u|$gone_app\n")
+        assert !log.contains(live_app)
+        assert log.contains("$LSREGISTER|-gc\n")
     }
 }

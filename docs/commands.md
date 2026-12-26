@@ -221,7 +221,7 @@ When Ollama models are found, press **`o`** in Optimize to remove a selected mod
 | Task | What it runs |
 | --- | --- |
 | `thumbnails` | `qlmanage -r cache` and `qlmanage -r`. Finder makes previews again as you browse. |
-| `openwith` | `lsregister -gc`. Drops entries for missing apps from the Open With menu. |
+| `openwith` | Scans `lsregister -dump Bundle` for missing root-volume `.app` entries (confirmed absent on disk), unregisters them with `lsregister -u`, and compacts with `lsregister -gc`. Your default apps stay. |
 | `dns` | `sudo killall -HUP mDNSResponder` and `dscacheutil -flushcache`. Fixes sites that moved but still open at the old address. An [administrator action](safety.md#administrator-actions). |
 | `dsstore` | `defaults write com.apple.desktopservices`. Stops `.DS_Store` files on network and USB drives. Run it again to return to the macOS default. |
 | `fonts` | `sudo atsutil databases -remove`, then restarts the font server. An [administrator action](safety.md#administrator-actions). |

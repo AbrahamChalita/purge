@@ -217,6 +217,8 @@ priv layer DeleteTestTools(vault_prefix: str): Tools needs { std.sys.Process } {
     fn admin_move(_from: str, _to: str) -> bool { false }
     fn unload_service(_key: str, _path: str) -> Option<bool> { .Some(false) }
     fn reload_service(_key: str, _path: str) -> bool { true }
+    fn unregister_bundle(_path: str) {}
+    fn register_bundle(_path: str) {}
     fn delete_staged(target: str) -> bool {
         if !target.starts_with(vault_prefix) || !(target.ends_with("/payload") || target.ends_with("/payload.app")) { return false }
         capture("/bin/rm", ["-rf", "--", target.clone()]) is .Some(_)

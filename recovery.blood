@@ -124,6 +124,8 @@ priv service Tools {
     // Some(true) if loaded and unloaded, Some(false) if already unloaded, None on failure.
     fn unload_service(key: str, path: str) -> Option<bool>
     fn reload_service(key: str, path: str) -> bool
+    fn unregister_bundle(path: str)
+    fn register_bundle(path: str)
 }
 
 priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
@@ -161,6 +163,68 @@ priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs 
     }
     fn unload_service(key: str, path: str) -> Option<bool> { live_unload_service(key, path, admin) }
     fn reload_service(key: str, path: str) -> bool { live_reload_service(key, path) }
+    fn unregister_bundle(path: str) {
+        if !canonical_path(path) || !std.text.ascii_lower_str(path).ends_with(".app") { return }
+        let cmd = std.sys.command(LSREGISTER)
+        for arg in ["-u", path.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 10_000_000_000
+        let _ = try { std.sys.run_bytes(cmd, 4096)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    fn register_bundle(path: str) {
+        if !canonical_path(path) || !std.text.ascii_lower_str(path).ends_with(".app") { return }
+        let cmd = std.sys.command(LSREGISTER)
+        for arg in ["-f", path.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 10_000_000_000
+        let _ = try { std.sys.run_bytes(cmd, 4096)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+// Finds relative `*.app` bundle paths inside browser caches like Playwright or
+// Puppeteer without following symlinks, stopping at `.app` roots.
+priv fn nested_app_rels(root: str, max_depth: u64) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    if !canonical_path(root) { return move out }
+    let stack: Vec<(str, str, u64)> = [(root.clone(), "", 0u64)]
+    let visited: u64 = 0
+    while !stack.is_empty() && visited < 512 {
+        let (dir_path, rel_prefix, depth) = stack.pop() ?? break
+        visited += 1
+        let dir = try { std.os.DirFd.open_dir_nofollow(dir_path)? } catch { std.os.Errno { .. } => continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        let buf = std.bytes.Bytes.new()
+        let names = try { names_in(dir, mut buf)? } catch { std.os.Errno { .. } | Refusal.Blocked(_) => continue }
+        for name in names {
+            let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+            if std.sys.stat_meta(st).kind != .Dir { continue }
+            let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+            if std.text.ascii_lower_str(name).ends_with(".app") {
+                out.push(move rel)
+            } else if depth < max_depth {
+                stack.push(("$dir_path/$name", move rel, depth + 1))
+            }
+        }
+    }
+    move out
+}
+
+priv fn collect_cache_bundle_rels(key: str, dir_path: str) -> Vec<str> needs { std.os.Libc } {
+    if key == "playwright" || key == "puppeteer" { return nested_app_rels(dir_path, 4) }
+    []
+}
+
+priv fn unregister_cache_bundles(home_path: str, cache: Cache, staged_path: str, trashed_path: str, nested_rels: Vec<str>) needs { Tools } {
+    if bundle_key(cache.key) && !slim_key(cache.key) {
+        Tools.unregister_bundle(original(home_path, cache))
+        if !staged_path.is_empty() { Tools.unregister_bundle(staged_path) }
+        if !trashed_path.is_empty() { Tools.unregister_bundle(trashed_path) }
+    } else if cache.key == "playwright" || cache.key == "puppeteer" {
+        let orig_root = original(home_path, cache)
+        for rel in nested_rels {
+            Tools.unregister_bundle("$orig_root/$rel")
+            if !staged_path.is_empty() { Tools.unregister_bundle("$staged_path/$rel") }
+            if !trashed_path.is_empty() { Tools.unregister_bundle("$trashed_path/$rel") }
+        }
+    }
 }
 
 priv fn require_idle(key: str) needs { Tools } fails { Refusal } {
@@ -449,6 +513,9 @@ priv fn stage(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Account
     }
     let route = Route { home: path.clone(), id: id.clone(), parent: parent_ino }
     review_move(route, parent, cache.leaf, op, leaf, op, user, plan, cache, "staged", gate)?
+    let staged_path = "$path/$VAULT/$id/$leaf"
+    let nested = collect_cache_bundle_rels(cache.key, staged_path)
+    unregister_cache_bundles(path, cache, staged_path, "", nested)
     gate.staged_id = id.clone()
     say(gate, "  Staged and verified. ID: $id\n  Run purge-mac undo to restore or purge-mac trash after testing.\n\n")?
 }
@@ -541,6 +608,8 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
             fail Refusal.Blocked("Restore occurred but verification failed. Inspect both locations.")
         }
         make_private(op, "restored")?
+        Tools.unregister_bundle("$path/$VAULT/$id/replaced.app")
+        Tools.register_bundle(original(path, cache))
         say(gate, "  Restored original signed app: $to\n  Thinned copy kept at ~/$VAULT/$id/replaced.app\n\n")?
         return
     }
@@ -577,7 +646,17 @@ priv fn recover(path: str, home: std.os.DirFd, parent: std.os.DirFd, user: Accou
     }
     if read_record(op, user)? != record { fail Refusal.Blocked("Receipt changed during review.") }
     verify_item(src, name, source, cache.key, user)?
+    let staged_path = "$path/$VAULT/$id/$leaf"
+    let trashed_path = "$path/.Trash/$trash_name"
+    let nested = if !undo && staged { collect_cache_bundle_rels(cache.key, staged_path) } else { [] }
     review_move(route, src, name, dst, dest, op, user, plan, cache, if undo { "restored" } else { "trashed" }, gate)?
+    if !undo {
+        unregister_cache_bundles(path, cache, staged_path, trashed_path, nested)
+    } else if bundle_key(cache.key) && !slim_key(cache.key) {
+        Tools.unregister_bundle(staged_path)
+        Tools.unregister_bundle(trashed_path)
+        Tools.register_bundle(original(path, cache))
+    }
     if undo && svc_key(cache.key) && node_at(op, "was_loaded")? is .Some(_) {
         if Tools.reload_service(cache.key, original(path, cache)) {
             say(gate, "  Reloaded service in launchd.\n")?
@@ -672,6 +751,7 @@ priv fn delete_staged_payload(path: str, dev: u64, id: str) -> (bool, u64, str)
         }
         check_protected(home, path, original(path, item))?
         let target = "$path/$VAULT/$id/$leaf"
+        let nested = collect_cache_bundle_rels(item.key, target)
         if !Tools.delete_staged(target) {
             return (false, 0, "Could not delete staged payload.")
         }
@@ -679,6 +759,7 @@ priv fn delete_staged_payload(path: str, dev: u64, id: str) -> (bool, u64, str)
             return (false, 0, "Payload still exists after delete.")
         }
         make_private(op, "deleted")?
+        unregister_cache_bundles(path, item, target, "", nested)
         (true, bytes, "")
     } catch {
         Refusal.Blocked(reason) => (false, 0, reason),

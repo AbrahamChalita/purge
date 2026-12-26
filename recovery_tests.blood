@@ -6,6 +6,8 @@ priv layer TestTools(ok: bool): Tools {
     fn delete_staged(_target: str) -> bool { false }
     fn unload_service(_key: str, _path: str) -> Option<bool> { .Some(false) }
     fn reload_service(_key: str, _path: str) -> bool { true }
+    fn unregister_bundle(_path: str) {}
+    fn register_bundle(_path: str) {}
     fn idle(_key: str) -> bool { ok }
     fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
     fn sealed(_key: str, _path: str) -> bool { ok }
@@ -303,5 +305,86 @@ test "restoring to a displaced cache parent fails even when the descriptor is st
         assert ok is .None
         assert node_at(parent, cache.leaf)? is .None
         assert std.sys.Fs.read_text("$path/$VAULT/$id/payload/README")? == "placeholder"
+    }
+}
+
+
+priv layer BundleTrackTools(log_path: str): Tools needs { std.sys.Fs } {
+    fn admin_ready(_fresh: bool) -> str { "Not in tests." }
+    fn admin_move(_from: str, _to: str) -> bool { false }
+    fn delete_staged(_target: str) -> bool { false }
+    fn unload_service(_key: str, _path: str) -> Option<bool> { .Some(false) }
+    fn reload_service(_key: str, _path: str) -> bool { true }
+    fn idle(_key: str) -> bool { true }
+    fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
+    fn sealed(_key: str, _path: str) -> bool { true }
+    fn identity(_path: str) -> Option<AppIdentity> {
+        .Some(AppIdentity { id: "org.example.Fixture", team: "TESTTEAM00" })
+    }
+    fn unregister_bundle(path: str) {
+        let prev = if path_state(log_path, .File) is .Present {
+            try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+        } else { "" }
+        let _ = try { std.sys.write_text(log_path, "${prev}U:$path\n")?; true } catch { std.sys.IoError { .. } => false }
+    }
+    fn register_bundle(path: str) {
+        let prev = if path_state(log_path, .File) is .Present {
+            try { std.sys.Fs.read_text(log_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+        } else { "" }
+        let _ = try { std.sys.write_text(log_path, "${prev}R:$path\n")?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "staging and undoing apps and playwright caches sync Launch Services registrations" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-bundle-ls")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let log_path = "$home/ls.log"
+
+        // 1. Playwright cache with a nested Chrome for Testing.app bundle and a symlinked .app (ignored).
+        let pw_app = "$home/Library/Caches/ms-playwright/chromium-1243/chrome-mac-arm64/Google Chrome for Testing.app"
+        std.sys.Fs.make_dir_all("$pw_app/Contents")?
+        std.sys.write_text("$pw_app/Contents/Info.plist", "plist")?
+        std.sys.Fs.make_dir_all("$home/Other.app")?
+        std.sys.Fs.symlink("$home/Other.app", "$home/Library/Caches/ms-playwright/chromium-1243/Link.app")?
+        let rels = nested_app_rels("$home/Library/Caches/ms-playwright", 4)
+        assert rels == ["chromium-1243/chrome-mac-arm64/Google Chrome for Testing.app"]
+        std.sys.Fs.remove("$home/Library/Caches/ms-playwright/chromium-1243/Link.app")?
+
+        provide { BundleTrackTools(log_path) } {
+            std.sys.Stdio.CaptureControl.set_tty(true)
+            std.sys.Stdio.CaptureControl.feed_text("y\n")
+            assert recover_command(home, dev, "clean", "playwright", true) == 0
+        }
+        let pw_log = std.sys.Fs.read_text(log_path)?
+        assert pw_log.contains("U:$pw_app\n")
+        assert pw_log.contains("/payload/chromium-1243/chrome-mac-arm64/Google Chrome for Testing.app\n")
+
+        // 2. Local app bundle: stage unregisters, undo re-registers.
+        std.sys.write_text(log_path, "")?
+        std.sys.Fs.make_dir_all("$home/Applications/Demo.app/Contents")?
+        std.sys.write_text("$home/Applications/Demo.app/Contents/Info.plist", "plist")?
+        let .Some(app) = generic_cache(false, "Demo") else { assert false; return }
+        provide { BundleTrackTools(log_path) } {
+            std.sys.Stdio.CaptureControl.set_tty(true)
+            std.sys.Stdio.CaptureControl.feed_text("y\n")
+            assert recover_command(home, dev, "clean", app.key, true) == 0
+            let entries = std.sys.Fs.list_lossless("$home/$VAULT")?.entries
+            let app_id = for e in entries {
+                if e.name.ends_with("-${app.key}") { break e.name.clone() }
+            } else { "" }
+            assert !app_id.is_empty()
+            let staged_log = std.sys.Fs.read_text(log_path)?
+            assert staged_log.contains("U:$home/Applications/Demo.app\n")
+            assert staged_log.contains("U:$home/$VAULT/$app_id/payload.app\n")
+            assert !staged_log.contains("R:$home/Applications/Demo.app\n")
+
+            std.sys.Stdio.CaptureControl.feed_text("y\n")
+            assert recover_command(home, dev, "undo", app_id, true) == 0
+            let undo_log = std.sys.Fs.read_text(log_path)?
+            assert undo_log.contains("R:$home/Applications/Demo.app\n")
+        }
     }
 }
