@@ -279,13 +279,15 @@ priv fn paint_level(mut screen: terminal.Screen, path: str, home: str, data: Sna
     terminal.clear(mut screen.grid)
     let cols = screen.cols.to_u64()
     let height = screen.rows.to_u64()
-    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
-    let bold_plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_BOLD }
-    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
-    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
-    let bar_fill = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_NONE }
-    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
-    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
+    let pal = tui_palette(screen.look.depth != .Mono, screen.look.theme is .Light)
+    let plain = pal.plain
+    let bold_plain = pal.bold_plain
+    let muted = pal.muted
+    let accent = pal.accent
+    let bar_fill = pal.bar_fill
+    let ok = pal.ok
+    let warn = pal.warn
+    let divider = pal.divider
     if cols < 28 || height < 10 {
         line(mut screen, 0, "q quit · Resize to 28×10", warn)
         return
@@ -319,8 +321,8 @@ priv fn paint_level(mut screen: terminal.Screen, path: str, home: str, data: Sna
     } else if !data.issue.is_empty() { line(mut screen, 2, data.issue, warn) }
     else if level_status(data) == 1 { line(mut screen, 2, "Partial · $totals", warn) }
     else { line(mut screen, 2, totals, muted) }
-    tui_hline(mut screen, 3, muted)
-    tui_hline(mut screen, height - 3, muted)
+    tui_hline(mut screen, 3, divider)
+    tui_hline(mut screen, height - 3, divider)
     let footer: Vec<(str, str)> = if view.typing {
         [("Type", "fuzzy filter"), ("Enter", "keep"), ("Esc", "clear")]
     } else {
@@ -384,24 +386,27 @@ priv fn paint_level(mut screen: terminal.Screen, path: str, home: str, data: Sna
         let is_marked = marks.lookup(row.path) is .Some(_)
         let has_gap = row_gaps(row) > 0
         let rx: u64 = 1
-        tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
+        let rbg = if active { pal.active_bg } else { terminal.Color.Default }
+        if active { tui_fill_row(mut screen, y, 1, cols.saturating_sub(1), rbg) }
+        tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, tui_on_bg(accent, rbg))
         if is_marked {
-            tui_put(mut screen, mut rx, y, "● ", ok)
+            tui_put(mut screen, mut rx, y, "● ", tui_on_bg(ok, rbg))
         } else if has_gap {
-            tui_put(mut screen, mut rx, y, "! ", warn)
+            tui_put(mut screen, mut rx, y, "! ", tui_on_bg(warn, rbg))
         } else {
-            tui_put(mut screen, mut rx, y, "  ", muted)
+            tui_put(mut screen, mut rx, y, "  ", tui_on_bg(muted, rbg))
         }
         let amount = if row.measured { size(row.bytes) } else { "—" }
-        tui_put(mut screen, mut rx, y, pad(amount, 10), if active { bold_plain } else { plain })
+        tui_put(mut screen, mut rx, y, pad(amount, 10), tui_on_bg(if active { bold_plain } else { plain }, rbg))
         if cols >= 60 {
-            tui_put(mut screen, mut rx, y, "  ", muted)
-            tui_bar_styled(mut screen, mut rx, y, row.bytes, largest, 10, bar_fill, muted)
-            tui_put(mut screen, mut rx, y, "  ${pad("${percent(row.bytes, data.disk)}%", 4)}", muted)
+            tui_put(mut screen, mut rx, y, "  ", tui_on_bg(muted, rbg))
+            tui_bar_styled(mut screen, mut rx, y, row.bytes, largest, 10, tui_on_bg(bar_fill, rbg), tui_on_bg(divider, rbg))
+            tui_put(mut screen, mut rx, y, "  ${pad("${percent(row.bytes, data.disk)}%", 4)}", tui_on_bg(muted, rbg))
         }
         let name = "${safe_label(row.name)}${if row.folder { "/" } else { "" }}"
-        let name_style = if active { bold_plain } else if has_gap || !row.issue.is_empty() { warn } else if row.path.is_empty() { muted } else { plain }
-        tui_put(mut screen, mut rx, y, "  $name", name_style)
+        let name_style = tui_on_bg(if active { bold_plain } else if has_gap || !row.issue.is_empty() { warn } else if row.path.is_empty() { muted } else { plain }, rbg)
+        tui_put(mut screen, mut rx, y, "  ", tui_on_bg(muted, rbg))
+        tui_put_fuzzy(mut screen, mut rx, y, name, view.filter.trim(), name_style, tui_on_bg(accent, rbg))
     }
     let row = data.rows[shown[at]]
     if note.is_empty() {
@@ -435,7 +440,7 @@ priv fn review_level(mut host: terminal.Host, mut screen: terminal.Screen, path:
                 screen.dirty = true
                 continue
             }
-            if event is .Mouse { kind, button, row, .. } {
+            if event is .Mouse { kind, button, col, row, .. } {
                 let shown = visible(data, view)
                 if !shown.is_empty() {
                     let at = position(data, view, shown)
@@ -445,15 +450,29 @@ priv fn review_level(mut host: terminal.Host, mut screen: terminal.Screen, path:
                     } else if kind == terminal.MOUSE_SCROLL_UP {
                         let next = at.saturating_sub(3)
                         view.picked = data.rows[shown[next]].name.clone()
-                    } else if kind == terminal.MOUSE_PRESS && button == 0 && !view.treemap {
+                    } else if kind == terminal.MOUSE_PRESS && button == 0 {
                         let cap = screen.rows.to_u64().saturating_sub(7)
-                        let start = (at + 1).saturating_sub(cap)
-                        if row.to_u64() >= 4 && row.to_u64() < 4 + cap {
-                            let target_idx = start + (row.to_u64() - 4)
-                            if target_idx < shown.len() {
+                        if view.treemap {
+                            let tm_items: Vec<(u64, str, u64)> = []
+                            for i in 0..std.num.min(shown.len(), 24u64) {
+                                let r = data.rows[shown[i]]
+                                tm_items.push((i, safe_label(r.name), r.bytes))
+                            }
+                            let cells = treemap_layout(tm_items, TmRect { x: 1, y: 4, w: screen.cols.to_u64().saturating_sub(2), h: cap })
+                            if treemap_hit(cells, col.to_u64(), row.to_u64()) is .Some(target_idx) && target_idx < shown.len() {
                                 let target_row = data.rows[shown[target_idx]]
                                 if target_idx == at && target_row.folder { return .Open(target_row.path.clone()) }
                                 view.picked = target_row.name.clone()
+                            }
+                        } else {
+                            let start = (at + 1).saturating_sub(cap)
+                            if row.to_u64() >= 4 && row.to_u64() < 4 + cap {
+                                let target_idx = start + (row.to_u64() - 4)
+                                if target_idx < shown.len() {
+                                    let target_row = data.rows[shown[target_idx]]
+                                    if target_idx == at && target_row.folder { return .Open(target_row.path.clone()) }
+                                    view.picked = target_row.name.clone()
+                                }
                             }
                         }
                     }

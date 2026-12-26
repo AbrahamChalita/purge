@@ -27,6 +27,7 @@ priv struct TuiPalette {
     danger_plain: terminal.Style,
     bar_fill: terminal.Style,
     divider: terminal.Style,
+    active_bg: terminal.Color,
 }
 
 priv fn tui_palette(color: bool, light: bool) -> TuiPalette {
@@ -37,7 +38,7 @@ priv fn tui_palette(color: bool, light: bool) -> TuiPalette {
         return TuiPalette {
             plain: p, bold_plain: b, muted: d, accent: b, brand: b,
             ok: b, ok_plain: p, warn: b, warn_plain: p, danger: b, danger_plain: p,
-            bar_fill: p, divider: d,
+            bar_fill: p, divider: d, active_bg: .Default,
         }
     }
     if light {
@@ -55,6 +56,7 @@ priv fn tui_palette(color: bool, light: bool) -> TuiPalette {
             danger_plain: terminal.Style { fg: .Rgb { r: 196, g: 36, b: 48 }, bg: .Default, attr: terminal.ATTR_NONE },
             bar_fill: terminal.Style { fg: .Rgb { r: 0, g: 136, b: 184 }, bg: .Default, attr: terminal.ATTR_NONE },
             divider: terminal.Style { fg: .Rgb { r: 200, g: 206, b: 214 }, bg: .Default, attr: terminal.ATTR_NONE },
+            active_bg: .Rgb { r: 226, g: 236, b: 248 },
         }
     }
     TuiPalette {
@@ -71,7 +73,51 @@ priv fn tui_palette(color: bool, light: bool) -> TuiPalette {
         danger_plain: terminal.Style { fg: .Rgb { r: 255, g: 98, b: 112 }, bg: .Default, attr: terminal.ATTR_NONE },
         bar_fill: terminal.Style { fg: .Rgb { r: 86, g: 196, b: 236 }, bg: .Default, attr: terminal.ATTR_NONE },
         divider: terminal.Style { fg: .Rgb { r: 64, g: 72, b: 86 }, bg: .Default, attr: terminal.ATTR_NONE },
+        active_bg: .Rgb { r: 30, g: 38, b: 54 },
     }
+}
+
+priv fn tui_on_bg(style: terminal.Style, bg: terminal.Color) -> terminal.Style {
+    terminal.Style { fg: style.fg, bg, attr: style.attr }
+}
+
+priv fn tui_fill_row(mut screen: terminal.Screen, y: u64, x0: u64, x1: u64, bg: terminal.Color) {
+    if bg is .Default || x1 <= x0 || y >= screen.rows.to_u64() { return }
+    let w = std.num.min(x1, screen.cols.to_u64()).saturating_sub(x0)
+    if w == 0 { return }
+    let st = terminal.Style { fg: .Default, bg, attr: terminal.ATTR_NONE }
+    let area = ui.tokens.Area { x: x0.to_u16(), y: y.to_u16(), w: w.to_u16(), h: 1u16 }
+    terminal.fill_rect(mut screen.grid, area, std.text.Char(' '), st)
+}
+
+priv fn tui_put_fuzzy(mut screen: terminal.Screen, mut x: u64, y: u64, text: str, query: str,
+                      base: terminal.Style, hl: terminal.Style) {
+    if query.is_empty() || !std.text.is_ascii(text) {
+        tui_put(mut screen, mut x, y, text, base)
+        return
+    }
+    let hits = tui_fuzzy_positions(query, text)
+    if hits.is_empty() {
+        tui_put(mut screen, mut x, y, text, base)
+        return
+    }
+    let cols = screen.cols.to_u64()
+    let hi: u64 = 0
+    for i in 0..text.len() {
+        if y >= screen.rows.to_u64() || x + 1 >= cols { break }
+        let matched = hi < hits.len() && hits[hi] == i
+        if matched { hi += 1 }
+        let ch = std.text.from_utf8([text.byte(i)]) ?? " "
+        let _ = terminal.put_str_clipped(mut screen.grid, x, y, 1, ch, if matched { hl } else { base })
+        x += 1
+    }
+}
+
+priv fn tui_mouse_scroll_step(mut scroll: u64, kind: u8, max_len: u64) {
+    if max_len <= 1 { return }
+    let last = max_len - 1
+    if kind == terminal.MOUSE_SCROLL_DOWN { scroll = std.num.min(last, scroll + 3) }
+    else if kind == terminal.MOUSE_SCROLL_UP { scroll = scroll.saturating_sub(3) }
 }
 
 priv fn tui_open_host() -> terminal.Host needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
@@ -710,11 +756,13 @@ priv fn tui_home_menu(stats: HomeStats, toast: str, color: bool) -> str
                 if y + 2 >= height { break }
                 let rx: u64 = 1
                 let active = i == cursor
-                tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
-                tui_put(mut screen, mut rx, y, "${i + 1}  ", if active { accent } else { muted })
-                tui_put(mut screen, mut rx, y, tui_pad_right(rows[i].0, 11), if active { bold_plain } else { plain })
+                let rbg = if active { pal.active_bg } else { terminal.Color.Default }
+                if active { tui_fill_row(mut screen, y, 1, cols.saturating_sub(1), rbg) }
+                tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, tui_on_bg(accent, rbg))
+                tui_put(mut screen, mut rx, y, "${i + 1}  ", tui_on_bg(if active { accent } else { muted }, rbg))
+                tui_put(mut screen, mut rx, y, tui_pad_right(rows[i].0, 11), tui_on_bg(if active { bold_plain } else { plain }, rbg))
                 if cols >= 52 {
-                    tui_put(mut screen, mut rx, y, "  ${rows[i].1}", if active { plain } else { muted })
+                    tui_put(mut screen, mut rx, y, "  ${rows[i].1}", tui_on_bg(if active { plain } else { muted }, rbg))
                 }
             }
             tui_hline(mut screen, height - 2, divider)
@@ -761,14 +809,17 @@ priv fn tui_home_menu(stats: HomeStats, toast: str, color: bool) -> str
 priv fn tui_select_one(title_text: str, subtitle: str, items: Vec<TuiItem>, is_root: bool, color: bool) -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if items.is_empty() { return "" }
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return "" }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let is_light = false
+    let screen = terminal.Screen.new(tui_look(color, is_light), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let cursor: u64 = 0
+    let last_top: u64 = 0
+    let last_cap: u64 = 1
+    let last_start_y: u64 = 3
     let tick: u64 = 0
     screen.dirty = true
     let max_name: u64 = 12
@@ -776,15 +827,17 @@ priv fn tui_select_one(title_text: str, subtitle: str, items: Vec<TuiItem>, is_r
         let w = item.name.char_count()
         if w > max_name { max_name = std.num.min(28u64, w) }
     }
-    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
-    let bold_plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_BOLD }
-    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
-    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
-    let brand = terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_BOLD }
+    let pal = tui_palette(color, is_light)
     loop {
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
+        let plain = pal.plain
+        let bold_plain = pal.bold_plain
+        let muted = pal.muted
+        let accent = pal.accent
+        let brand = pal.brand
+        let divider = pal.divider
         if cols < 28 || height < 9 {
             line(mut screen, 0, "q back · Resize terminal", muted)
         } else {
@@ -795,6 +848,9 @@ priv fn tui_select_one(title_text: str, subtitle: str, items: Vec<TuiItem>, is_r
             let start_y = div_y + 1
             let cap = height.saturating_sub(start_y + 2)
             let top = if cap == 0 { 0 } else { (cursor + 1).saturating_sub(cap) }
+            last_top = top
+            last_cap = cap
+            last_start_y = start_y
             let shown_n = std.num.min(cap, items.len().saturating_sub(top))
             let range_text = tui_scroll_range(top, shown_n, items.len())
             if subtitle.is_empty() {
@@ -804,20 +860,22 @@ priv fn tui_select_one(title_text: str, subtitle: str, items: Vec<TuiItem>, is_r
                 tui_put(mut screen, mut sx, 1, subtitle, muted)
                 tui_put_right(mut screen, 1, sx + 2, range_text, muted)
             }
-            tui_hline(mut screen, div_y, muted)
+            tui_hline(mut screen, div_y, divider)
             for i in top..std.num.min(items.len(), top + cap) {
                 let item = items[i]
                 let y = start_y + (i - top)
                 let rx: u64 = 1
                 let active = i == cursor
-                tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
-                tui_put(mut screen, mut rx, y, tui_clip_right(item.name, max_name), if active { bold_plain } else { plain })
+                let rbg = if active { pal.active_bg } else { terminal.Color.Default }
+                if active { tui_fill_row(mut screen, y, 1, cols.saturating_sub(1), rbg) }
+                tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, tui_on_bg(accent, rbg))
+                tui_put(mut screen, mut rx, y, tui_clip_right(item.name, max_name), tui_on_bg(if active { bold_plain } else { plain }, rbg))
                 if cols >= 54 && !item.detail.is_empty() {
-                    tui_put(mut screen, mut rx, y, "   ${item.detail}", if active { plain } else { muted })
+                    tui_put(mut screen, mut rx, y, "   ${item.detail}", tui_on_bg(if active { plain } else { muted }, rbg))
                 }
                 tui_put_badges(mut screen, mut rx, y, item.badge)
             }
-            tui_hline(mut screen, height - 2, muted)
+            tui_hline(mut screen, height - 2, divider)
             let max_jump = std.num.min(9u64, items.len())
             let leave_k = if is_root { "q" } else { "Esc" }
             let leave_l = if is_root { "quit" } else { "back" }
@@ -835,6 +893,27 @@ priv fn tui_select_one(title_text: str, subtitle: str, items: Vec<TuiItem>, is_r
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } {
+                is_light = light
+                pal = tui_palette(color, is_light)
+                screen.look = tui_look(color, is_light)
+                screen.dirty = true
+                continue
+            }
+            if event is .Mouse { kind, button, row, .. } {
+                if kind == terminal.MOUSE_SCROLL_DOWN {
+                    cursor = std.num.min(items.len() - 1, cursor + 3)
+                } else if kind == terminal.MOUSE_SCROLL_UP {
+                    cursor = cursor.saturating_sub(3)
+                } else if kind == terminal.MOUSE_PRESS && button == 0 {
+                    let ry = row.to_u64()
+                    if ry >= last_start_y && ry < last_start_y + last_cap {
+                        let idx = last_top + (ry - last_start_y)
+                        if idx < items.len() { return items[idx].key.clone() }
+                    }
+                }
+                continue
+            }
             let res = tui_select_step(mut cursor, event, items.len())
             if res == -2 { return "" }
             if res >= 0 { return items[res.to_u64()].key.clone() }
@@ -987,39 +1066,41 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
                     let picked = state.selected.contains(item.key)
                     let label = tui_clip_right(safe_label(item.name), max_name)
                     let rx: u64 = 1
-                    tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
+                    let rbg = if active { pal.active_bg } else { terminal.Color.Default }
+                    if active { tui_fill_row(mut screen, y, 1, list_w.saturating_sub(1), rbg) }
+                    tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, tui_on_bg(accent, rbg))
                     if state.show_blocked {
-                        tui_put(mut screen, mut rx, y, "· ", if active { warn } else { muted })
-                        tui_put(mut screen, mut rx, y, label, if active { bold_plain } else { plain })
+                        tui_put(mut screen, mut rx, y, "· ", tui_on_bg(if active { warn } else { muted }, rbg))
+                        tui_put_fuzzy(mut screen, mut rx, y, label, state.filter.trim(), tui_on_bg(if active { bold_plain } else { plain }, rbg), tui_on_bg(accent, rbg))
                         if rx + 3 < list_w {
-                            let _ = terminal.put_str_clipped(mut screen.grid, rx, y, list_w.saturating_sub(rx + 1), "   ${item.blocked}", if active { plain } else { muted })
+                            let _ = terminal.put_str_clipped(mut screen.grid, rx, y, list_w.saturating_sub(rx + 1), "   ${item.blocked}", tui_on_bg(if active { plain } else { muted }, rbg))
                         }
                     } else if in_read_only {
-                        tui_put(mut screen, mut rx, y, label, if active { bold_plain } else { plain })
+                        tui_put_fuzzy(mut screen, mut rx, y, label, state.filter.trim(), tui_on_bg(if active { bold_plain } else { plain }, rbg), tui_on_bg(accent, rbg))
                         if has_sizes && item.bytes > 0 {
-                            tui_put(mut screen, mut rx, y, "  ${pad(size(item.bytes), 9)}", if active { bold_plain } else { plain })
+                            tui_put(mut screen, mut rx, y, "  ${pad(size(item.bytes), 9)}", tui_on_bg(if active { bold_plain } else { plain }, rbg))
                         }
                         if !item.detail.is_empty() && rx + 3 < list_w {
-                            let _ = terminal.put_str_clipped(mut screen.grid, rx, y, list_w.saturating_sub(rx + 1), "   ${item.detail}", if active { plain } else { muted })
+                            let _ = terminal.put_str_clipped(mut screen.grid, rx, y, list_w.saturating_sub(rx + 1), "   ${item.detail}", tui_on_bg(if active { plain } else { muted }, rbg))
                         }
                     } else {
-                        tui_put(mut screen, mut rx, y, if picked { "● " } else { "○ " }, if picked { ok } else { muted })
-                        tui_put(mut screen, mut rx, y, label, if active { bold_plain } else if picked { accent } else { plain })
+                        tui_put(mut screen, mut rx, y, if picked { "● " } else { "○ " }, tui_on_bg(if picked { ok } else { muted }, rbg))
+                        tui_put_fuzzy(mut screen, mut rx, y, label, state.filter.trim(), tui_on_bg(if active { bold_plain } else if picked { accent } else { plain }, rbg), tui_on_bg(accent, rbg))
                         if show_bars {
-                            tui_put(mut screen, mut rx, y, "  ", muted)
-                            tui_bar_styled(mut screen, mut rx, y, item.bytes, max_bytes, 8, bar_fill, divider)
+                            tui_put(mut screen, mut rx, y, "  ", tui_on_bg(muted, rbg))
+                            tui_bar_styled(mut screen, mut rx, y, item.bytes, max_bytes, 8, tui_on_bg(bar_fill, rbg), tui_on_bg(divider, rbg))
                         }
                         if has_sizes {
                             let sz = "  ${pad(if item.bytes > 0 { size(item.bytes) } else { "—" }, 9)}"
-                            tui_put(mut screen, mut rx, y, sz, if active { bold_plain } else { plain })
+                            tui_put(mut screen, mut rx, y, sz, tui_on_bg(if active { bold_plain } else { plain }, rbg))
                         }
                         if show_group && !item.group.is_empty() && rx + 14 < list_w {
-                            tui_put(mut screen, mut rx, y, "  [${tui_pad_right(item.group, 9)}]", muted)
+                            tui_put(mut screen, mut rx, y, "  [${tui_pad_right(item.group, 9)}]", tui_on_bg(muted, rbg))
                         }
                         if !show_split && cols >= 92 && !item.detail.is_empty() {
-                            tui_put(mut screen, mut rx, y, "  ${item.detail}", if active { plain } else { muted })
+                            tui_put(mut screen, mut rx, y, "  ${item.detail}", tui_on_bg(if active { plain } else { muted }, rbg))
                         } else if !show_split && !show_bars && cols >= 70 && !item.detail.is_empty() {
-                            tui_put(mut screen, mut rx, y, "  ${item.detail}", if active { plain } else { muted })
+                            tui_put(mut screen, mut rx, y, "  ${item.detail}", tui_on_bg(if active { plain } else { muted }, rbg))
                         }
                         if !show_split { tui_put_badges(mut screen, mut rx, y, item.badge) }
                     }
@@ -1182,12 +1263,11 @@ priv fn tui_multi_select(title_text: str, items: Vec<TuiItem>, allow_all: bool, 
 
 priv fn tui_confirm(title_text: str, rows: Vec<(str, str)>, note: str, action_label: str, color: bool) -> bool
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return false }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
     let last_len: u64 = rows.len()
@@ -1241,6 +1321,8 @@ priv fn tui_confirm(title_text: str, rows: Vec<(str, str)>, note: str, action_la
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } { screen.look = tui_look(color, light); screen.dirty = true; continue }
+            if event is .Mouse { kind, .. } { tui_mouse_scroll_step(mut scroll, kind, last_len); continue }
             if event is .Key { code, kind, .. } {
                 if kind != terminal.KEY_RELEASE && last_len > 1 {
                     let last = last_len - 1
@@ -1279,12 +1361,11 @@ priv fn tui_confirm_mode_step(event: terminal.Event) -> str {
 
 priv fn tui_confirm_mode(title_text: str, rows: Vec<(str, str)>, note: str, count_label: str, color: bool) -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return "cancel" }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
     let last_len: u64 = rows.len()
@@ -1339,6 +1420,8 @@ priv fn tui_confirm_mode(title_text: str, rows: Vec<(str, str)>, note: str, coun
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } { screen.look = tui_look(color, light); screen.dirty = true; continue }
+            if event is .Mouse { kind, .. } { tui_mouse_scroll_step(mut scroll, kind, last_len); continue }
             if event is .Key { code, kind, .. } {
                 if kind != terminal.KEY_RELEASE && last_len > 1 {
                     let last = last_len - 1
@@ -1376,12 +1459,11 @@ priv fn tui_confirm_delete_step(event: terminal.Event) -> i8 {
 
 priv fn tui_confirm_delete(summary: str, color: bool) -> bool
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return false }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let tick: u64 = 0
     screen.dirty = true
@@ -1473,12 +1555,11 @@ priv fn tui_quick_step(mut scroll: u64, mut show_kept: bool, event: terminal.Eve
 priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes: u64,
                           summary_bar: str, color: bool, leftover_hint: str = "") -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return "done" }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
     let show_kept = false
@@ -1618,6 +1699,8 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } { screen.look = tui_look(color, light); screen.dirty = true; continue }
+            if event is .Mouse { kind, .. } { tui_mouse_scroll_step(mut scroll, kind, active_len); continue }
             let act = tui_quick_step(mut scroll, mut show_kept, event, !cleaned.is_empty(), !kept.is_empty(), active_len)
             if !act.is_empty() { return act }
         }
@@ -1626,12 +1709,11 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
 
 priv fn tui_view_lines(title_text: str, subtitle: str, rows: Vec<(str, str)>, color: bool)
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
     let last_len: u64 = rows.len()
@@ -1689,6 +1771,8 @@ priv fn tui_view_lines(title_text: str, subtitle: str, rows: Vec<(str, str)>, co
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } { screen.look = tui_look(color, light); screen.dirty = true; continue }
+            if event is .Mouse { kind, .. } { tui_mouse_scroll_step(mut scroll, kind, last_len); continue }
             if event is .Key { code, mods, kind, .. } {
                 if kind == terminal.KEY_RELEASE { continue }
                 if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return }
@@ -1743,12 +1827,11 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
                               total_staged: u64, total_followup: u64,
                               kept_data_paths: u64, color: bool) -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return "done" }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
     let tick: u64 = 0
@@ -1852,14 +1935,16 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } { screen.look = tui_look(color, light); screen.dirty = true; continue }
+            if event is .Mouse { kind, .. } { tui_mouse_scroll_step(mut scroll, kind, row_count); continue }
             let act = tui_uninstall_step(mut scroll, event, !staged.is_empty(), !followup.is_empty(), row_count)
             if !act.is_empty() { return act }
         }
     }
 }
 
-// Returns: "" = stay, "done", "admin", "manual", or "slim".
-priv fn tui_optimize_step(mut scroll: u64, event: terminal.Event, has_admin: bool, row_count: u64) -> str {
+// Returns: "" = stay, "done", "admin", "manual", "slim", or "ollama".
+priv fn tui_optimize_step(mut scroll: u64, event: terminal.Event, has_admin: bool, row_count: u64, has_ollama: bool = false) -> str {
     let .Key { code, mods, kind, .. } = event else { return "" }
     if kind == terminal.KEY_RELEASE { return "" }
     let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
@@ -1867,6 +1952,7 @@ priv fn tui_optimize_step(mut scroll: u64, event: terminal.Event, has_admin: boo
     if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || event.types('q') || event.types('Q') { return "done" }
     if !chord {
         if has_admin && (event.types('a') || event.types('A')) { return "admin" }
+        if has_ollama && (event.types('o') || event.types('O')) { return "ollama" }
         if event.types('m') || event.types('M') { return "manual" }
         if event.types('s') || event.types('S') { return "slim" }
     }
@@ -1886,14 +1972,13 @@ priv fn tui_optimize_step(mut scroll: u64, event: terminal.Event, has_admin: boo
 }
 
 priv fn tui_optimize_summary(checks: Vec<(str, str)>, results: Vec<(str, str)>,
-                             pending_admin_count: u64, subtitle: str, color: bool) -> str
+                             pending_admin_count: u64, subtitle: str, color: bool, has_ollama: bool = false) -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return "done" }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
     let last_len: u64 = results.len() + checks.len() + 4
@@ -1945,6 +2030,7 @@ priv fn tui_optimize_summary(checks: Vec<(str, str)>, results: Vec<(str, str)>,
             if pending_admin_count > 0 {
                 footer.push(("a", "admin ($pending_admin_count · 1 prompt)"))
             }
+            if has_ollama { footer.push(("o", "ollama")) }
             footer.push(("m", "manual tools"))
             footer.push(("s", "slim apps"))
             if wrapped.len() > cap { footer.push(("↑↓", "scroll")) }
@@ -1959,7 +2045,9 @@ priv fn tui_optimize_summary(checks: Vec<(str, str)>, results: Vec<(str, str)>,
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
-            let act = tui_optimize_step(mut scroll, event, pending_admin_count > 0, last_len)
+            if event is .Background { light, .. } { screen.look = tui_look(color, light); screen.dirty = true; continue }
+            if event is .Mouse { kind, .. } { tui_mouse_scroll_step(mut scroll, kind, last_len); continue }
+            let act = tui_optimize_step(mut scroll, event, pending_admin_count > 0, last_len, has_ollama)
             if !act.is_empty() { return act }
         }
     }
@@ -1977,12 +2065,11 @@ priv fn tui_confirm_uninstall_step(event: terminal.Event, has_data: bool) -> str
 priv fn tui_confirm_uninstall(title_text: str, rows: Vec<(str, str)>, note: str, count_label: str,
                               include_data: bool, data_summary: str, color: bool) -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return "cancel" }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
     let last_len: u64 = rows.len()
@@ -2050,6 +2137,8 @@ priv fn tui_confirm_uninstall(title_text: str, rows: Vec<(str, str)>, note: str,
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } { screen.look = tui_look(color, light); screen.dirty = true; continue }
+            if event is .Mouse { kind, .. } { tui_mouse_scroll_step(mut scroll, kind, last_len); continue }
             if event is .Key { code, kind, .. } {
                 if kind != terminal.KEY_RELEASE && last_len > 1 {
                     let last = last_len - 1
@@ -2096,12 +2185,11 @@ priv fn tui_protect_step(mut cursor: u64, event: terminal.Event, count: u64) -> 
 // Alt-screen single-line input prompt. Returns "" when cancelled or empty.
 priv fn tui_prompt_input(title_text: str, subtitle: str, color: bool, placeholder: str) -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return "" }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let value = ""
     let tick: u64 = 0

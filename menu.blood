@@ -1106,53 +1106,76 @@ priv fn clean_custom(home: str, dev: u64, ui: Screen) -> str
     let groups_map: Map<str, Vec<str>> = Map.new()
     let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
     let cutoff = std.sys.Clock.wall().ns - MONTH_NS
-    // 1. Developer caches
+    // 1–3. Scan dev caches, app/system caches and browsers in parallel for faster startup.
+    show_status(ui, "Scanning developer, app, system & browser caches…")
+    let open: Option<str> = if ps.trim().is_empty() { .None } else { open_files() }
+    let dgroups: Vec<DeskGroup> = []
+    let sgroups: Vec<DeskGroup> = []
+    let wgroups: Vec<WebGroup> = []
     let dev_keys: Vec<str> = []
     for key in DEV_KEYS { dev_keys.push(key.clone()) }
     for p in PRODUCTS { dev_keys.push("cache.${p.alias}"); dev_keys.push("logs.${p.alias}") }
-    for key in dev_keys {
-        let .Some(item) = cache_for(key) else { continue }
-        let rel = "${item.parent}/${item.leaf}"
-        show_status(ui, "Scanning $key…")
-        let seen: Set<u64> = Set.new()
-        let .Some(row) = inspect(home, dev, rel, cutoff, mut seen) else { continue }
-        let reason = if !row.issue.is_empty() { row.issue.clone() }
-            else if row_gaps(row) > 0 || (row.skipped > 0 && !linked_tree(key)) { omissions(row) }
-            else if (row.duplicates > 0 || row.linked > 0) && !linked_tree(key) { "Hard-linked files" }
-            else if row.files == 0 { "Empty" }
-            else if ps.trim().is_empty() { "Process check unavailable" }
-            else if busy(key, ps) { "Possible active tools" }
-            else { folder_block(home, dev, item) }
-        items.push(TuiItem { key: key.clone(), name: key.clone(), bytes: if row.measured { row.bytes } else { 0 }, detail: "~/$rel", blocked: reason, group: "Dev" })
+    let dev_items: Vec<TuiItem> = []
+    scope {
+        let t_desk = fork { desk_groups(home, dev, Screen {}, open, ps) }
+        let t_sys = fork { sys_groups(dev, Screen {}) }
+        let t_web = fork { web_groups(home, dev, Screen {}, open) }
+        for key in dev_keys {
+            let .Some(item) = cache_for(key) else { continue }
+            let rel = "${item.parent}/${item.leaf}"
+            let seen: Set<u64> = Set.new()
+            let .Some(row) = inspect(home, dev, rel, cutoff, mut seen) else { continue }
+            let reason = if !row.issue.is_empty() { row.issue.clone() }
+                else if row_gaps(row) > 0 || (row.skipped > 0 && !linked_tree(key)) { omissions(row) }
+                else if (row.duplicates > 0 || row.linked > 0) && !linked_tree(key) { "Hard-linked files" }
+                else if row.files == 0 { "Empty" }
+                else if ps.trim().is_empty() { "Process check unavailable" }
+                else if busy(key, ps) { "Possible active tools" }
+                else { folder_block(home, dev, item) }
+            let sz = if row.measured { row.bytes } else { 0 }
+            let pv = "Developer Cache\n\nPath\n  ~/$rel\n\nSize\n  ${size(sz)} (${row.files} files)"
+            if dev_index(key) is .Some(di) && !DEV_CACHES[di].note.is_empty() {
+                pv.push("\n\nNote\n  ${DEV_CACHES[di].note}")
+            }
+            if !reason.is_empty() { pv.push("\n\n! Kept in place\n  $reason") }
+            dev_items.push(TuiItem { key: key.clone(), name: key.clone(), bytes: sz, detail: "~/$rel", blocked: reason, group: "Dev", preview: pv })
+        }
+        dgroups = std.tasks.Task.join_ok(move t_desk)
+        sgroups = std.tasks.Task.join_ok(move t_sys)
+        wgroups = std.tasks.Task.join_ok(move t_web)
     }
-    // 2. App & system caches
-    show_status(ui, "Scanning app & system caches…")
-    let open: Option<str> = if ps.trim().is_empty() { .None } else { open_files() }
-    let dgroups = desk_groups(home, dev, Screen {}, open, ps)
+    for it in dev_items { items.push(it.clone()) }
     for i in 0..dgroups.len() {
         let g = dgroups[i]
         if g.bytes < DESK_SMALL { continue }
         let gkey = "grp.desk.$i"
         groups_map.insert(gkey.clone(), g.keys.clone())
-        items.push(TuiItem { key: gkey, name: g.owner.clone(), bytes: g.bytes, detail: DESK_KINDS[g.kind].label.clone(), blocked: g.reason.clone(), group: "Apps" })
+        let kind_lbl = DESK_KINDS[g.kind].label.clone()
+        let pv = "App $kind_lbl\n\nOwner\n  ${g.owner}\n\nSize\n  ${size(g.bytes)} (${g.keys.len()} folder${if g.keys.len() == 1 { "" } else { "s" }})"
+        if !g.reason.is_empty() { pv.push("\n\n! Kept in place\n  ${g.reason}") }
+        else { pv.push("\n\nSafe to stage; app rebuilds caches automatically.") }
+        items.push(TuiItem { key: gkey, name: g.owner.clone(), bytes: g.bytes, detail: kind_lbl, blocked: g.reason.clone(), group: "Apps", preview: pv })
     }
-    let sgroups = sys_groups(dev, Screen {})
     for i in 0..sgroups.len() {
         let g = sgroups[i]
         if g.bytes < DESK_SMALL { continue }
         let gkey = "grp.sys.$i"
         groups_map.insert(gkey.clone(), g.keys.clone())
-        items.push(TuiItem { key: gkey, name: "/${DESK_KINDS[g.kind].parent}/${g.owner}", bytes: g.bytes, detail: "system ${DESK_KINDS[g.kind].label}", badge: "password", group: "Apps" })
+        let kind_lbl = DESK_KINDS[g.kind].label.clone()
+        let path_lbl = "/${DESK_KINDS[g.kind].parent}/${g.owner}"
+        let pv = "System $kind_lbl\n\nPath\n  $path_lbl\n\nSize\n  ${size(g.bytes)} (${g.keys.len()} folder${if g.keys.len() == 1 { "" } else { "s" }})\n\n! Admin-owned\n  Requires password once to stage or restore."
+        items.push(TuiItem { key: gkey, name: path_lbl, bytes: g.bytes, detail: "system $kind_lbl", badge: "password", group: "Apps", preview: pv })
     }
-    // 3. Browser caches
-    show_status(ui, "Scanning browsers…")
-    let wgroups = web_groups(home, dev, Screen {}, open)
     for i in 0..wgroups.len() {
         let g = wgroups[i]
         let gkey = "grp.web.$i"
         groups_map.insert(gkey.clone(), g.keys.clone())
+        let bname = WEB_BROWSERS[g.browser].name.clone()
         let reason = if !g.reason.is_empty() { g.reason.clone() } else if g.keys.is_empty() { "Unreadable" } else { "" }
-        items.push(TuiItem { key: gkey, name: WEB_BROWSERS[g.browser].name.clone(), bytes: g.bytes, detail: "${g.profiles} profile${if g.profiles == 1 { "" } else { "s" }}", blocked: reason, group: "Browsers" })
+        let pv = "Browser Cache\n\nBrowser\n  $bname\n\nProfiles\n  ${g.profiles}\n\nSize\n  ${size(g.bytes)} (${g.keys.len()} cache folder${if g.keys.len() == 1 { "" } else { "s" }})"
+        if !reason.is_empty() { pv.push("\n\n! Kept in place\n  $reason") }
+        else { pv.push("\n\nCookies, logins, history and bookmarks stay untouched.") }
+        items.push(TuiItem { key: gkey, name: bname, bytes: g.bytes, detail: "${g.profiles} profile${if g.profiles == 1 { "" } else { "s" }}", blocked: reason, group: "Browsers", preview: pv })
     }
     clear_status(ui)
     // Lazy-load Projects and Installers only when the user actually tabs into them
@@ -1180,7 +1203,9 @@ priv fn clean_custom(home: str, dev: u64, ui: Screen) -> str
                 for p in project_list(home, dev, home, Screen {}, mut pfound) {
                     if p.row.bytes < PROJECT_SMALL { continue }
                     let age = if p.idle == 0 { "today" } else if p.idle == 1 { "1d idle" } else { "${p.idle}d idle" }
-                    items.push(TuiItem { key: p.item.key.clone(), name: "${p.item.parent}/${p.item.leaf}", bytes: p.row.bytes, detail: age, blocked: p.reason.clone(), group: "Projects" })
+                    let pv = "Project Build Cache\n\nPath\n  ~/${p.item.parent}/${p.item.leaf}\n\nSize\n  ${size(p.row.bytes)}\n\nLast active\n  $age"
+                    if !p.reason.is_empty() { pv.push("\n\n! Kept in place\n  ${p.reason}") }
+                    items.push(TuiItem { key: p.item.key.clone(), name: "${p.item.parent}/${p.item.leaf}", bytes: p.row.bytes, detail: age, blocked: p.reason.clone(), group: "Projects", preview: pv })
                 }
                 clear_status(ui)
             } else if tab_name == "Installers" && offline_only() {
@@ -1188,7 +1213,9 @@ priv fn clean_custom(home: str, dev: u64, ui: Screen) -> str
                 let shelf = find_installers(home, dev, Screen {})
                 for it in shelf.items {
                     let age = if it.days == 0 { "today" } else if it.days == 1 { "1d old" } else { "${it.days}d old" }
-                    items.push(TuiItem { key: it.key.clone(), name: safe_label(it.rel), bytes: it.bytes, detail: "${it.kind} · $age", blocked: it.reason.clone(), group: "Installers" })
+                    let pv = "Installer Archive\n\nPath\n  ~/${safe_label(it.rel)}\n\nKind\n  ${it.kind}\n\nSize\n  ${size(it.bytes)}\n\nAge\n  $age"
+                    if !it.reason.is_empty() { pv.push("\n\n! Kept in place\n  ${it.reason}") }
+                    items.push(TuiItem { key: it.key.clone(), name: safe_label(it.rel), bytes: it.bytes, detail: "${it.kind} · $age", blocked: it.reason.clone(), group: "Installers", preview: pv })
                 }
                 clear_status(ui)
             }
@@ -1478,6 +1505,13 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
     let lines: Vec<(str, str)> = []
     let total: u64 = 0
     let needs_admin = false
+    let peer_apps: Vec<str> = []
+    let peer_listing = Review { id: "" }
+    for dir in ["/Applications", "$home/Applications"] {
+        for entry in entries(dir, mut peer_listing) {
+            if entry.ends_with(".app") { peer_apps.push("$dir/$entry") }
+        }
+    }
     let running_apps: Vec<(str, str, str)> = []
     let candidates: Vec<str> = []
     for k in picked { candidates.push(k.clone()) }
@@ -1532,6 +1566,11 @@ priv fn remove_verified_keys(home: str, dev: u64, picked: Vec<str>, ui: Screen) 
             let data_count: u64 = 0
             for f in first.findings { if f.kind == "Personal" || f.kind == "Settings" || f.kind == "Review" { data_count += 1 } }
             let data_keys = app_associated_data_keys(home, first)
+            for g in exclusive_group_containers(home, app_path, peer_apps) {
+                if orphan_data_item("Group Containers/$g", true) is .Some(it) {
+                    if !data_keys.contains(it.key) { data_keys.push(it.key) }
+                }
+            }
             let data_bytes = if data_keys.is_empty() { 0u64 } else { measure_data_keys(home, dev, data_keys) }
             let is_admin = admin_owned(app_path) || svc_keys.any { k => svc_admin(k) }
             if is_admin { needs_admin = true }
@@ -1922,6 +1961,7 @@ priv fn optimize_unified(home: str, dev: u64, ui: Screen) -> str
         check_rows.push((mark, "  $icon ${tui_pad_right(c.name, 16)} ${c.text}"))
     }
     let (auto_results, pending_admin) = run_auto_upkeep(tasks, has_snapshots)
+    let ollama_models = ollama_models_summary()
     clear_status(ui)
     loop {
         let applied_n: u64 = 0
@@ -1936,9 +1976,36 @@ priv fn optimize_unified(home: str, dev: u64, ui: Screen) -> str
             res_rows.push((tag, "  $icon ${r.name}  ·  ${r.detail}"))
         }
         let sub = "✓ $applied_n applied · $ok_n health ok · ! $note_n attention"
-        let act = tui_optimize_summary(check_rows, res_rows, pending_admin.len(), sub, ui.color)
+        let act = tui_optimize_summary(check_rows, res_rows, pending_admin.len(), sub, ui.color, !ollama_models.is_empty())
         if act == "done" {
             return if applied_n > 0 { "✓ Optimized Mac ($applied_n applied)" } else { "" }
+        }
+        if act == "ollama" && !ollama_models.is_empty() {
+            let oitems: Vec<TuiItem> = []
+            for m in ollama_models {
+                oitems.push(TuiItem {
+                    key: m.0.clone(), name: m.0.clone(), detail: m.1.clone(),
+                    preview: "Ollama Local Model\n\nName\n  ${m.0}\n\nSize\n  ${m.1}\n\nRemoves via `ollama rm` so shared content-addressed blobs stay safe.",
+                })
+            }
+            let opicked = tui_multi_select("Remove Ollama models", oitems, false, ui.color)
+            if !opicked.is_empty() {
+                let orows: Vec<(str, str)> = []
+                for nm in opicked { orows.push(("warn", "  · ollama rm $nm")) }
+                if tui_confirm("Remove ${opicked.len()} Ollama model${if opicked.len() == 1 { "" } else { "s" }}?", orows, "Uses the official `ollama rm` CLI. Shared layers stay intact.", "remove models", ui.color) {
+                    let removed_n: u64 = 0
+                    for nm in opicked {
+                        if ollama_rm_model(nm) {
+                            removed_n += 1
+                            auto_results.push(AutoResult { key: "ollama", name: "Removed Ollama model $nm", status: "ok", detail: "Removed via ollama rm" })
+                        } else {
+                            auto_results.push(AutoResult { key: "ollama", name: "Ollama model $nm", status: "failed", detail: "ollama rm failed" })
+                        }
+                    }
+                    ollama_models = ollama_models_summary()
+                }
+            }
+            continue
         }
         if act == "admin" && !pending_admin.is_empty() {
             let reason = Tuner.admin_ready()

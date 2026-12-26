@@ -108,3 +108,24 @@ test "find_duplicates, dedup_group_apfs and fast_remove_tree work safely on temp
         assert std.sys.Fs.read_text(outside)? == "safe"
     }
 }
+
+test "tui_fuzzy_positions, treemap_hit and ollama_name_ok validate accurately" {
+    assert tui_fuzzy_positions("", "ChatGPT.app").is_empty()
+    assert tui_fuzzy_positions("xyz", "ChatGPT.app").is_empty()
+    assert tui_fuzzy_positions("cgpt", "ChatGPT.app") == [0u64, 4u64, 5u64, 6u64]
+    assert tui_fuzzy_positions("dg", "DataGrip.app") == [0u64, 4u64]
+
+    let cells = treemap_layout([(0u64, "Big", 700u64), (1u64, "Small", 300u64)], TmRect { x: 1, y: 4, w: 40, h: 12 })
+    assert cells.len() == 2
+    assert treemap_hit(cells, cells[0].rect.x + 1, cells[0].rect.y + 1) == .Some(0)
+    assert treemap_hit(cells, cells[1].rect.x + 1, cells[1].rect.y + 1) == .Some(1)
+    assert treemap_hit(cells, 0, 0) is .None
+
+    assert ollama_name_ok("llama3.2:latest")
+    assert ollama_name_ok("qwen2.5-coder:7b")
+    assert ollama_name_ok("hf.co/org/model:q4")
+    assert !ollama_name_ok("")
+    assert !ollama_name_ok("-rm")
+    assert !ollama_name_ok("a b")
+    assert !ollama_name_ok("foo;rm")
+}

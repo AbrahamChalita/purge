@@ -322,6 +322,9 @@ test "tui_optimize_step, tui_confirm_uninstall_step and tui_protect_step handle 
     assert tui_optimize_step(mut scroll, key_ev('a', 0), false, 5).is_empty()
     assert tui_optimize_step(mut scroll, key_ev('a', 0), true, 5) == "admin"
     assert tui_optimize_step(mut scroll, key_ev('A', 0), true, 5) == "admin"
+    assert tui_optimize_step(mut scroll, key_ev('o', 0), false, 5).is_empty()
+    assert tui_optimize_step(mut scroll, key_ev('o', 0), false, 5, true) == "ollama"
+    assert tui_optimize_step(mut scroll, key_ev('O', 0), false, 5, true) == "ollama"
     assert tui_optimize_step(mut scroll, key_ev('m', 0), false, 5) == "manual"
     assert tui_optimize_step(mut scroll, key_ev('s', 0), false, 5) == "slim"
     assert tui_optimize_step(mut scroll, key_ev('j', 0), false, 3).is_empty() && scroll == 1
