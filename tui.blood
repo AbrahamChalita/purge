@@ -39,17 +39,204 @@ priv struct TuiPickResult {
     show_blocked: bool = false,
 }
 
-// Proportional inline bar (█ / ░). Empty when max_bytes is 0 or width is 0.
-priv fn tui_bar(bytes: u64, max_bytes: u64, width: u64) -> str {
-    if max_bytes == 0 || width == 0 { return "" }
+@derive(Copy)
+priv struct HomeStats {
+    total_bytes: u64 = 0,
+    free_bytes: u64 = 0,
+    staged_count: u64 = 0,
+    staged_bytes: u64 = 0,
+    staged_ok: bool = true,
+}
+
+// Overflow-safe filled block count for proportional inline bars.
+priv fn tui_bar_filled(bytes: u64, max_bytes: u64, width: u64) -> u64 {
+    if max_bytes == 0 || width == 0 { return 0 }
     let capped = std.num.min(bytes, max_bytes)
-    let filled = if capped == 0 { 0u64 } else if max_bytes > std.u64.MAX / width {
+    if capped == 0 { 0u64 } else if max_bytes > std.u64.MAX / width {
         capped / (max_bytes / width)
     } else {
         let raw = (capped * width + max_bytes / 2) / max_bytes
         if raw == 0 { 1 } else { std.num.min(width, raw) }
     }
+}
+
+// Proportional inline bar (█ / ░). Empty when max_bytes is 0 or width is 0.
+priv fn tui_bar(bytes: u64, max_bytes: u64, width: u64) -> str {
+    if max_bytes == 0 || width == 0 { return "" }
+    let filled = tui_bar_filled(bytes, max_bytes, width)
     "${std.text.repeat("█", filled)}${std.text.repeat("░", width.saturating_sub(filled))}"
+}
+
+// Overflow-safe used percentage (0..=100) from total and free bytes.
+priv fn tui_disk_used_pct(total_bytes: u64, free_bytes: u64) -> u64 {
+    if total_bytes == 0 { return 0 }
+    let used = total_bytes.saturating_sub(free_bytes)
+    if used >= total_bytes { return 100 }
+    if total_bytes > std.u64.MAX / 100 {
+        std.num.min(100u64, used / (total_bytes / 100))
+    } else {
+        std.num.min(100u64, (used * 100 + total_bytes / 2) / total_bytes)
+    }
+}
+
+// Scroll position indicator shown on the right of the tab bar when lists scroll.
+priv fn tui_scroll_range(top: u64, shown_count: u64, total: u64) -> str {
+    if total == 0 || shown_count >= total { return "" }
+    "${top + 1}–${std.num.min(total, top + shown_count)} of $total"
+}
+
+// Semantic style kind for item badges.
+priv fn tui_badge_kind(badge: str) -> str {
+    let key = std.text.ascii_lower_str(badge.trim())
+    match key {
+        "running" => "warn",
+        "password" => "danger",
+        "login item" => "accent",
+        "app data" => "ok",
+        _ => "muted",
+    }
+}
+
+// Word-wrap a single line to at most `width` chars, preserving leading spaces
+// and hard-splitting unbroken tokens (such as long paths) by Unicode scalar.
+priv fn tui_wrap_line(text: str, width: u64) -> Vec<str> {
+    if text.is_empty() { return [""] }
+    if width <= 4 || text.char_count() <= width { return [text.clone()] }
+    let indent_len: u64 = 0
+    for ch in text.chars() {
+        if ch == ' ' { indent_len += 1 } else { break }
+    }
+    let max_indent = width / 3
+    if indent_len > max_indent { indent_len = max_indent }
+    let indent = std.text.repeat(" ", indent_len)
+    let rem = text[indent_len..text.len()].clone()
+    let inner_w = std.num.max(4u64, width.saturating_sub(indent_len))
+    let out: Vec<str> = []
+    let cur = ""
+    let cur_w: u64 = 0
+    for raw_word in rem.split(" ") {
+        if raw_word.is_empty() { continue }
+        let ww = raw_word.char_count()
+        if ww > inner_w {
+            if cur_w > 0 {
+                out.push("$indent$cur")
+                cur = ""
+                cur_w = 0
+            }
+            let chunk = ""
+            let cw: u64 = 0
+            for ch in raw_word.chars() {
+                if cw >= inner_w {
+                    out.push("$indent$chunk")
+                    chunk = ""
+                    cw = 0
+                }
+                chunk.push_char(ch)
+                cw += 1
+            }
+            if cw > 0 {
+                cur = move chunk
+                cur_w = cw
+            }
+        } else if cur_w == 0 {
+            cur = raw_word.clone()
+            cur_w = ww
+        } else if cur_w + 1 + ww <= inner_w {
+            cur.push(" $raw_word")
+            cur_w += 1 + ww
+        } else {
+            out.push("$indent$cur")
+            cur = raw_word.clone()
+            cur_w = ww
+        }
+    }
+    if cur_w > 0 { out.push("$indent$cur") }
+    if out.is_empty() { out.push(indent) }
+    move out
+}
+
+priv fn tui_wrap_rows(rows: Vec<(str, str)>, width: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for row in rows {
+        let parts = tui_wrap_line(row.1, width)
+        for part in parts {
+            out.push((row.0.clone(), part.clone()))
+        }
+    }
+    move out
+}
+
+priv fn tui_put(mut screen: terminal.Screen, mut x: u64, y: u64, text: str, style: terminal.Style) {
+    let cols = screen.cols.to_u64()
+    if y >= screen.rows.to_u64() || x + 1 >= cols || text.is_empty() { return }
+    let avail = cols.saturating_sub(x + 1)
+    let _ = terminal.put_str_clipped(mut screen.grid, x, y, avail, text, style)
+    x += std.num.min(avail, text.char_count())
+}
+
+priv fn tui_hline(mut screen: terminal.Screen, y: u64, style: terminal.Style) {
+    let w = screen.cols.to_u64().saturating_sub(2)
+    if w == 0 { return }
+    line(mut screen, y, std.text.repeat("─", w), style)
+}
+
+priv fn tui_put_right(mut screen: terminal.Screen, y: u64, min_x: u64, text: str, style: terminal.Style) {
+    if text.is_empty() || y >= screen.rows.to_u64() { return }
+    let cols = screen.cols.to_u64()
+    let tw = text.char_count()
+    if tw + 1 >= cols { return }
+    let x = cols.saturating_sub(tw + 1)
+    if x < min_x { return }
+    let _ = terminal.put_str_clipped(mut screen.grid, x, y, tw, text, style)
+}
+
+priv fn tui_bar_styled(mut screen: terminal.Screen, mut x: u64, y: u64, bytes: u64, max_bytes: u64,
+                       width: u64, fill_style: terminal.Style, empty_style: terminal.Style) {
+    if max_bytes == 0 || width == 0 { return }
+    let filled = tui_bar_filled(bytes, max_bytes, width)
+    if filled > 0 { tui_put(mut screen, mut x, y, std.text.repeat("█", filled), fill_style) }
+    let rest = width.saturating_sub(filled)
+    if rest > 0 { tui_put(mut screen, mut x, y, std.text.repeat("░", rest), empty_style) }
+}
+
+priv fn tui_badge_style(part: str) -> terminal.Style {
+    match tui_badge_kind(part) {
+        "warn" => terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE },
+        "danger" => terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_NONE },
+        "accent" => terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_NONE },
+        "ok" => terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE },
+        _ => terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM },
+    }
+}
+
+priv fn tui_put_badges(mut screen: terminal.Screen, mut x: u64, y: u64, badge: str) {
+    if badge.is_empty() { return }
+    let dim = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let parts = badge.split(" · ")
+    tui_put(mut screen, mut x, y, "  · ", dim)
+    for i in 0..parts.len() {
+        if i > 0 { tui_put(mut screen, mut x, y, " · ", dim) }
+        let piece = parts[i].trim()
+        tui_put(mut screen, mut x, y, piece, tui_badge_style(piece))
+    }
+}
+
+priv fn tui_keybar(mut screen: terminal.Screen, y: u64, pairs: Vec<(str, str)>,
+                   key_style: terminal.Style, label_style: terminal.Style) {
+    let cols = screen.cols.to_u64()
+    if y >= screen.rows.to_u64() || cols < 4 { return }
+    let max_x = cols.saturating_sub(1)
+    let x: u64 = 1
+    for i in 0..pairs.len() {
+        let key = pairs[i].0
+        let lbl = pairs[i].1
+        let gap: u64 = if i == 0 { 0 } else { 2 }
+        let need = gap + key.char_count() + (if lbl.is_empty() { 0u64 } else { 1 + lbl.char_count() })
+        if i > 0 && x + need > max_x { break }
+        if i > 0 { tui_put(mut screen, mut x, y, "  ", label_style) }
+        tui_put(mut screen, mut x, y, key, key_style)
+        if !lbl.is_empty() { tui_put(mut screen, mut x, y, " $lbl", label_style) }
+    }
 }
 
 priv fn tui_tab_matches(item_group: str, tabs: Vec<str>, tab_idx: u64) -> bool {
@@ -316,8 +503,8 @@ priv fn tui_clip_right(text: str, width: u64) -> str {
     move out
 }
 
-// Streamlined 5-item home screen with live subtitle, optional toast, and footer hotkeys.
-priv fn tui_home_menu(subtitle: str, toast: str, staged_count: u64, color: bool) -> str
+// Streamlined 5-item home screen with disk usage bar, staged recovery pill, hairline rules, and keycap footer.
+priv fn tui_home_menu(stats: HomeStats, toast: str, color: bool) -> str
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
     defer { let _ = terminal.Host.close(move host) }
@@ -337,42 +524,76 @@ priv fn tui_home_menu(subtitle: str, toast: str, staged_count: u64, color: bool)
         ("Status", "Live CPU, memory, disk & network"),
     ]
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let bold_plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_BOLD }
     let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
     let brand = terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_BOLD }
     let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
-    let active_row = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_REVERSE }
+    let ok_plain = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn_plain = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE }
+    let danger_plain = terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_NONE }
     loop {
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
-        if cols < 28 || height < 9 {
+        if cols < 28 || height < 11 {
             line(mut screen, 0, "◆ Purge · Q quit", brand)
         } else {
-            let title_line = if cols >= 44 {
-                "◆ PURGE${std.text.repeat(" ", cols.saturating_sub(18))}v$VERSION"
+            let x0: u64 = 1
+            tui_put(mut screen, mut x0, 0, "◆ PURGE", brand)
+            tui_put_right(mut screen, 0, x0 + 2, "v$VERSION", muted)
+            if stats.total_bytes > 0 {
+                let pct = tui_disk_used_pct(stats.total_bytes, stats.free_bytes)
+                let fill_style = if pct < 75 { ok_plain } else if pct < 90 { warn_plain } else { danger_plain }
+                let bar_w: u64 = if cols >= 68 { 20 } else { 12 }
+                let dx: u64 = 1
+                tui_put(mut screen, mut dx, 1, "Disk  ", muted)
+                tui_bar_styled(mut screen, mut dx, 1, stats.total_bytes.saturating_sub(stats.free_bytes), stats.total_bytes, bar_w, fill_style, muted)
+                tui_put(mut screen, mut dx, 1, "  ${pct}% used · ${size(stats.free_bytes)} free", plain)
             } else {
-                "◆ PURGE  v$VERSION"
+                line(mut screen, 1, "macOS cleanup · everything undoable", muted)
             }
-            line(mut screen, 0, title_line, brand)
-            line(mut screen, 1, subtitle, muted)
-            let start_y: u64 = 3
-            if !toast.is_empty() && height >= 12 {
-                line(mut screen, 2, toast, if toast.starts_with("!") { accent } else { ok })
-                start_y = 4
+            let div_y: u64 = 3
+            if !toast.is_empty() && height < 13 {
+                line(mut screen, 2, toast, if toast.starts_with("!") { warn } else { ok })
+            } else {
+                let sx: u64 = 1
+                if !stats.staged_ok {
+                    tui_put(mut screen, mut sx, 2, "! recovery unread", warn)
+                } else if stats.staged_count > 0 {
+                    tui_put(mut screen, mut sx, 2, "● ${stats.staged_count} staged (${size(stats.staged_bytes)})", accent)
+                    tui_put(mut screen, mut sx, 2, "  ·  press R to undo, trash or delete", muted)
+                } else {
+                    tui_put(mut screen, mut sx, 2, "✓ 0 staged", ok_plain)
+                    tui_put(mut screen, mut sx, 2, "  ·  everything undoable", muted)
+                }
+                if !toast.is_empty() && height >= 13 {
+                    line(mut screen, 3, toast, if toast.starts_with("!") { warn } else { ok })
+                    div_y = 4
+                }
             }
+            tui_hline(mut screen, div_y, muted)
+            let start_y = div_y + 1
             for i in 0..rows.len() {
                 let y = start_y + i
-                if y + 2 > height { break }
-                let mark = if i == cursor { "›" } else { " " }
-                let name = tui_pad_right(rows[i].0, 11)
-                let desc = if cols >= 52 { "  ${rows[i].1}" } else { "" }
-                line(mut screen, y, "$mark ${i + 1}  $name$desc", if i == cursor { active_row } else { plain })
+                if y + 2 >= height { break }
+                let rx: u64 = 1
+                let active = i == cursor
+                tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
+                tui_put(mut screen, mut rx, y, "${i + 1}  ", if active { accent } else { muted })
+                tui_put(mut screen, mut rx, y, tui_pad_right(rows[i].0, 11), if active { bold_plain } else { plain })
+                if cols >= 52 {
+                    tui_put(mut screen, mut rx, y, "  ${rows[i].1}", if active { plain } else { muted })
+                }
             }
-            let rec_label = if staged_count > 0 { "R Recovery ($staged_count)" } else { "R Recovery" }
-            let help = if cols < 74 { "↑↓  Enter  C Custom  $rec_label  P  U  Q" }
-                else { "↑↓ move   Enter open   C Custom   $rec_label   P Protect   U Update   Q Quit" }
-            line(mut screen, height - 1, help, accent)
+            tui_hline(mut screen, height - 2, muted)
+            let rec_lbl = if stats.staged_count > 0 { "recovery (${stats.staged_count})" } else { "recovery" }
+            let footer: Vec<(str, str)> = [
+                ("↑↓", "move"), ("Enter", "open"), ("C", "custom"),
+                ("R", rec_lbl), ("P", "protect"), ("U", "update"), ("Q", "quit"),
+            ]
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -408,36 +629,54 @@ priv fn tui_select_one(title_text: str, subtitle: str, items: Vec<TuiItem>, is_r
         if w > max_name { max_name = std.num.min(28u64, w) }
     }
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let bold_plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_BOLD }
     let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
     let brand = terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_BOLD }
-    let active_row = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_REVERSE }
     loop {
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
-        if cols < 28 || height < 8 {
+        if cols < 28 || height < 9 {
             line(mut screen, 0, "q back · Resize terminal", muted)
         } else {
             let header = if is_root { "◆ Purge   v$VERSION" } else { "◆ Purge  /  $title_text" }
-            line(mut screen, 0, header, if is_root { brand } else { accent })
-            let start_y: u64 = if subtitle.is_empty() { 2 } else { line(mut screen, 1, subtitle, muted); 3 }
+            let hx: u64 = 1
+            tui_put(mut screen, mut hx, 0, header, if is_root { brand } else { accent })
+            let div_y: u64 = if subtitle.is_empty() { 1 } else { 2 }
+            let start_y = div_y + 1
             let cap = height.saturating_sub(start_y + 2)
             let top = if cap == 0 { 0 } else { (cursor + 1).saturating_sub(cap) }
+            let shown_n = std.num.min(cap, items.len().saturating_sub(top))
+            let range_text = tui_scroll_range(top, shown_n, items.len())
+            if subtitle.is_empty() {
+                tui_put_right(mut screen, 0, hx + 2, range_text, muted)
+            } else {
+                let sx: u64 = 1
+                tui_put(mut screen, mut sx, 1, subtitle, muted)
+                tui_put_right(mut screen, 1, sx + 2, range_text, muted)
+            }
+            tui_hline(mut screen, div_y, muted)
             for i in top..std.num.min(items.len(), top + cap) {
                 let item = items[i]
                 let y = start_y + (i - top)
-                let mark = if i == cursor { "›" } else { " " }
-                let label = tui_clip_right(item.name, max_name)
-                let extra = if cols >= 54 && !item.detail.is_empty() { "   ${item.detail}" } else { "" }
-                let badge = if item.badge.is_empty() { "" } else { "  ·  ${item.badge}" }
-                line(mut screen, y, "$mark $label$extra$badge", if i == cursor { active_row } else { plain })
+                let rx: u64 = 1
+                let active = i == cursor
+                tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
+                tui_put(mut screen, mut rx, y, tui_clip_right(item.name, max_name), if active { bold_plain } else { plain })
+                if cols >= 54 && !item.detail.is_empty() {
+                    tui_put(mut screen, mut rx, y, "   ${item.detail}", if active { plain } else { muted })
+                }
+                tui_put_badges(mut screen, mut rx, y, item.badge)
             }
+            tui_hline(mut screen, height - 2, muted)
             let max_jump = std.num.min(9u64, items.len())
-            let leave = if is_root { "q quit" } else { "Esc back" }
-            let help = if cols < 48 { "↑↓  Enter  $leave" }
-                else { "↑↓ move   Enter open   1–$max_jump jump   $leave" }
-            line(mut screen, height - 1, help, accent)
+            let leave_k = if is_root { "q" } else { "Esc" }
+            let leave_l = if is_root { "quit" } else { "back" }
+            let footer: Vec<(str, str)> = [
+                ("↑↓", "move"), ("Enter", "open"), ("1–$max_jump", "jump"), (leave_k, leave_l),
+            ]
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -497,15 +736,17 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
     let tick: u64 = 0
     screen.dirty = true
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let bold_plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_BOLD }
     let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let bar_fill = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_NONE }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
     let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
-    let active_row = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_REVERSE }
     loop {
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
-        if cols < 28 || height < 9 {
+        if cols < 28 || height < 10 {
             line(mut screen, 0, "q back · Resize terminal", warn)
         } else {
             let blocked_count: u64 = 0
@@ -515,36 +756,53 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
             let sel_bytes: u64 = 0
             for item in items { if state.selected.contains(item.key) { sel_bytes = sel_bytes.saturating_add(item.bytes) } }
             let has_sizes = items.any { item => item.bytes > 0 }
-            let header = if state.show_blocked {
-                "◆ Purge  /  $title_text  ·  Kept in place ($blocked_count)"
-            } else if state.selected.len() == 0 {
-                if subtitle.is_empty() { "◆ Purge  /  $title_text" } else { "◆ Purge  /  $title_text   ·   $subtitle" }
-            } else if has_sizes {
-                "◆ Purge  /  $title_text   ·   ${state.selected.len()} selected · ${size(sel_bytes)}"
+            let hx: u64 = 1
+            if state.show_blocked {
+                tui_put(mut screen, mut hx, 0, "◆ Purge  /  $title_text  ·  Kept in place ($blocked_count)", warn)
             } else {
-                "◆ Purge  /  $title_text   ·   ${state.selected.len()} selected"
+                tui_put(mut screen, mut hx, 0, "◆ Purge  /  $title_text", accent)
+                if state.selected.len() > 0 {
+                    let sel_text = if has_sizes {
+                        "   ·   ${state.selected.len()} selected · ${size(sel_bytes)}"
+                    } else {
+                        "   ·   ${state.selected.len()} selected"
+                    }
+                    tui_put(mut screen, mut hx, 0, sel_text, ok)
+                } else if !subtitle.is_empty() {
+                    tui_put(mut screen, mut hx, 0, "   ·   $subtitle", muted)
+                }
             }
-            line(mut screen, 0, header, if state.show_blocked { warn } else { accent })
             let shown = tui_visible_tabbed(items, state, tabs)
-            let start_y: u64 = 2
+            let start_y: u64 = 3
+            let cap = height.saturating_sub(start_y + 2)
+            if !shown.is_empty() && state.cursor >= shown.len() { state.cursor = shown.len() - 1 }
+            let top = if cap == 0 || shown.is_empty() { 0 } else { (state.cursor + 1).saturating_sub(cap) }
+            let shown_n = std.num.min(cap, shown.len().saturating_sub(top))
+            let range_text = tui_scroll_range(top, shown_n, shown.len())
             if state.typing || !state.filter.is_empty() {
-                line(mut screen, 1, "/${state.filter}${if state.typing { "▏" } else { "" }}   ${shown.len()} matches", accent)
-                start_y = 3
+                let fx: u64 = 1
+                tui_put(mut screen, mut fx, 1, "/${state.filter}${if state.typing { "▏" } else { "" }}", accent)
+                tui_put(mut screen, mut fx, 1, "   ${shown.len()} match${if shown.len() == 1 { "" } else { "es" }}", muted)
+                tui_put_right(mut screen, 1, fx + 2, range_text, muted)
             } else if !tabs.is_empty() {
                 let end_x = tui_render_tabs(mut screen, 1, tabs, state.tab, cols)
                 if !state.show_blocked && blocked_count > 0 {
                     let hint = "  ($blocked_count kept · b)"
                     let hw = hint.char_count()
                     if end_x + hw + 1 < cols {
-                        let _ = terminal.put_str_clipped(mut screen.grid, end_x, 1, cols.saturating_sub(end_x + 1), hint, muted)
+                        tui_put(mut screen, mut end_x, 1, hint, muted)
                     }
                 }
-                start_y = 3
+                tui_put_right(mut screen, 1, end_x + 2, range_text, muted)
             } else {
-                let sort_tag = if state.sort_by_size { "sorted by size" } else { "sorted by name" }
-                line(mut screen, 1, if state.show_blocked { "Blocked for safety · press b to return" } else { sort_tag }, muted)
-                start_y = 3
+                let sort_tag = if state.show_blocked { "Blocked for safety · press b to return" }
+                    else if state.sort_by_size { "sorted by size" }
+                    else { "sorted by name" }
+                let sx: u64 = 1
+                tui_put(mut screen, mut sx, 1, sort_tag, muted)
+                tui_put_right(mut screen, 1, sx + 2, range_text, muted)
             }
+            tui_hline(mut screen, 2, muted)
             let in_read_only = !read_only_tab.is_empty() && state.tab < tabs.len() &&
                 std.text.ascii_lower_str(tabs[state.tab]) == std.text.ascii_lower_str(read_only_tab)
             if shown.is_empty() {
@@ -563,47 +821,74 @@ priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<Tu
                 }
                 let show_bars = has_sizes && max_bytes > 0 && cols >= 70 && !state.show_blocked
                 let show_group = !tabs.is_empty() && state.tab == 0 && std.text.ascii_lower_str(tabs[0]) == "all" && cols >= 82
-                let cap = height.saturating_sub(start_y + 2)
-                if state.cursor >= shown.len() { state.cursor = shown.len() - 1 }
-                let top = if cap == 0 { 0 } else { (state.cursor + 1).saturating_sub(cap) }
                 for row in top..std.num.min(shown.len(), top + cap) {
                     let item = items[shown[row]]
                     let y = start_y + (row - top)
-                    let cur = if row == state.cursor { "›" } else { " " }
+                    let active = row == state.cursor
+                    let picked = state.selected.contains(item.key)
                     let label = tui_clip_right(safe_label(item.name), max_name)
+                    let rx: u64 = 1
+                    tui_put(mut screen, mut rx, y, if active { "❯ " } else { "  " }, accent)
                     if state.show_blocked {
-                        line(mut screen, y, "$cur · $label   ${item.blocked}", if row == state.cursor { active_row } else { muted })
+                        tui_put(mut screen, mut rx, y, "· ", if active { warn } else { muted })
+                        tui_put(mut screen, mut rx, y, label, if active { bold_plain } else { plain })
+                        tui_put(mut screen, mut rx, y, "   ${item.blocked}", if active { plain } else { muted })
                     } else if in_read_only {
-                        let sz = if has_sizes && item.bytes > 0 { "  ${pad(size(item.bytes), 9)}" } else { "" }
-                        line(mut screen, y, "$cur   $label$sz   ${item.detail}", if row == state.cursor { active_row } else { muted })
+                        tui_put(mut screen, mut rx, y, label, if active { bold_plain } else { plain })
+                        if has_sizes && item.bytes > 0 {
+                            tui_put(mut screen, mut rx, y, "  ${pad(size(item.bytes), 9)}", if active { bold_plain } else { plain })
+                        }
+                        if !item.detail.is_empty() {
+                            tui_put(mut screen, mut rx, y, "   ${item.detail}", if active { plain } else { muted })
+                        }
                     } else {
-                        let box = if state.selected.contains(item.key) { "●" } else { "○" }
-                        let bar = if show_bars { "  ${tui_bar(item.bytes, max_bytes, 8)}" } else { "" }
-                        let sz = if has_sizes { "  ${pad(if item.bytes > 0 { size(item.bytes) } else { "—" }, 9)}" } else { "" }
-                        let grp = if show_group && !item.group.is_empty() { "  [${tui_pad_right(item.group, 9)}]" } else { "" }
-                        let det = if cols >= 92 && !item.detail.is_empty() { "  ${item.detail}" } else if !show_bars && cols >= 70 && !item.detail.is_empty() { "  ${item.detail}" } else { "" }
-                        let badge = if !item.badge.is_empty() { "  · ${item.badge}" } else { "" }
-                        let style = if row == state.cursor { active_row } else if state.selected.contains(item.key) { accent } else { plain }
-                        line(mut screen, y, "$cur $box $label$bar$sz$grp$det$badge", style)
+                        tui_put(mut screen, mut rx, y, if picked { "● " } else { "○ " }, if picked { ok } else { muted })
+                        tui_put(mut screen, mut rx, y, label, if active { bold_plain } else if picked { accent } else { plain })
+                        if show_bars {
+                            tui_put(mut screen, mut rx, y, "  ", muted)
+                            tui_bar_styled(mut screen, mut rx, y, item.bytes, max_bytes, 8, bar_fill, muted)
+                        }
+                        if has_sizes {
+                            let sz = "  ${pad(if item.bytes > 0 { size(item.bytes) } else { "—" }, 9)}"
+                            tui_put(mut screen, mut rx, y, sz, if active { bold_plain } else { plain })
+                        }
+                        if show_group && !item.group.is_empty() {
+                            tui_put(mut screen, mut rx, y, "  [${tui_pad_right(item.group, 9)}]", muted)
+                        }
+                        if cols >= 92 && !item.detail.is_empty() {
+                            tui_put(mut screen, mut rx, y, "  ${item.detail}", if active { plain } else { muted })
+                        } else if !show_bars && cols >= 70 && !item.detail.is_empty() {
+                            tui_put(mut screen, mut rx, y, "  ${item.detail}", if active { plain } else { muted })
+                        }
+                        tui_put_badges(mut screen, mut rx, y, item.badge)
                     }
                 }
             }
-            let help = if state.typing { "Type to filter   Enter keep   Esc clear" }
-                else if state.show_blocked {
-                    "↑↓ scroll${if allow_inspect { "   i inspect" } else { "" }}   b back to list   q back"
+            tui_hline(mut screen, height - 2, muted)
+            let footer: Vec<(str, str)> = if state.typing {
+                [("Type", "filter"), ("Enter", "keep"), ("Esc", "clear")]
+            } else if state.show_blocked {
+                if allow_inspect {
+                    [("↑↓", "scroll"), ("i", "inspect"), ("b", "back to list"), ("q", "back")]
+                } else {
+                    [("↑↓", "scroll"), ("b", "back to list"), ("q", "back")]
                 }
-                else if in_read_only { "↑↓ scroll   Tab view   / filter   q back" }
-                else if cols < 72 { "↑↓  Space  Enter${if allow_inspect { "  i" } else { "" }}${if has_secondary { "  t $secondary_label" } else { "" }}${if has_tertiary { "  x $tertiary_label" } else { "" }}  Tab  /  q" }
-                else {
-                    let tab_part = if tabs.len() > 1 { "  Tab view" } else { "" }
-                    let sec_part = if has_secondary { "  t $secondary_label" } else { "" }
-                    let ter_part = if has_tertiary { "  x $tertiary_label" } else { "" }
-                    let insp_part = if allow_inspect { "  i inspect" } else { "" }
-                    let all_part = if allow_all { "  a all" } else { "" }
-                    let kept_part = if blocked_count > 0 { "  b kept($blocked_count)" } else { "" }
-                    "↑↓  Space select  Enter review$insp_part$sec_part$ter_part$tab_part  / filter  s sort$all_part$kept_part  q back"
-                }
-            line(mut screen, height - 1, help, accent)
+            } else if in_read_only {
+                [("↑↓", "scroll"), ("Tab", "view"), ("/", "filter"), ("q", "back")]
+            } else {
+                let pairs: Vec<(str, str)> = [("↑↓", ""), ("Space", "select"), ("Enter", "review")]
+                if allow_inspect { pairs.push(("i", "inspect")) }
+                if has_secondary { pairs.push(("t", secondary_label.clone())) }
+                if has_tertiary { pairs.push(("x", tertiary_label.clone())) }
+                if tabs.len() > 1 { pairs.push(("Tab", "view")) }
+                pairs.push(("/", "filter"))
+                pairs.push(("s", "sort"))
+                if allow_all { pairs.push(("a", "all")) }
+                if blocked_count > 0 { pairs.push(("b", "kept($blocked_count)")) }
+                pairs.push(("q", "back"))
+                move pairs
+            }
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -680,6 +965,7 @@ priv fn tui_confirm(title_text: str, rows: Vec<(str, str)>, note: str, action_la
     let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
+    let last_len: u64 = rows.len()
     let tick: u64 = 0
     screen.dirty = true
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
@@ -691,23 +977,35 @@ priv fn tui_confirm(title_text: str, rows: Vec<(str, str)>, note: str, action_la
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
-        if cols < 28 || height < 8 {
+        if cols < 28 || height < 9 {
             line(mut screen, 0, "Enter confirm · Esc cancel", accent)
         } else {
-            line(mut screen, 0, "◆ Purge  /  $title_text", accent)
-            let reserved: u64 = if note.is_empty() { 4 } else { 6 }
-            let cap = height.saturating_sub(reserved)
-            if scroll + cap > rows.len() { scroll = rows.len().saturating_sub(cap) }
-            for i in scroll..std.num.min(rows.len(), scroll + cap) {
-                let style = match rows[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, _ => plain }
-                line(mut screen, 2 + (i - scroll), rows[i].1, style)
+            let wrap_w = cols.saturating_sub(2)
+            let wrapped = tui_wrap_rows(rows, wrap_w)
+            last_len = wrapped.len()
+            let note_lines: Vec<str> = if note.is_empty() || height < 10 { [] } else { tui_wrap_line(note, wrap_w) }
+            let note_cap = std.num.min(3u64, note_lines.len())
+            let start_y: u64 = 2
+            let cap = height.saturating_sub(start_y + 2 + note_cap)
+            if scroll + cap > wrapped.len() { scroll = wrapped.len().saturating_sub(cap) }
+            let shown_n = std.num.min(cap, wrapped.len().saturating_sub(scroll))
+            let range_text = tui_scroll_range(scroll, shown_n, wrapped.len())
+            let hx: u64 = 1
+            tui_put(mut screen, mut hx, 0, "◆ Purge  /  $title_text", accent)
+            tui_put_right(mut screen, 0, hx + 2, range_text, muted)
+            tui_hline(mut screen, 1, muted)
+            for i in scroll..std.num.min(wrapped.len(), scroll + cap) {
+                let style = match wrapped[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, _ => plain }
+                line(mut screen, start_y + (i - scroll), wrapped[i].1, style)
             }
-            if !note.is_empty() && height >= 7 {
-                line(mut screen, height - 3, note, muted)
+            for ni in 0..note_cap {
+                line(mut screen, height - 2 - note_cap + ni, note_lines[ni], muted)
             }
-            let help = if cols < 52 { "Enter $action_label  ·  Esc cancel" }
-                else { "Enter  $action_label     ·     Esc / q  cancel" }
-            line(mut screen, height - 1, help, accent)
+            tui_hline(mut screen, height - 2, muted)
+            let footer: Vec<(str, str)> = [("Enter", action_label.clone())]
+            if wrapped.len() > cap { footer.push(("↑↓", "scroll")) }
+            footer.push(("Esc / q", "cancel"))
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -719,11 +1017,16 @@ priv fn tui_confirm(title_text: str, rows: Vec<(str, str)>, note: str, action_la
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
             if event is .Key { code, kind, .. } {
-                if kind != terminal.KEY_RELEASE {
+                if kind != terminal.KEY_RELEASE && last_len > 1 {
+                    let last = last_len - 1
                     if code == terminal.KEY_DOWN || event.types('j') {
-                        if scroll + 1 < rows.len() { scroll += 1 }
+                        if scroll < last { scroll += 1 }
                     } else if code == terminal.KEY_UP || event.types('k') {
                         scroll = scroll.saturating_sub(1)
+                    } else if code == terminal.KEY_PAGE_DOWN {
+                        scroll = std.num.min(last, scroll + 10)
+                    } else if code == terminal.KEY_PAGE_UP {
+                        scroll = scroll.saturating_sub(10)
                     }
                 }
             }
@@ -759,6 +1062,7 @@ priv fn tui_confirm_mode(title_text: str, rows: Vec<(str, str)>, note: str, coun
     let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
+    let last_len: u64 = rows.len()
     let tick: u64 = 0
     screen.dirty = true
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
@@ -770,23 +1074,36 @@ priv fn tui_confirm_mode(title_text: str, rows: Vec<(str, str)>, note: str, coun
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
-        if cols < 28 || height < 8 {
+        if cols < 28 || height < 9 {
             line(mut screen, 0, "Enter stage · t Trash · x delete · Esc cancel", accent)
         } else {
-            line(mut screen, 0, "◆ Purge  /  $title_text", accent)
-            let reserved: u64 = if note.is_empty() { 4 } else { 6 }
-            let cap = height.saturating_sub(reserved)
-            if scroll + cap > rows.len() { scroll = rows.len().saturating_sub(cap) }
-            for i in scroll..std.num.min(rows.len(), scroll + cap) {
-                let style = match rows[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, _ => plain }
-                line(mut screen, 2 + (i - scroll), rows[i].1, style)
+            let wrap_w = cols.saturating_sub(2)
+            let wrapped = tui_wrap_rows(rows, wrap_w)
+            last_len = wrapped.len()
+            let note_lines: Vec<str> = if note.is_empty() || height < 10 { [] } else { tui_wrap_line(note, wrap_w) }
+            let note_cap = std.num.min(3u64, note_lines.len())
+            let start_y: u64 = 2
+            let cap = height.saturating_sub(start_y + 2 + note_cap)
+            if scroll + cap > wrapped.len() { scroll = wrapped.len().saturating_sub(cap) }
+            let shown_n = std.num.min(cap, wrapped.len().saturating_sub(scroll))
+            let range_text = tui_scroll_range(scroll, shown_n, wrapped.len())
+            let hx: u64 = 1
+            tui_put(mut screen, mut hx, 0, "◆ Purge  /  $title_text", accent)
+            tui_put_right(mut screen, 0, hx + 2, range_text, muted)
+            tui_hline(mut screen, 1, muted)
+            for i in scroll..std.num.min(wrapped.len(), scroll + cap) {
+                let style = match wrapped[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, _ => plain }
+                line(mut screen, start_y + (i - scroll), wrapped[i].1, style)
             }
-            if !note.is_empty() && height >= 7 {
-                line(mut screen, height - 3, note, muted)
+            for ni in 0..note_cap {
+                line(mut screen, height - 2 - note_cap + ni, note_lines[ni], muted)
             }
-            let help = if cols < 68 { "Enter stage  t Trash  x delete  Esc cancel" }
-                else { "Enter stage $count_label   ·   t Trash   ·   x delete   ·   Esc cancel" }
-            line(mut screen, height - 1, help, accent)
+            tui_hline(mut screen, height - 2, muted)
+            let stage_lbl = if cols < 68 { "stage" } else { "stage $count_label" }
+            let footer: Vec<(str, str)> = [
+                ("Enter", stage_lbl), ("t", "Trash"), ("x", "delete"), ("Esc / q", "cancel"),
+            ]
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -798,11 +1115,16 @@ priv fn tui_confirm_mode(title_text: str, rows: Vec<(str, str)>, note: str, coun
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
             if event is .Key { code, kind, .. } {
-                if kind != terminal.KEY_RELEASE {
+                if kind != terminal.KEY_RELEASE && last_len > 1 {
+                    let last = last_len - 1
                     if code == terminal.KEY_DOWN || event.types('j') {
-                        if scroll + 1 < rows.len() { scroll += 1 }
+                        if scroll < last { scroll += 1 }
                     } else if code == terminal.KEY_UP || event.types('k') {
                         scroll = scroll.saturating_sub(1)
+                    } else if code == terminal.KEY_PAGE_DOWN {
+                        scroll = std.num.min(last, scroll + 10)
+                    } else if code == terminal.KEY_PAGE_UP {
+                        scroll = scroll.saturating_sub(10)
                     }
                 }
             }
@@ -845,14 +1167,32 @@ priv fn tui_confirm_delete(summary: str, color: bool) -> bool
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
-        if cols < 28 || height < 8 {
+        if cols < 28 || height < 9 {
             line(mut screen, 0, "y delete permanently · n/Esc cancel", danger)
         } else {
+            let wrap_w = cols.saturating_sub(2)
             line(mut screen, 0, "◆ Purge  /  Permanent delete · cannot be undone", danger)
-            line(mut screen, 2, "  Target: $summary", plain)
-            line(mut screen, 4, "  This skips Trash and frees disk space immediately.", muted)
-            line(mut screen, 5, "  Purge cannot undo this. Administrator-owned items stay for Trash.", muted)
-            line(mut screen, height - 1, "y  delete permanently     ·     Esc / n  cancel", danger)
+            tui_hline(mut screen, 1, muted)
+            let y: u64 = 3
+            for part in tui_wrap_line("  Target: $summary", wrap_w) {
+                if y + 2 >= height { break }
+                line(mut screen, y, part, plain)
+                y += 1
+            }
+            y += 1
+            for part in tui_wrap_line("  This skips Trash and frees disk space immediately.", wrap_w) {
+                if y + 2 >= height { break }
+                line(mut screen, y, part, muted)
+                y += 1
+            }
+            for part in tui_wrap_line("  Purge cannot undo this. Administrator-owned items stay for Trash.", wrap_w) {
+                if y + 2 >= height { break }
+                line(mut screen, y, part, muted)
+                y += 1
+            }
+            tui_hline(mut screen, height - 2, muted)
+            let footer: Vec<(str, str)> = [("y", "delete permanently"), ("Esc / n", "cancel")]
+            tui_keybar(mut screen, height - 1, footer, danger, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -940,6 +1280,7 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
     let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
+    let bar_fill = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_NONE }
     let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
     let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
     loop {
@@ -947,7 +1288,7 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
         let active_len = if show_kept { kept.len() } else { sorted.len() }
-        if cols < 28 || height < 9 {
+        if cols < 28 || height < 10 {
             line(mut screen, 0, "Enter done · Resize terminal", ok)
         } else {
             let header = if show_kept {
@@ -958,28 +1299,42 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
                 "◆ Purge  /  Already clean   ·   0 B staged"
             }
             line(mut screen, 0, header, if show_kept { warn } else { ok })
-            if !summary_bar.is_empty() {
-                line(mut screen, 1, summary_bar, muted)
-            }
             let start_y: u64 = 3
-            let show_note = height >= 10 && !cleaned.is_empty() && !show_kept
-            let reserved: u64 = if show_note { 4 } else { 2 }
-            let cap = height.saturating_sub(start_y + reserved)
+            let wrap_w = cols.saturating_sub(2)
+            let note_lines: Vec<str> = if height >= 11 && !cleaned.is_empty() && !show_kept {
+                tui_wrap_line("Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", wrap_w)
+            } else { [] }
+            let note_cap = std.num.min(2u64, note_lines.len())
+            let cap = height.saturating_sub(start_y + 2 + note_cap)
             if scroll + cap > active_len { scroll = active_len.saturating_sub(cap) }
+            let shown_n = std.num.min(cap, active_len.saturating_sub(scroll))
+            let range_text = tui_scroll_range(scroll, shown_n, active_len)
+            let sx: u64 = 1
+            if !summary_bar.is_empty() { tui_put(mut screen, mut sx, 1, summary_bar, muted) }
+            tui_put_right(mut screen, 1, sx + 2, range_text, muted)
+            tui_hline(mut screen, 2, muted)
             if active_len == 0 {
                 let empty_msg = if show_kept {
                     "Nothing was kept in place."
                 } else {
                     "No safe user caches needed cleaning. Press c for Custom Clean (projects, installers, system caches)."
                 }
-                line(mut screen, start_y, empty_msg, muted)
+                let ey = start_y
+                for part in tui_wrap_line(empty_msg, wrap_w) {
+                    if ey + 2 + note_cap >= height { break }
+                    line(mut screen, ey, part, muted)
+                    ey += 1
+                }
             } else if show_kept {
                 for row in scroll..std.num.min(kept.len(), scroll + cap) {
                     let it = kept[row]
                     let y = start_y + (row - scroll)
                     let label = tui_clip_right(safe_label(it.name), max_kept_name)
                     let reason = if it.blocked.is_empty() { "Skipped" } else { it.blocked.clone() }
-                    line(mut screen, y, "  · $label   $reason", muted)
+                    let rx: u64 = 1
+                    tui_put(mut screen, mut rx, y, "  · ", warn)
+                    tui_put(mut screen, mut rx, y, label, plain)
+                    tui_put(mut screen, mut rx, y, "   $reason", muted)
                 }
             } else {
                 let show_bars = max_bytes > 0 && cols >= 70
@@ -988,28 +1343,41 @@ priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes
                     let it = cleaned[sorted[row]]
                     let y = start_y + (row - scroll)
                     let label = tui_clip_right(safe_label(it.name), max_name)
-                    let bar = if show_bars { "  ${tui_bar(it.bytes, max_bytes, 8)}" } else { "" }
-                    let sz = "  ${pad(size(it.bytes), 9)}"
-                    let grp = if show_group && !it.group.is_empty() { "  [${tui_pad_right(it.group, 8)}]" } else { "" }
-                    let det = if cols >= 96 && !it.detail.is_empty() { "  ${it.detail}" } else { "" }
-                    line(mut screen, y, "  ✓ $label$bar$sz$grp$det", plain)
+                    let rx: u64 = 1
+                    tui_put(mut screen, mut rx, y, "  ✓ ", ok)
+                    tui_put(mut screen, mut rx, y, label, plain)
+                    if show_bars {
+                        tui_put(mut screen, mut rx, y, "  ", muted)
+                        tui_bar_styled(mut screen, mut rx, y, it.bytes, max_bytes, 8, bar_fill, muted)
+                    }
+                    tui_put(mut screen, mut rx, y, "  ${pad(size(it.bytes), 9)}", plain)
+                    if show_group && !it.group.is_empty() {
+                        tui_put(mut screen, mut rx, y, "  [${tui_pad_right(it.group, 8)}]", muted)
+                    }
+                    if cols >= 96 && !it.detail.is_empty() {
+                        tui_put(mut screen, mut rx, y, "  ${it.detail}", muted)
+                    }
                 }
             }
-            if show_note {
-                line(mut screen, height - 3, "Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", muted)
+            for ni in 0..note_cap {
+                line(mut screen, height - 2 - note_cap + ni, note_lines[ni], muted)
             }
-            let help = if show_kept {
-                "↑↓ scroll   b back to summary   Enter done"
+            tui_hline(mut screen, height - 2, muted)
+            let footer: Vec<(str, str)> = if show_kept {
+                [("↑↓", "scroll"), ("b", "back to summary"), ("Enter", "done")]
             } else if !cleaned.is_empty() {
-                if cols < 80 {
-                    "Enter done  u undo  t Trash  x del  o leftovers  c custom"
-                } else {
-                    "Enter done   u undo   t Trash   x delete   o leftovers   c custom${if !kept.is_empty() { "   b kept(${kept.len()})" } else { "" }}"
-                }
+                let pairs: Vec<(str, str)> = [
+                    ("Enter", "done"), ("u", "undo"), ("t", "Trash"),
+                    ("x", "delete"), ("o", "leftovers"), ("c", "custom"),
+                ]
+                if !kept.is_empty() { pairs.push(("b", "kept(${kept.len()})")) }
+                move pairs
             } else {
-                "Enter done   o leftovers   c custom clean${if !kept.is_empty() { "   b kept(${kept.len()})" } else { "" }}"
+                let pairs: Vec<(str, str)> = [("Enter", "done"), ("o", "leftovers"), ("c", "custom")]
+                if !kept.is_empty() { pairs.push(("b", "kept(${kept.len()})")) }
+                move pairs
             }
-            line(mut screen, height - 1, help, accent)
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -1036,6 +1404,7 @@ priv fn tui_view_lines(title_text: str, subtitle: str, rows: Vec<(str, str)>, co
     let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let scroll: u64 = 0
+    let last_len: u64 = rows.len()
     let tick: u64 = 0
     screen.dirty = true
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
@@ -1047,22 +1416,39 @@ priv fn tui_view_lines(title_text: str, subtitle: str, rows: Vec<(str, str)>, co
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
-        if cols < 28 || height < 8 {
+        if cols < 28 || height < 9 {
             line(mut screen, 0, "Enter / Esc back · Resize terminal", accent)
         } else {
-            line(mut screen, 0, "◆ Purge  /  $title_text", accent)
-            let start_y: u64 = if subtitle.is_empty() { 2 } else { line(mut screen, 1, subtitle, muted); 3 }
+            let wrap_w = cols.saturating_sub(2)
+            let wrapped = tui_wrap_rows(rows, wrap_w)
+            last_len = wrapped.len()
+            let div_y: u64 = if subtitle.is_empty() { 1 } else { 2 }
+            let start_y = div_y + 1
             let cap = height.saturating_sub(start_y + 2)
-            if scroll + cap > rows.len() { scroll = rows.len().saturating_sub(cap) }
-            if rows.is_empty() {
+            if scroll + cap > wrapped.len() { scroll = wrapped.len().saturating_sub(cap) }
+            let shown_n = std.num.min(cap, wrapped.len().saturating_sub(scroll))
+            let range_text = tui_scroll_range(scroll, shown_n, wrapped.len())
+            let hx: u64 = 1
+            tui_put(mut screen, mut hx, 0, "◆ Purge  /  $title_text", accent)
+            if subtitle.is_empty() {
+                tui_put_right(mut screen, 0, hx + 2, range_text, muted)
+            } else {
+                let sx: u64 = 1
+                tui_put(mut screen, mut sx, 1, subtitle, muted)
+                tui_put_right(mut screen, 1, sx + 2, range_text, muted)
+            }
+            tui_hline(mut screen, div_y, muted)
+            if wrapped.is_empty() {
                 line(mut screen, start_y, "No details found.", muted)
             } else {
-                for i in scroll..std.num.min(rows.len(), scroll + cap) {
-                    let style = match rows[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, "accent" => accent, _ => plain }
-                    line(mut screen, start_y + (i - scroll), rows[i].1, style)
+                for i in scroll..std.num.min(wrapped.len(), scroll + cap) {
+                    let style = match wrapped[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, "accent" => accent, _ => plain }
+                    line(mut screen, start_y + (i - scroll), wrapped[i].1, style)
                 }
             }
-            line(mut screen, height - 1, "↑↓ scroll   Enter / Esc back", accent)
+            tui_hline(mut screen, height - 2, muted)
+            let footer: Vec<(str, str)> = [("↑↓", "scroll"), ("Enter / Esc", "back")]
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -1077,8 +1463,8 @@ priv fn tui_view_lines(title_text: str, subtitle: str, rows: Vec<(str, str)>, co
                 if kind == terminal.KEY_RELEASE { continue }
                 if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return }
                 if code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE || event.types('q') || event.types('Q') { return }
-                if rows.len() > 1 {
-                    let last = rows.len() - 1
+                if last_len > 1 {
+                    let last = last_len - 1
                     if code == terminal.KEY_DOWN || event.types('j') {
                         if scroll < last { scroll += 1 }
                     } else if code == terminal.KEY_UP || event.types('k') {
@@ -1149,27 +1535,11 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
         let w = it.name.char_count()
         if w > max_name { max_name = std.num.min(30u64, w) }
     }
-    let rows: Vec<(str, str)> = []
-    for it in staged {
-        let label = tui_clip_right(safe_label(it.name), max_name)
-        let bar = if max_bytes > 0 { "  ${tui_bar(it.bytes, max_bytes, 8)}" } else { "" }
-        let sz = "  ${pad(if it.bytes > 0 { size(it.bytes) } else { "—" }, 9)}"
-        let det = if !it.detail.is_empty() { "  ${it.detail}" } else { "" }
-        rows.push(("plain", "  ✓ $label$bar$sz$det"))
-    }
-    if !followup.is_empty() {
-        rows.push(("muted", ""))
-        rows.push(("accent", "  Safe caches & logs ready to stage (press l)"))
-        for it in followup {
-            let label = tui_clip_right(safe_label(it.name), max_name)
-            let sz = "  ${pad(if it.bytes > 0 { size(it.bytes) } else { "—" }, 9)}"
-            let det = if !it.detail.is_empty() { "  ${it.detail}" } else { "" }
-            rows.push(("muted", "  ○ $label$sz$det"))
-        }
-    }
+    let row_count: u64 = staged.len() + (if followup.is_empty() { 0u64 } else { 2 + followup.len() })
     let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
     let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
     let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
+    let bar_fill = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_NONE }
     let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
     let extra = if !followup.is_empty() {
         " · ${followup.len()} safe cache/log folder${if followup.len() == 1 { "" } else { "s" }} (${size(total_followup)}) ready"
@@ -1181,30 +1551,67 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
         terminal.clear(mut screen.grid)
         let cols = screen.cols.to_u64()
         let height = screen.rows.to_u64()
-        if cols < 28 || height < 9 {
+        if cols < 28 || height < 10 {
             line(mut screen, 0, "Enter done · Resize terminal", ok)
         } else {
             line(mut screen, 0, "◆ Purge  /  Uninstall complete   ·   ${size(total_staged)} staged (${staged.len()} item${if staged.len() == 1 { "" } else { "s" }})", ok)
-            line(mut screen, 1, sub, muted)
             let start_y: u64 = 3
-            let show_note = height >= 10
-            let reserved: u64 = if show_note { 4 } else { 2 }
-            let cap = height.saturating_sub(start_y + reserved)
-            if scroll + cap > rows.len() { scroll = rows.len().saturating_sub(cap) }
-            for i in scroll..std.num.min(rows.len(), scroll + cap) {
-                let style = match rows[i].0 { "muted" => muted, "accent" => accent, _ => plain }
-                line(mut screen, start_y + (i - scroll), rows[i].1, style)
+            let wrap_w = cols.saturating_sub(2)
+            let note_lines: Vec<str> = if height >= 11 {
+                tui_wrap_line("Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", wrap_w)
+            } else { [] }
+            let note_cap = std.num.min(2u64, note_lines.len())
+            let cap = height.saturating_sub(start_y + 2 + note_cap)
+            if scroll + cap > row_count { scroll = row_count.saturating_sub(cap) }
+            let shown_n = std.num.min(cap, row_count.saturating_sub(scroll))
+            let range_text = tui_scroll_range(scroll, shown_n, row_count)
+            let sx: u64 = 1
+            tui_put(mut screen, mut sx, 1, sub, muted)
+            tui_put_right(mut screen, 1, sx + 2, range_text, muted)
+            tui_hline(mut screen, 2, muted)
+            let show_bars = max_bytes > 0 && cols >= 70
+            for idx in scroll..std.num.min(row_count, scroll + cap) {
+                let y = start_y + (idx - scroll)
+                if idx < staged.len() {
+                    let it = staged[idx]
+                    let label = tui_clip_right(safe_label(it.name), max_name)
+                    let rx: u64 = 1
+                    tui_put(mut screen, mut rx, y, "  ✓ ", ok)
+                    tui_put(mut screen, mut rx, y, label, plain)
+                    if show_bars {
+                        tui_put(mut screen, mut rx, y, "  ", muted)
+                        tui_bar_styled(mut screen, mut rx, y, it.bytes, max_bytes, 8, bar_fill, muted)
+                    }
+                    tui_put(mut screen, mut rx, y, "  ${pad(if it.bytes > 0 { size(it.bytes) } else { "—" }, 9)}", plain)
+                    if !it.detail.is_empty() { tui_put(mut screen, mut rx, y, "  ${it.detail}", muted) }
+                } else if idx == staged.len() {
+                    // Blank separator line before follow-up caches.
+                } else if idx == staged.len() + 1 {
+                    line(mut screen, y, "  Safe caches & logs ready to stage (press l)", accent)
+                } else {
+                    let it = followup[idx - staged.len() - 2]
+                    let label = tui_clip_right(safe_label(it.name), max_name)
+                    let rx: u64 = 1
+                    tui_put(mut screen, mut rx, y, "  ○ ", muted)
+                    tui_put(mut screen, mut rx, y, label, muted)
+                    tui_put(mut screen, mut rx, y, "  ${pad(if it.bytes > 0 { size(it.bytes) } else { "—" }, 9)}", muted)
+                    if !it.detail.is_empty() { tui_put(mut screen, mut rx, y, "  ${it.detail}", muted) }
+                }
             }
-            if show_note {
-                line(mut screen, height - 3, "Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", muted)
+            for ni in 0..note_cap {
+                line(mut screen, height - 2 - note_cap + ni, note_lines[ni], muted)
             }
-            let cache_part = if !followup.is_empty() { "   l clean caches (${size(total_followup)})" } else { "" }
-            let help = if cols < 78 {
-                "Enter done  u undo  t Trash  x del${if !followup.is_empty() { "  l caches" } else { "" }}"
-            } else {
-                "Enter done   u undo all   t Trash all   x delete all$cache_part"
+            tui_hline(mut screen, height - 2, muted)
+            let footer: Vec<(str, str)> = [
+                ("Enter", "done"),
+                ("u", if cols < 78 { "undo" } else { "undo all" }),
+                ("t", if cols < 78 { "Trash" } else { "Trash all" }),
+                ("x", if cols < 78 { "del" } else { "delete all" }),
+            ]
+            if !followup.is_empty() {
+                footer.push(("l", if cols < 78 { "caches" } else { "clean caches (${size(total_followup)})" }))
             }
-            line(mut screen, height - 1, help, accent)
+            tui_keybar(mut screen, height - 1, footer, accent, muted)
         }
         tick += 1
         let bytes = screen.present(tick)
@@ -1215,7 +1622,7 @@ priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
-            let act = tui_uninstall_step(mut scroll, event, !staged.is_empty(), !followup.is_empty(), rows.len())
+            let act = tui_uninstall_step(mut scroll, event, !staged.is_empty(), !followup.is_empty(), row_count)
             if !act.is_empty() { return act }
         }
     }

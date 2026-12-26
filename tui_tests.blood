@@ -261,3 +261,49 @@ test "tui_confirm_mode_step, tui_confirm_delete_step, quick o/x and tertiary x w
     tui_multi_step_ex(mut s, key_ev('x', 0), items, ["Active", "History"], true, true, false, "History", true)
     assert s.tertiary && s.done && tui_multi_result(items, s) == ["id1"]
 }
+
+test "tui_wrap_line and tui_wrap_rows wrap prose, preserve indent and split long tokens" {
+    assert tui_wrap_line("", 20) == [""]
+    assert tui_wrap_line("short line", 20) == ["short line"]
+    assert tui_wrap_line("short line", 4) == ["short line"]
+
+    let wrapped = tui_wrap_line("  one two three four five", 14)
+    assert wrapped == ["  one two", "  three four", "  five"]
+
+    let long_tok = tui_wrap_line("  /Applications/VeryLongBundleName/Contents/MacOS/App", 18)
+    assert long_tok.len() >= 3
+    for part in long_tok {
+        assert part.starts_with("  ")
+        assert part.char_count() <= 18
+    }
+
+    let rows: Vec<(str, str)> = [
+        ("warn", "  alpha beta gamma delta"),
+        ("muted", "ok"),
+    ]
+    let wrows = tui_wrap_rows(rows, 14)
+    assert wrows.len() == 3
+    assert wrows[0].0 == "warn" && wrows[1].0 == "warn" && wrows[2].0 == "muted" && wrows[2].1 == "ok"
+}
+
+test "tui_scroll_range, tui_disk_used_pct and tui_badge_kind return expected values" {
+    assert tui_scroll_range(0, 10, 0).is_empty()
+    assert tui_scroll_range(0, 10, 10).is_empty()
+    assert tui_scroll_range(0, 10, 5).is_empty()
+    assert tui_scroll_range(0, 10, 24) == "1–10 of 24"
+    assert tui_scroll_range(14, 10, 24) == "15–24 of 24"
+    assert tui_scroll_range(20, 10, 24) == "21–24 of 24"
+
+    assert tui_disk_used_pct(0, 0) == 0
+    assert tui_disk_used_pct(100, 100) == 0
+    assert tui_disk_used_pct(100, 0) == 100
+    assert tui_disk_used_pct(100, 28) == 72
+    assert tui_disk_used_pct(std.u64.MAX, std.u64.MAX / 4) == 75
+
+    assert tui_badge_kind("running") == "warn"
+    assert tui_badge_kind(" Running ") == "warn"
+    assert tui_badge_kind("password") == "danger"
+    assert tui_badge_kind("login item") == "accent"
+    assert tui_badge_kind("app data") == "ok"
+    assert tui_badge_kind("other") == "muted"
+}

@@ -881,9 +881,9 @@ priv fn actions(home: str, dev: u64, cmd: str, arg: str, apply: bool, ui: Screen
     recover_command(home, dev, cmd, name, apply)
 }
 
-priv fn home_summary(home_path: str, dev: u64) -> (u64, str)
+priv fn home_summary(home_path: str, dev: u64) -> HomeStats
     needs { std.os.Libc, std.sys.Process, MoveSys } {
-    let free = disk_space(capture("/bin/df", ["-k", "/System/Volumes/Data"]) ?? "").1
+    let (total, free) = disk_space(capture("/bin/df", ["-k", "/System/Volumes/Data"]) ?? "")
     let staged_n: u64 = 0
     let staged_bytes: u64 = 0
     let staged_ok = try {
@@ -899,7 +899,7 @@ priv fn home_summary(home_path: str, dev: u64) -> (u64, str)
                 let .Some(item) = operation_cache(id) else { continue }
                 let op = child_dir(base, id, user, true)?
                 defer std.os.DirFd.close_quiet(move op)
-                if node_at(op, "restored")? is .Some(_) || node_at(op, "trashed")? is .Some(_) { continue }
+                if node_at(op, "restored")? is .Some(_) || node_at(op, "trashed")? is .Some(_) || node_at(op, "deleted")? is .Some(_) { continue }
                 if node_at(op, payload(item.key))? is .None { continue }
                 let fields = try { read_record(op, user)?.split(" ") } catch {
                     Refusal.Blocked(_) | std.os.Errno { .. } => continue,
@@ -912,9 +912,7 @@ priv fn home_summary(home_path: str, dev: u64) -> (u64, str)
     } catch {
         Refusal.Blocked(_) | std.os.Errno { .. } => false,
     }
-    let free_part = if free > 0 { "${size(free)} free" } else { "macOS cleanup" }
-    let staged_part = if !staged_ok { "  ·  recovery unread" } else if staged_n > 0 { "  ·  $staged_n staged (${size(staged_bytes)})" } else { "" }
-    (staged_n, "$free_part$staged_part  ·  everything undoable")
+    HomeStats { total_bytes: total, free_bytes: free, staged_count: staged_n, staged_bytes, staged_ok }
 }
 
 priv fn quick_stage_key(home: str, dev: u64, target: TuiItem,
@@ -1792,8 +1790,8 @@ priv fn menu(home: str, dev: u64, ui: Screen) -> u8
         std.os.Libc, MoveSys, Tools, Progress, terminal.HostSys, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys, LoadSys, Tuner, UpdateSys, SlimSys } fails { std.sys.IoError } {
     let toast = ""
     loop {
-        let (staged_count, subtitle) = home_summary(home, dev)
-        let choice = tui_home_menu(subtitle, toast, staged_count, ui.color)
+        let stats = home_summary(home, dev)
+        let choice = tui_home_menu(stats, toast, ui.color)
         toast = ""
         if choice == "quit" || choice.is_empty() { return 0 }
         if home_device(home) != .Some(dev) { return 1 }
