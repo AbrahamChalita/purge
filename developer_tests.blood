@@ -44,7 +44,8 @@ test "developer target rules reject package stores, incomplete names, personal f
     assert busy("pnpm", "/usr/local/bin/node")
     assert busy("node-gyp", "/usr/bin/clang++")
     assert !busy("bun", "/usr/local/bin/bundle")
-    assert cleanup_hint("Library/Caches/ms-playwright").contains("Review only")
+    assert cleanup_hint("Library/Caches/ms-playwright").contains("clean playwright")
+    assert cleanup_hint("Library/Caches/com.apple.Safari").contains("Review only")
     assert cleanup_hint("Library/Caches/pnpm/v11").contains("clean pnpm")
 }
 
@@ -97,7 +98,7 @@ test "developer cache round trips leave sibling lockfiles, packages and tool con
     }
 }
 
-test "developer scan has distinct roots and handles the extra read-only caches" {
+test "developer scan has distinct roots and measures each one once" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, QuietProgress, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("purge-all-roots")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -111,8 +112,7 @@ test "developer scan has distinct roots and handles the extra read-only caches" 
         assert scan_status(rows) == 0
         for row in rows { assert row.files == 1 && row.logical == 1 }
         assert render(rows, Screen {}).contains("Playwright ")
-        assert scan_json(rows).contains("\"total_files\":14")
-        assert cache_for("playwright") is .None && cache_for("uv") is .None && cache_for("npx") is .None
+        assert scan_json(rows).contains("\"total_files\":${ROOTS.len()}")
     }
 }
 
@@ -137,5 +137,79 @@ test "display-name review supports installed apps without adding them to the wri
         }
         std.sys.Fs.symlink(path, "$home/Applications/Purge Alias.app")?
         assert review_target(home, "Purge Alias") is .None
+    }
+}
+
+test "go modules, maven, pnpm store, simulator and docker log cache rules validate layouts" {
+    assert dev_entry("go.mod", "", "download", 0, true)
+    assert dev_entry("go.mod", "", "vcs", 0, true)
+    assert !dev_entry("go.mod", "", "other", 0, true)
+    assert !dev_entry("go.mod", "download", ".git", 1, true)
+    assert dev_entry("maven", "", "org", 0, true)
+    assert dev_entry("maven", "", ".locks", 0, true)
+    assert !dev_entry("maven", "", "secret.key", 1, false)
+    assert dev_entry("pnpm.store", "", "v10", 0, true)
+    assert dev_entry("pnpm.store", "", ".tmp", 0, true)
+    assert !dev_entry("pnpm.store", "", "store", 0, true)
+    assert dev_entry("xcode.simulators", "", "dyld", 0, true)
+    assert !dev_entry("xcode.simulators", "", "Devices", 0, true)
+    assert dev_entry("docker.logs", "", "vm", 0, true)
+    assert dev_entry("docker.logs", "vm", "dockerd.log", 1, false)
+    assert dev_entry("docker.logs", "vm", "status.json", 1, false)
+    assert !dev_entry("docker.logs", "vm", "volumes.tar", 1, false)
+    assert busy("go.mod", "/opt/homebrew/bin/go")
+    assert busy("maven", "/usr/bin/java")
+    assert busy("pnpm.store", "/opt/homebrew/bin/pnpm")
+    assert busy("xcode.simulators", "/usr/bin/simctl")
+    assert busy("docker.logs", "/Applications/Docker.app/Contents/MacOS/com.docker.backend")
+    assert cleanup_hint("go/pkg/mod/cache").contains("clean go.mod")
+    assert cleanup_hint(".m2/repository").contains("clean maven")
+    assert cleanup_hint("Library/pnpm/store").contains("clean pnpm.store")
+    assert cleanup_hint("Library/Developer/CoreSimulator/Caches").contains("clean xcode.simulators")
+    assert cleanup_hint("Library/Containers/com.docker.docker/Data/log").contains("clean docker.logs")
+}
+
+test "new developer caches round trip and pnpm store refuses external hard links" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-dev5")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        std.sys.Fs.make_dir_all("$home/go/pkg/mod/cache/download/example.com")?
+        std.sys.write_text("$home/go/pkg/mod/cache/download/example.com/v1.zip", "mod")?
+        std.sys.Fs.make_dir_all("$home/.m2/repository/org/example")?
+        std.sys.write_text("$home/.m2/repository/org/example/lib.jar", "jar")?
+        std.sys.Fs.make_dir_all("$home/Library/pnpm/store/v10/files")?
+        std.sys.write_text("$home/Library/pnpm/store/v10/files/abc", "pkg")?
+        std.sys.Fs.make_dir_all("$home/Library/Developer/CoreSimulator/Caches/dyld")?
+        std.sys.write_text("$home/Library/Developer/CoreSimulator/Caches/dyld/cache", "dyld")?
+        std.sys.Fs.make_dir_all("$home/Library/Containers/com.docker.docker/Data/log/vm")?
+        std.sys.write_text("$home/Library/Containers/com.docker.docker/Data/log/vm/docker.log", "log")?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        for key in ["go.mod", "maven", "pnpm.store", "xcode.simulators", "docker.logs"] {
+            let .Some(item) = cache_for(key) else { assert false; return }
+            let path = original(home, item)
+            let inode = std.sys.Fs.lstat(path)?.inode
+            std.sys.Stdio.CaptureControl.feed_text("stage $key\n")
+            assert recover_command(home, dev, "clean", key, true) == 0
+            assert path_state(path, .Dir) is .Missing
+            let id = ""
+            for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries {
+                if entry.name.ends_with("-$key") { id = entry.name.clone() }
+            }
+            assert !id.is_empty()
+            std.sys.Stdio.CaptureControl.feed_text("trash $id\n")
+            assert recover_command(home, dev, "trash", id, true) == 0
+            std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+            assert recover_command(home, dev, "undo", id, true) == 0
+            assert std.sys.Fs.lstat(path)?.inode == inode
+        }
+        // External hard link from an active project must block pnpm.store.
+        std.sys.Fs.make_dir_all("$home/code/node_modules")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$home/Library/pnpm/store/v10/files/abc"), std.path.OsPath.from_str("$home/code/node_modules/abc"))?
+        std.sys.Stdio.CaptureControl.feed_text("stage pnpm.store\n")
+        assert recover_command(home, dev, "clean", "pnpm.store", true) == 1
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("pnpm store prune")
     }
 }

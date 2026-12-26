@@ -1,0 +1,140 @@
+namespace purge
+
+priv fn desk_id(kind: u64, rel: str) -> str { if desk_item(kind, rel) is .Some(item) { item.key.clone() } else { "" } }
+
+test "app cache keys name only cache and log folders" {
+    let .Some(item) = cache_for(desk_id(0, "My App/Code Cache")) else { assert false; return }
+    assert original("/h", item) == "/h/Library/Application Support/My App/Code Cache" && operation_cache("1798086659027470000-${item.key}") is .Some(_)
+    assert key_label(item.key) == "My App Code Cache" && key_label(desk_id(2, "Zed")) == "Zed logs"
+    for rel in ["My App/Cookies", "My App/Local Storage", "My App/Service Worker", "My App", "../Cache", ".x/Cache", "com.apple.Safari/Cache", "Google/Cache", "net.imput.helium/Cache", "a/b/Cache"] {
+        assert desk_item(0, rel) is .None
+        assert cache_for("desk.e.${std.enc.base64_str(std.bytes.of_str(rel), .UrlNoPad)}") is .None
+    }
+    for rel in ["Homebrew", "com.apple.helpd", "COM.APPLE.x", "org.app/x", "..", ""] { assert desk_item(1, rel) is .None }
+    for rel in ["DiagnosticReports", "com.apple.CloudTelemetry", ".x", "a/b", ""] { assert desk_item(2, rel) is .None }
+    for bad in ["desk", "desk.e", "desk.x.YQ", "desk.c.YQ", "desk.l.YQ==", "desk.l.YR", "desk.l.YQ.z"] { assert cache_for(bad) is .None }
+    assert trash_leaf("1798086659027470000-${desk_id(2, std.text.repeat("a", ITEM_PATH_MAX))}", "desk.l.").len() <= 255
+}
+
+test "app cache rules accept cache files and refuse everything else" {
+    let code = desk_id(0, "App/Code Cache")
+    let page = desk_id(0, "App/Cache")
+    let hash = std.text.repeat("A0", 32)
+    assert desk_entry(code, "", "electron-preload", 0, true) && desk_entry(code, "electron-preload", "$hash-$hash.cache", 1, false)
+    assert !desk_entry(page, "", "electron-preload", 0, true) && !desk_entry(code, "electron-preload", "notes.cache", 1, false)
+    assert desk_entry(page, "", "Cache_Data", 0, true) && desk_entry(page, "Cache_Data", "f_00a1b2", 1, false)
+    for name in ["Cookies", "Preferences", "notes.txt"] { assert !desk_entry(page, "", name, 0, false) && !desk_entry(page, "Cache_Data", name, 1, false) }
+    let web = desk_id(1, "org.example.App")
+    assert desk_entry(web, "", "Cache.db-wal", 0, false) && desk_entry(web, "", "fsCachedData", 0, true) && desk_entry(web, "WebKit", "NetworkCache", 1, true)
+    assert desk_entry(web, "fsCachedData", "0A1B2C3D-0A1B-0A1B-0A1B-0A1B2C3D4E5F", 1, false) && !desk_entry(web, "fsCachedData", "letter.txt", 1, false)
+    for name in ["Default", "Documents", "Drafts", "updates"] { assert !desk_entry(web, "", name, 0, true) }
+    for name in ["CacheStorage", "ServiceWorkers"] { assert !desk_entry(web, "WebKit", name, 1, true) }
+    let logs = desk_id(2, "App")
+    for name in ["main.log", "main.log.2", "main.1.log", "x.log.old", "x.log.3.gz", "2026-12-25.log"] { assert desk_entry(logs, "", name, 0, false) }
+    for name in ["main.txt", "log", "session.json", "backup.log", "a.7", "data.db"] { assert !desk_entry(logs, "", name, 0, false) }
+}
+
+test "one open file blocks every cache of the same app" {
+    let files = "p1\ncChatGPT\nf9\nn/h/Library/Caches/com.openai.codex/Cache.db\np2\ncNotificationCenter\nf3\nn/h/Library/Application Support/Zed/x\n"
+    for key in [desk_id(0, "Codex/Cache"), desk_id(1, "com.openai.codex"), desk_id(2, "com.openai.codex")] {
+        let .Some(item) = desk_cache(key) else { assert false; return }
+        assert check_desk("/h", key, original("/h", item), true, .Some(files.clone())).contains("ChatGPT is running")
+        assert check_desk("/h", key, original("/h", item), true, .None).contains("Cannot check")
+        assert check_desk("/h", key, "/h/other", true, .Some("")).contains("Unexpected")
+        assert check_desk("/h", key, "/h/$VAULT/1798086659027470000-$key/payload", false, .None).is_empty()
+    }
+    let .Some(zed) = desk_cache(desk_id(2, "Zed")) else { assert false; return }
+    assert check_desk("/h", zed.key, original("/h", zed), true, .Some(files)).is_empty()
+    assert busy(zed.key, "/Applications/Zed.app/Contents/MacOS/zed") && !busy(zed.key, "/Applications/Zedler.app/x")
+}
+
+test "app cache discovery skips unknown layouts and restores what it moves" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live,
+              QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-desk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        for rel in ["Application Support/Fix/Cache/Cache_Data/index", "Application Support/Fix/Cookies", "Caches/org.test.Plain/Cache.db",
+                    "Caches/org.test.Mixed/Cache.db", "Caches/org.test.Sites/WebKit/CacheStorage/salt", "Caches/org.test.Mixed/Drafts/letter", "Logs/Fix/main.log", "Logs/Notes/diary.txt"] {
+            let parts = rel.split("/")
+            std.sys.Fs.make_dir_all("$home/Library/${rel[0..(rel.len() - parts[parts.len() - 1].len() - 1)]}")?
+            std.sys.write_text("$home/Library/$rel", "data")?
+        }
+        let groups = desk_groups(home, dev, Screen {}, .Some(""), "/bin/ps")
+        let keys: Vec<str> = []
+        for g in groups { assert g.reason.is_empty(); for key in g.keys { keys.push(key.clone()) } }
+        keys.sort()
+        assert keys == [desk_id(1, "org.test.Plain"), desk_id(0, "Fix/Cache"), desk_id(2, "Fix")]
+        let _ = std.json.Value.parse(desk_json(groups, [], []))?
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage 3 items\n")
+        assert recover_batch(home, dev, "clean", keys)? == 0
+        assert probe(home, dev, "Library/Logs/Fix", .Dir) is .Missing && std.sys.Fs.read_text("$home/Library/Application Support/Fix/Cookies")? == "data"
+        let ids: Vec<str> = []
+        for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries { ids.push(entry.name.clone()) }
+        std.sys.Stdio.CaptureControl.feed_text("undo 3 items\n")
+        assert recover_batch(home, dev, "undo", ids)? == 0
+        assert std.sys.Fs.read_text("$home/Library/Logs/Fix/main.log")? == "data"
+        assert recover_command(home, dev, "clean", desk_id(1, "org.test.Mixed"), false) == 1
+    }
+}
+
+test "protection lists accept full paths and one bad line invalidates the list" {
+    assert parse_protected("/h", "# note\n\n~/a b/\n/Applications/X.app\r\n~\n") == .Some(["/h/a b", "/Applications/X.app", "/h"])
+    for bad in ["a/b", "~user/x", "~/a/../b", "/a//b", "*", "~/./a"] { assert parse_protected("/h", "~/ok\n$bad\n") is .None }
+    assert overlaps("/h/a", "/h/a") && overlaps("/h/a", "/h/A/b") && overlaps("/h/a/b", "/h/a") && !overlaps("/h/a", "/h/ab")
+}
+
+test "protected items, their contents and their parents stay in place" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-protect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        for rel in ["work/keep/deep", "work/keep", "other", "Café", "linked"] {
+            std.sys.Fs.make_dir_all("$home/$rel")?
+            std.sys.write_text("$home/$rel/x", "data")?
+        }
+        std.sys.Fs.symlink("linked", "$home/alias")?
+        assert protect(home, dev, "$home/work/keep", true, false, Screen {})? == 0
+        assert protect(home, dev, "$home/WORK/keep", true, false, Screen {})? == 0
+        assert protected_list(home, dev)?.1.len() == 1
+        assert protect(home, dev, "$home/alias", true, false, Screen {})? == 0
+        assert protect(home, dev, "$home/Café", true, false, Screen {})? == 0
+        assert protect(home, dev, "relative/none", true, false, Screen {})? == 1
+        let keys: Vec<str> = [key_of("work/keep/x", false)]
+        for rel in ["work", "work/keep", "work/keep/deep", "Café", "linked"] { keys.push(key_of(rel, true)) }
+        for key in keys {
+            let gate = Gate { apply: false, quiet: true }
+            assert recover_item(home, dev, "clean", key, true, mut gate) == 1 && gate.reason.starts_with("Protected by your list: ~/")
+        }
+        assert recover_command(home, dev, "clean", key_of("other", true), false) == 0
+        // A batch keeps protected items and moves the rest.
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("stage 1 item\n")
+        assert recover_batch(home, dev, "clean", [key_of("work", true), key_of("other", true)])? == 0
+        assert probe(home, dev, "work/keep/x", .File) is .Present && probe(home, dev, "other", .Dir) is .Missing
+        // Protection added after staging blocks Trash and never blocks undo.
+        assert protect(home, dev, "$home/other", true, false, Screen {})? == 0
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let id = std.sys.Fs.list_lossless("$home/$VAULT")?.entries[0].name.clone()
+        assert recover_command(home, dev, "trash", id, false) == 1
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        // Removing an entry keeps the others and the person's comments.
+        let file = "$home/$PROTECT_REL"
+        std.sys.write_text(file, "${std.sys.Fs.read_text(file)?}# mine\n")?
+        assert protect(home, dev, "$home/work/keep", false, false, Screen {})? == 0
+        assert protect(home, dev, "$home/work/keep", false, false, Screen {})? == 1
+        let text = std.sys.Fs.read_text(file)?
+        assert text.contains("# mine") && text.contains("~/other") && !text.contains("work/keep")
+        assert recover_command(home, dev, "clean", key_of("work", true), false) == 0
+        // A list that cannot be trusted blocks everything.
+        std.sys.write_text(file, "not a path\n")?
+        assert recover_command(home, dev, "clean", key_of("work", true), false) == 1
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.make_dir_all(file)?
+        assert recover_command(home, dev, "clean", key_of("work", true), false) == 1
+    }
+}

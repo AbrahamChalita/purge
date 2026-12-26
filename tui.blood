@@ -1,0 +1,1076 @@
+namespace purge
+
+// Native alt-screen TUI primitives built on Purge's pinned `terminal` package.
+// Every pure navigation/filter helper is separated from Host I/O for unit tests.
+priv struct TuiItem {
+    key: str,
+    name: str,
+    bytes: u64 = 0,
+    detail: str = "",
+    badge: str = "",
+    blocked: str = "",
+    group: str = "",
+}
+
+priv struct MultiState {
+    cursor: u64 = 0,
+    tab: u64 = 0,
+    selected: Set<str> = Set.new(),
+    filter: str = "",
+    typing: bool = false,
+    sort_by_size: bool = true,
+    show_blocked: bool = false,
+    done: bool = false,
+    secondary: bool = false,
+    inspect: bool = false,
+    cancelled: bool = false,
+}
+
+priv struct TuiPickResult {
+    picked: Vec<str> = [],
+    secondary: bool = false,
+    tab: u64 = 0,
+    selected: Set<str> = Set.new(),
+    needs_load: bool = false,
+    inspect_idx: Option<u64> = .None,
+    cursor: u64 = 0,
+    show_blocked: bool = false,
+}
+
+// Proportional inline bar (█ / ░). Empty when max_bytes is 0 or width is 0.
+priv fn tui_bar(bytes: u64, max_bytes: u64, width: u64) -> str {
+    if max_bytes == 0 || width == 0 { return "" }
+    let capped = std.num.min(bytes, max_bytes)
+    let filled = if capped == 0 { 0u64 } else if max_bytes > std.u64.MAX / width {
+        capped / (max_bytes / width)
+    } else {
+        let raw = (capped * width + max_bytes / 2) / max_bytes
+        if raw == 0 { 1 } else { std.num.min(width, raw) }
+    }
+    "${std.text.repeat("█", filled)}${std.text.repeat("░", width.saturating_sub(filled))}"
+}
+
+priv fn tui_tab_matches(item_group: str, tabs: Vec<str>, tab_idx: u64) -> bool {
+    if tabs.is_empty() || tab_idx >= tabs.len() { return true }
+    let label = std.text.ascii_lower_str(tabs[tab_idx])
+    if label == "all" { return true }
+    std.text.ascii_lower_str(item_group) == label
+}
+
+priv fn tui_visible_tabbed(items: Vec<TuiItem>, state: MultiState, tabs: Vec<str>) -> Vec<u64> {
+    let needle = std.text.ascii_lower_str(state.filter)
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if !tui_tab_matches(item.group, tabs, state.tab) { continue }
+        let is_blocked = !item.blocked.is_empty()
+        if is_blocked != state.show_blocked { continue }
+        if !needle.is_empty() {
+            let hit = std.text.ascii_lower_str(item.name).contains(needle) ||
+                std.text.ascii_lower_str(item.detail).contains(needle) ||
+                std.text.ascii_lower_str(item.blocked).contains(needle) ||
+                std.text.ascii_lower_str(item.group).contains(needle)
+            if !hit { continue }
+        }
+        out.push(i)
+    }
+    if state.sort_by_size {
+        out.sort_by { a, b =>
+            items[b].bytes.cmp(items[a].bytes)
+                .then(std.text.ascii_lower_str(items[a].name).cmp(std.text.ascii_lower_str(items[b].name)))
+        }
+    } else {
+        out.sort_by { a, b =>
+            std.text.ascii_lower_str(items[a].name).cmp(std.text.ascii_lower_str(items[b].name))
+        }
+    }
+    move out
+}
+
+priv fn tui_visible(items: Vec<TuiItem>, state: MultiState) -> Vec<u64> {
+    tui_visible_tabbed(items, state, [])
+}
+
+priv fn tui_multi_step_ex(mut state: MultiState, event: terminal.Event, items: Vec<TuiItem>,
+                         tabs: Vec<str>, allow_all: bool, has_secondary: bool, has_inspect: bool, read_only_tab: str) {
+    let .Key { code, mods, kind, .. } = event else { return }
+    if kind == terminal.KEY_RELEASE { return }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' {
+        state.cancelled = true
+        return
+    }
+    if state.typing {
+        if code == terminal.KEY_ENTER {
+            state.typing = false
+            return
+        }
+        if code == terminal.KEY_ESCAPE {
+            state.typing = false
+            state.filter = ""
+            state.cursor = 0
+            return
+        }
+        if code == terminal.KEY_BACKSPACE {
+            if state.filter.is_empty() { state.typing = false }
+            else { state.filter = state.filter[0..(state.filter.len() - 1)].clone() }
+            state.cursor = 0
+            return
+        }
+        if code >= 32 && code < 127 && !chord && state.filter.len() < 64 {
+            state.filter.push(std.text.from_utf8([code.to_u8()]) ?? "")
+            state.cursor = 0
+        }
+        return
+    }
+    if event.types('q') || code == terminal.KEY_ESCAPE {
+        if !state.filter.is_empty() {
+            state.filter = ""
+            state.cursor = 0
+        } else if state.show_blocked {
+            state.show_blocked = false
+            state.cursor = 0
+        } else {
+            state.cancelled = true
+        }
+        return
+    }
+    if tabs.len() > 1 {
+        if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT || event.types('l') {
+            if (mods & terminal.MOD_SHIFT) != 0 && code == terminal.KEY_TAB {
+                state.tab = if state.tab == 0 { tabs.len() - 1 } else { state.tab - 1 }
+            } else {
+                state.tab = (state.tab + 1) % tabs.len()
+            }
+            state.cursor = 0
+            state.show_blocked = false
+            return
+        }
+        if code == terminal.KEY_LEFT || event.types('h') {
+            state.tab = if state.tab == 0 { tabs.len() - 1 } else { state.tab - 1 }
+            state.cursor = 0
+            state.show_blocked = false
+            return
+        }
+    }
+    if event.types('/') { state.typing = true; return }
+    if event.types('s') { state.sort_by_size = !state.sort_by_size; state.cursor = 0; return }
+    let in_read_only = !read_only_tab.is_empty() && state.tab < tabs.len() &&
+        std.text.ascii_lower_str(tabs[state.tab]) == std.text.ascii_lower_str(read_only_tab)
+    if !in_read_only && event.types('b') { state.show_blocked = !state.show_blocked; state.cursor = 0; return }
+    let shown = tui_visible_tabbed(items, state, tabs)
+    if shown.is_empty() { return }
+    let last = shown.len() - 1
+    if state.cursor > last { state.cursor = last }
+    if code == terminal.KEY_DOWN || event.types('j') {
+        state.cursor = if state.cursor == last { 0 } else { state.cursor + 1 }
+    } else if code == terminal.KEY_UP || event.types('k') {
+        state.cursor = if state.cursor == 0 { last } else { state.cursor - 1 }
+    } else if code == terminal.KEY_PAGE_DOWN {
+        state.cursor = std.num.min(last, state.cursor + 10)
+    } else if code == terminal.KEY_PAGE_UP {
+        state.cursor = state.cursor.saturating_sub(10)
+    } else if code == terminal.KEY_HOME {
+        state.cursor = 0
+    } else if code == terminal.KEY_END {
+        state.cursor = last
+    } else if has_inspect && !in_read_only && !chord && (event.types('i') || event.types('I')) {
+        state.inspect = true
+        state.done = true
+    } else if !in_read_only && !state.show_blocked && event.types(' ') {
+        let key = items[shown[state.cursor]].key.clone()
+        if key.is_empty() { return }
+        if state.selected.contains(key) { let _ = state.selected.remove(key) }
+        else { let _ = state.selected.insert(move key) }
+    } else if !in_read_only && !state.show_blocked && allow_all && event.types('a') {
+        let all_picked = shown.all { idx => items[idx].key.is_empty() || state.selected.contains(items[idx].key) }
+        for idx in shown {
+            let key = items[idx].key.clone()
+            if key.is_empty() { continue }
+            if all_picked { let _ = state.selected.remove(key) }
+            else { let _ = state.selected.insert(move key) }
+        }
+    } else if !in_read_only && !state.show_blocked && has_secondary && event.types('t') {
+        if state.selected.is_empty() {
+            let k = items[shown[state.cursor]].key.clone()
+            if !k.is_empty() { let _ = state.selected.insert(move k) }
+        }
+        if !state.selected.is_empty() {
+            state.secondary = true
+            state.done = true
+        }
+    } else if !in_read_only && !state.show_blocked && code == terminal.KEY_ENTER {
+        if state.selected.is_empty() {
+            let k = items[shown[state.cursor]].key.clone()
+            if !k.is_empty() { let _ = state.selected.insert(move k) }
+        }
+        if !state.selected.is_empty() { state.done = true }
+    }
+}
+
+priv fn tui_multi_step_tabbed(mut state: MultiState, event: terminal.Event, items: Vec<TuiItem>,
+                              tabs: Vec<str>, allow_all: bool, has_secondary: bool, read_only_tab: str) {
+    tui_multi_step_ex(mut state, event, items, tabs, allow_all, has_secondary, false, read_only_tab)
+}
+
+priv fn tui_multi_step(mut state: MultiState, event: terminal.Event, items: Vec<TuiItem>, allow_all: bool) {
+    tui_multi_step_tabbed(mut state, event, items, [], allow_all, false, "")
+}
+
+priv fn tui_multi_result(items: Vec<TuiItem>, state: MultiState) -> Vec<str> {
+    if state.cancelled || !state.done { return [] }
+    let out: Vec<str> = []
+    for item in items {
+        if !item.key.is_empty() && state.selected.contains(item.key) { out.push(item.key.clone()) }
+    }
+    move out
+}
+
+// Returns: 0 = stay, 1 = confirm, -1 = cancel.
+priv fn tui_confirm_step(event: terminal.Event) -> i8 {
+    let .Key { code, mods, kind, .. } = event else { return 0 }
+    if kind == terminal.KEY_RELEASE { return 0 }
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return -1 }
+    if code == terminal.KEY_ENTER { return 1 }
+    if code == terminal.KEY_ESCAPE || event.types('q') { return -1 }
+    0
+}
+
+// Returns: -2 = cancel, -1 = stay, >= 0 = chosen index.
+priv fn tui_select_step(mut cursor: u64, event: terminal.Event, count: u64) -> i64 {
+    let .Key { code, mods, kind, .. } = event else { return -1 }
+    if kind == terminal.KEY_RELEASE { return -1 }
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return -2 }
+    if code == terminal.KEY_ESCAPE || event.types('q') { return -2 }
+    if count == 0 { return -1 }
+    let last = count - 1
+    if cursor > last { cursor = last }
+    if code == terminal.KEY_DOWN || event.types('j') {
+        cursor = if cursor == last { 0 } else { cursor + 1 }
+    } else if code == terminal.KEY_UP || event.types('k') {
+        cursor = if cursor == 0 { last } else { cursor - 1 }
+    } else if code == terminal.KEY_ENTER {
+        return cursor.to_i64()
+    } else if code >= '1' && code <= '9' && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 {
+        let pick_idx = (code - '1').to_u64()
+        if pick_idx < count { return pick_idx.to_i64() }
+    }
+    -1
+}
+
+priv const HOME_KEYS: [str; 5] = ["clean", "uninstall", "explore", "optimize", "status"]
+
+// Returns: "" = stay, "quit", "recovery", "protect", "update", or one of HOME_KEYS.
+priv fn tui_home_step(mut cursor: u64, event: terminal.Event) -> str {
+    let .Key { code, mods, kind, .. } = event else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return "quit" }
+    if code == terminal.KEY_ESCAPE || event.types('q') || event.types('Q') { return "quit" }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if !chord {
+        if event.types('c') || event.types('C') { return "custom_clean" }
+        if event.types('r') || event.types('R') { return "recovery" }
+        if event.types('p') || event.types('P') { return "protect" }
+        if event.types('u') || event.types('U') { return "update" }
+        if code >= '1' && code <= '5' { return HOME_KEYS[(code - '1').to_u64()].clone() }
+    }
+    if code == terminal.KEY_DOWN || event.types('j') {
+        cursor = if cursor == 4 { 0 } else { cursor + 1 }
+    } else if code == terminal.KEY_UP || event.types('k') {
+        cursor = if cursor == 0 { 4 } else { cursor - 1 }
+    } else if code == terminal.KEY_ENTER {
+        return HOME_KEYS[std.num.min(4u64, cursor)].clone()
+    }
+    ""
+}
+
+priv fn tui_pad_right(text: str, width: u64) -> str {
+    let n = text.char_count()
+    if n >= width { text.clone() } else { "$text${std.text.repeat(" ", width - n)}" }
+}
+
+priv fn tui_clip_right(text: str, width: u64) -> str {
+    let n = text.char_count()
+    if width == 0 { return "" }
+    if n <= width { return tui_pad_right(text, width) }
+    let out = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count + 1 >= width { break }
+        out.push_char(ch)
+        count += 1
+    }
+    out.push("…")
+    move out
+}
+
+// Streamlined 5-item home screen with live subtitle, optional toast, and footer hotkeys.
+priv fn tui_home_menu(subtitle: str, toast: str, staged_count: u64, color: bool) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "quit" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let cursor: u64 = 0
+    let tick: u64 = 0
+    screen.dirty = true
+    let rows: [(str, str); 5] = [
+        ("Clean", "Quick clean safe caches (undoable) · C for custom"),
+        ("Uninstall", "Remove apps, leftover data & background services"),
+        ("Explore", "See what fills any folder"),
+        ("Optimize", "Health checks, upkeep tasks & universal app slimming"),
+        ("Status", "Live CPU, memory, disk & network"),
+    ]
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let brand = terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_BOLD }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
+    let active_row = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_REVERSE }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 9 {
+            line(mut screen, 0, "◆ Purge · Q quit", brand)
+        } else {
+            let title_line = if cols >= 44 {
+                "◆ PURGE${std.text.repeat(" ", cols.saturating_sub(18))}v$VERSION"
+            } else {
+                "◆ PURGE  v$VERSION"
+            }
+            line(mut screen, 0, title_line, brand)
+            line(mut screen, 1, subtitle, muted)
+            let start_y: u64 = 3
+            if !toast.is_empty() && height >= 12 {
+                line(mut screen, 2, toast, if toast.starts_with("!") { accent } else { ok })
+                start_y = 4
+            }
+            for i in 0..rows.len() {
+                let y = start_y + i
+                if y + 2 > height { break }
+                let mark = if i == cursor { "›" } else { " " }
+                let name = tui_pad_right(rows[i].0, 11)
+                let desc = if cols >= 52 { "  ${rows[i].1}" } else { "" }
+                line(mut screen, y, "$mark ${i + 1}  $name$desc", if i == cursor { active_row } else { plain })
+            }
+            let rec_label = if staged_count > 0 { "R Recovery ($staged_count)" } else { "R Recovery" }
+            let help = if cols < 74 { "↑↓  Enter  C Custom  $rec_label  P  U  Q" }
+                else { "↑↓ move   Enter open   C Custom   $rec_label   P Protect   U Update   Q Quit" }
+            line(mut screen, height - 1, help, accent)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "quit" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "quit" }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let action = tui_home_step(mut cursor, event)
+            if !action.is_empty() { return action }
+        }
+    }
+}
+
+priv fn tui_select_one(title_text: str, subtitle: str, items: Vec<TuiItem>, is_root: bool, color: bool) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if items.is_empty() { return "" }
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let cursor: u64 = 0
+    let tick: u64 = 0
+    screen.dirty = true
+    let max_name: u64 = 12
+    for item in items {
+        let w = item.name.char_count()
+        if w > max_name { max_name = std.num.min(28u64, w) }
+    }
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let brand = terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_BOLD }
+    let active_row = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_REVERSE }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 8 {
+            line(mut screen, 0, "q back · Resize terminal", muted)
+        } else {
+            let header = if is_root { "◆ Purge   v$VERSION" } else { "◆ Purge  /  $title_text" }
+            line(mut screen, 0, header, if is_root { brand } else { accent })
+            let start_y: u64 = if subtitle.is_empty() { 2 } else { line(mut screen, 1, subtitle, muted); 3 }
+            let cap = height.saturating_sub(start_y + 2)
+            let top = if cap == 0 { 0 } else { (cursor + 1).saturating_sub(cap) }
+            for i in top..std.num.min(items.len(), top + cap) {
+                let item = items[i]
+                let y = start_y + (i - top)
+                let mark = if i == cursor { "›" } else { " " }
+                let label = tui_clip_right(item.name, max_name)
+                let extra = if cols >= 54 && !item.detail.is_empty() { "   ${item.detail}" } else { "" }
+                let badge = if item.badge.is_empty() { "" } else { "  ·  ${item.badge}" }
+                line(mut screen, y, "$mark $label$extra$badge", if i == cursor { active_row } else { plain })
+            }
+            let max_jump = std.num.min(9u64, items.len())
+            let leave = if is_root { "q quit" } else { "Esc back" }
+            let help = if cols < 48 { "↑↓  Enter  $leave" }
+                else { "↑↓ move   Enter open   1–$max_jump jump   $leave" }
+            line(mut screen, height - 1, help, accent)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "" }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let res = tui_select_step(mut cursor, event, items.len())
+            if res == -2 { return "" }
+            if res >= 0 { return items[res.to_u64()].key.clone() }
+        }
+    }
+}
+
+priv fn tui_render_tabs(mut screen: terminal.Screen, y: u64, tabs: Vec<str>, active: u64, cols: u64) -> u64 {
+    let x: u64 = 1
+    let dim = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let sel = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_UNDERLINE }
+    for i in 0..tabs.len() {
+        let label = if i == active { "[${tabs[i]}]" } else { " ${tabs[i]} " }
+        let w = label.char_count()
+        if x + w + 1 >= cols { break }
+        let _ = terminal.put_str_clipped(mut screen.grid, x, y, cols.saturating_sub(x + 1), label, if i == active { sel } else { dim })
+        x += w + 1
+    }
+    x
+}
+
+priv fn tui_tab_needs_load(tabs: Vec<str>, tab_idx: u64, unloaded: Set<str>) -> bool {
+    tab_idx < tabs.len() && unloaded.contains(tabs[tab_idx])
+}
+
+priv fn tui_multi_select_tabbed_ex(title_text: str, subtitle: str, items: Vec<TuiItem>, tabs: Vec<str>,
+                                    allow_all: bool, secondary_label: str, read_only_tab: str,
+                                    initial_tab: u64, initial_selected: Set<str>, unloaded: Set<str>,
+                                    initial_cursor: u64, initial_show_blocked: bool, allow_inspect: bool,
+                                    color: bool) -> TuiPickResult
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if items.is_empty() && tabs.is_empty() {
+        return TuiPickResult { tab: initial_tab, selected: initial_selected.clone(), cursor: initial_cursor, show_blocked: initial_show_blocked }
+    }
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() {
+        return TuiPickResult { tab: initial_tab, selected: initial_selected.clone(), cursor: initial_cursor, show_blocked: initial_show_blocked }
+    }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let state = MultiState { tab: initial_tab, selected: initial_selected.clone(), cursor: initial_cursor, show_blocked: initial_show_blocked }
+    let has_secondary = !secondary_label.is_empty()
+    let tick: u64 = 0
+    screen.dirty = true
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
+    let active_row = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_REVERSE }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 9 {
+            line(mut screen, 0, "q back · Resize terminal", warn)
+        } else {
+            let blocked_count: u64 = 0
+            for item in items {
+                if tui_tab_matches(item.group, tabs, state.tab) && !item.blocked.is_empty() { blocked_count += 1 }
+            }
+            let sel_bytes: u64 = 0
+            for item in items { if state.selected.contains(item.key) { sel_bytes = sel_bytes.saturating_add(item.bytes) } }
+            let has_sizes = items.any { item => item.bytes > 0 }
+            let header = if state.show_blocked {
+                "◆ Purge  /  $title_text  ·  Kept in place ($blocked_count)"
+            } else if state.selected.len() == 0 {
+                if subtitle.is_empty() { "◆ Purge  /  $title_text" } else { "◆ Purge  /  $title_text   ·   $subtitle" }
+            } else if has_sizes {
+                "◆ Purge  /  $title_text   ·   ${state.selected.len()} selected · ${size(sel_bytes)}"
+            } else {
+                "◆ Purge  /  $title_text   ·   ${state.selected.len()} selected"
+            }
+            line(mut screen, 0, header, if state.show_blocked { warn } else { accent })
+            let shown = tui_visible_tabbed(items, state, tabs)
+            let start_y: u64 = 2
+            if state.typing || !state.filter.is_empty() {
+                line(mut screen, 1, "/${state.filter}${if state.typing { "▏" } else { "" }}   ${shown.len()} matches", accent)
+                start_y = 3
+            } else if !tabs.is_empty() {
+                let end_x = tui_render_tabs(mut screen, 1, tabs, state.tab, cols)
+                if !state.show_blocked && blocked_count > 0 {
+                    let hint = "  ($blocked_count kept · b)"
+                    let hw = hint.char_count()
+                    if end_x + hw + 1 < cols {
+                        let _ = terminal.put_str_clipped(mut screen.grid, end_x, 1, cols.saturating_sub(end_x + 1), hint, muted)
+                    }
+                }
+                start_y = 3
+            } else {
+                let sort_tag = if state.sort_by_size { "sorted by size" } else { "sorted by name" }
+                line(mut screen, 1, if state.show_blocked { "Blocked for safety · press b to return" } else { sort_tag }, muted)
+                start_y = 3
+            }
+            let in_read_only = !read_only_tab.is_empty() && state.tab < tabs.len() &&
+                std.text.ascii_lower_str(tabs[state.tab]) == std.text.ascii_lower_str(read_only_tab)
+            if shown.is_empty() {
+                line(mut screen, start_y + 1,
+                    if !state.filter.is_empty() { "No matching items." }
+                    else if state.show_blocked { "Nothing kept in place." }
+                    else { "No items in this view." }, muted)
+            } else {
+                let max_bytes: u64 = 0
+                let max_name: u64 = 14
+                for idx in shown {
+                    let it = items[idx]
+                    if it.bytes > max_bytes { max_bytes = it.bytes }
+                    let w = it.name.char_count()
+                    if w > max_name { max_name = std.num.min(30u64, w) }
+                }
+                let show_bars = has_sizes && max_bytes > 0 && cols >= 70 && !state.show_blocked
+                let show_group = !tabs.is_empty() && state.tab == 0 && std.text.ascii_lower_str(tabs[0]) == "all" && cols >= 82
+                let cap = height.saturating_sub(start_y + 2)
+                if state.cursor >= shown.len() { state.cursor = shown.len() - 1 }
+                let top = if cap == 0 { 0 } else { (state.cursor + 1).saturating_sub(cap) }
+                for row in top..std.num.min(shown.len(), top + cap) {
+                    let item = items[shown[row]]
+                    let y = start_y + (row - top)
+                    let cur = if row == state.cursor { "›" } else { " " }
+                    let label = tui_clip_right(safe_label(item.name), max_name)
+                    if state.show_blocked {
+                        line(mut screen, y, "$cur · $label   ${item.blocked}", if row == state.cursor { active_row } else { muted })
+                    } else if in_read_only {
+                        let sz = if has_sizes && item.bytes > 0 { "  ${pad(size(item.bytes), 9)}" } else { "" }
+                        line(mut screen, y, "$cur   $label$sz   ${item.detail}", if row == state.cursor { active_row } else { muted })
+                    } else {
+                        let box = if state.selected.contains(item.key) { "●" } else { "○" }
+                        let bar = if show_bars { "  ${tui_bar(item.bytes, max_bytes, 8)}" } else { "" }
+                        let sz = if has_sizes { "  ${pad(if item.bytes > 0 { size(item.bytes) } else { "—" }, 9)}" } else { "" }
+                        let grp = if show_group && !item.group.is_empty() { "  [${tui_pad_right(item.group, 9)}]" } else { "" }
+                        let det = if cols >= 92 && !item.detail.is_empty() { "  ${item.detail}" } else if !show_bars && cols >= 70 && !item.detail.is_empty() { "  ${item.detail}" } else { "" }
+                        let badge = if !item.badge.is_empty() { "  · ${item.badge}" } else { "" }
+                        let style = if row == state.cursor { active_row } else if state.selected.contains(item.key) { accent } else { plain }
+                        line(mut screen, y, "$cur $box $label$bar$sz$grp$det$badge", style)
+                    }
+                }
+            }
+            let help = if state.typing { "Type to filter   Enter keep   Esc clear" }
+                else if state.show_blocked {
+                    "↑↓ scroll${if allow_inspect { "   i inspect" } else { "" }}   b back to list   q back"
+                }
+                else if in_read_only { "↑↓ scroll   Tab view   / filter   q back" }
+                else if cols < 72 { "↑↓  Space  Enter${if allow_inspect { "  i" } else { "" }}${if has_secondary { "  t $secondary_label" } else { "" }}  Tab  /  q" }
+                else {
+                    let tab_part = if tabs.len() > 1 { "  Tab view" } else { "" }
+                    let sec_part = if has_secondary { "  t $secondary_label" } else { "" }
+                    let insp_part = if allow_inspect { "  i inspect" } else { "" }
+                    let all_part = if allow_all { "  a all" } else { "" }
+                    let kept_part = if blocked_count > 0 { "  b kept($blocked_count)" } else { "" }
+                    "↑↓  Space select  Enter review$insp_part$sec_part$tab_part  / filter  s sort$all_part$kept_part  q back"
+                }
+            line(mut screen, height - 1, help, accent)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) {
+            return TuiPickResult { tab: state.tab, selected: state.selected, cursor: state.cursor, show_blocked: state.show_blocked }
+        }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 {
+            return TuiPickResult { tab: state.tab, selected: state.selected, cursor: state.cursor, show_blocked: state.show_blocked }
+        }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            tui_multi_step_ex(mut state, event, items, tabs, allow_all, has_secondary, allow_inspect, read_only_tab)
+            if state.cancelled {
+                return TuiPickResult { tab: state.tab, selected: state.selected, cursor: state.cursor, show_blocked: state.show_blocked }
+            }
+            if state.inspect {
+                let shown = tui_visible_tabbed(items, state, tabs)
+                let idx: Option<u64> = if state.cursor < shown.len() { .Some(shown[state.cursor]) } else { .None }
+                return TuiPickResult { tab: state.tab, selected: state.selected, inspect_idx: idx, cursor: state.cursor, show_blocked: state.show_blocked }
+            }
+            if state.done {
+                return TuiPickResult {
+                    picked: tui_multi_result(items, state), secondary: state.secondary,
+                    tab: state.tab, selected: state.selected, cursor: state.cursor, show_blocked: state.show_blocked,
+                }
+            }
+            if tui_tab_needs_load(tabs, state.tab, unloaded) {
+                return TuiPickResult { tab: state.tab, selected: state.selected, needs_load: true, cursor: state.cursor, show_blocked: state.show_blocked }
+            }
+        }
+    }
+}
+
+priv fn tui_multi_select_tabbed_lazy(title_text: str, subtitle: str, items: Vec<TuiItem>, tabs: Vec<str>,
+                                      allow_all: bool, secondary_label: str, read_only_tab: str,
+                                      initial_tab: u64, initial_selected: Set<str>, unloaded: Set<str>,
+                                      color: bool) -> (Vec<str>, bool, u64, Set<str>, bool)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let res = tui_multi_select_tabbed_ex(
+        title_text, subtitle, items, tabs, allow_all, secondary_label, read_only_tab,
+        initial_tab, initial_selected, unloaded, 0, false, false, color
+    )
+    (res.picked, res.secondary, res.tab, res.selected, res.needs_load)
+}
+
+priv fn tui_multi_select_tabbed_sub(title_text: str, subtitle: str, items: Vec<TuiItem>, tabs: Vec<str>,
+                                     allow_all: bool, secondary_label: str, read_only_tab: str, color: bool) -> (Vec<str>, bool)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let res = tui_multi_select_tabbed_lazy(title_text, subtitle, items, tabs, allow_all, secondary_label, read_only_tab, 0, Set.new(), Set.new(), color)
+    (res.0, res.1)
+}
+
+priv fn tui_multi_select_tabbed(title_text: str, items: Vec<TuiItem>, tabs: Vec<str>,
+                                 allow_all: bool, secondary_label: str, color: bool) -> (Vec<str>, bool)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    tui_multi_select_tabbed_sub(title_text, "", items, tabs, allow_all, secondary_label, "", color)
+}
+
+priv fn tui_multi_select(title_text: str, items: Vec<TuiItem>, allow_all: bool, color: bool) -> Vec<str>
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    tui_multi_select_tabbed_sub(title_text, "", items, [], allow_all, "", "", color).0
+}
+
+priv fn tui_confirm(title_text: str, rows: Vec<(str, str)>, note: str, action_label: str, color: bool) -> bool
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return false }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let scroll: u64 = 0
+    let tick: u64 = 0
+    screen.dirty = true
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 8 {
+            line(mut screen, 0, "Enter confirm · Esc cancel", accent)
+        } else {
+            line(mut screen, 0, "◆ Purge  /  $title_text", accent)
+            let reserved: u64 = if note.is_empty() { 4 } else { 6 }
+            let cap = height.saturating_sub(reserved)
+            if scroll + cap > rows.len() { scroll = rows.len().saturating_sub(cap) }
+            for i in scroll..std.num.min(rows.len(), scroll + cap) {
+                let style = match rows[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, _ => plain }
+                line(mut screen, 2 + (i - scroll), rows[i].1, style)
+            }
+            if !note.is_empty() && height >= 7 {
+                line(mut screen, height - 3, note, muted)
+            }
+            let help = if cols < 52 { "Enter $action_label  ·  Esc cancel" }
+                else { "Enter  $action_label     ·     Esc / q  cancel" }
+            line(mut screen, height - 1, help, accent)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return false }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return false }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            if event is .Key { code, kind, .. } {
+                if kind != terminal.KEY_RELEASE {
+                    if code == terminal.KEY_DOWN || event.types('j') {
+                        if scroll + 1 < rows.len() { scroll += 1 }
+                    } else if code == terminal.KEY_UP || event.types('k') {
+                        scroll = scroll.saturating_sub(1)
+                    }
+                }
+            }
+            let act = tui_confirm_step(event)
+            if act == 1 { return true }
+            if act == -1 { return false }
+        }
+    }
+}
+
+// Returns: "" = stay, "done", "undo", "trash", or "custom".
+priv fn tui_quick_step(mut scroll: u64, mut show_kept: bool, event: terminal.Event,
+                       has_staged: bool, has_kept: bool, row_count: u64) -> str {
+    let .Key { code, mods, kind, .. } = event else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return "done" }
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || event.types('q') || event.types('Q') { return "done" }
+    if !chord {
+        if has_staged && (event.types('u') || event.types('U')) { return "undo" }
+        if has_staged && (event.types('t') || event.types('T')) { return "trash" }
+        if event.types('c') || event.types('C') { return "custom" }
+        if (has_kept || show_kept) && (event.types('b') || event.types('B')) {
+            show_kept = !show_kept
+            scroll = 0
+            return ""
+        }
+    }
+    if row_count > 1 {
+        let last = row_count - 1
+        if code == terminal.KEY_DOWN || event.types('j') {
+            if scroll < last { scroll += 1 }
+        } else if code == terminal.KEY_UP || event.types('k') {
+            scroll = scroll.saturating_sub(1)
+        } else if code == terminal.KEY_PAGE_DOWN {
+            scroll = std.num.min(last, scroll + 10)
+        } else if code == terminal.KEY_PAGE_UP {
+            scroll = scroll.saturating_sub(10)
+        }
+    }
+    ""
+}
+
+priv fn tui_quick_summary(cleaned: Vec<TuiItem>, kept: Vec<TuiItem>, total_bytes: u64,
+                          summary_bar: str, color: bool) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "done" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let scroll: u64 = 0
+    let show_kept = false
+    let tick: u64 = 0
+    screen.dirty = true
+    let sorted: Vec<u64> = []
+    for i in 0..cleaned.len() { sorted.push(i) }
+    sorted.sort_by { a, b =>
+        cleaned[b].bytes.cmp(cleaned[a].bytes)
+            .then(std.text.ascii_lower_str(cleaned[a].name).cmp(std.text.ascii_lower_str(cleaned[b].name)))
+    }
+    let max_bytes: u64 = 0
+    let max_name: u64 = 14
+    for it in cleaned {
+        if it.bytes > max_bytes { max_bytes = it.bytes }
+        let w = it.name.char_count()
+        if w > max_name { max_name = std.num.min(30u64, w) }
+    }
+    let max_kept_name: u64 = 14
+    for it in kept {
+        let w = it.name.char_count()
+        if w > max_kept_name { max_kept_name = std.num.min(30u64, w) }
+    }
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        let active_len = if show_kept { kept.len() } else { sorted.len() }
+        if cols < 28 || height < 9 {
+            line(mut screen, 0, "Enter done · Resize terminal", ok)
+        } else {
+            let header = if show_kept {
+                "◆ Purge  /  Quick Clean  ·  Kept in place (${kept.len()})"
+            } else if !cleaned.is_empty() {
+                "◆ Purge  /  Quick Clean complete   ·   ${size(total_bytes)} staged (${cleaned.len()} item${if cleaned.len() == 1 { "" } else { "s" }})"
+            } else {
+                "◆ Purge  /  Already clean   ·   0 B staged"
+            }
+            line(mut screen, 0, header, if show_kept { warn } else { ok })
+            if !summary_bar.is_empty() {
+                line(mut screen, 1, summary_bar, muted)
+            }
+            let start_y: u64 = 3
+            let show_note = height >= 10 && !cleaned.is_empty() && !show_kept
+            let reserved: u64 = if show_note { 4 } else { 2 }
+            let cap = height.saturating_sub(start_y + reserved)
+            if scroll + cap > active_len { scroll = active_len.saturating_sub(cap) }
+            if active_len == 0 {
+                let empty_msg = if show_kept {
+                    "Nothing was kept in place."
+                } else {
+                    "No safe user caches needed cleaning. Press c for Custom Clean (projects, installers, system caches)."
+                }
+                line(mut screen, start_y, empty_msg, muted)
+            } else if show_kept {
+                for row in scroll..std.num.min(kept.len(), scroll + cap) {
+                    let it = kept[row]
+                    let y = start_y + (row - scroll)
+                    let label = tui_clip_right(safe_label(it.name), max_kept_name)
+                    let reason = if it.blocked.is_empty() { "Skipped" } else { it.blocked.clone() }
+                    line(mut screen, y, "  · $label   $reason", muted)
+                }
+            } else {
+                let show_bars = max_bytes > 0 && cols >= 70
+                let show_group = cols >= 82
+                for row in scroll..std.num.min(sorted.len(), scroll + cap) {
+                    let it = cleaned[sorted[row]]
+                    let y = start_y + (row - scroll)
+                    let label = tui_clip_right(safe_label(it.name), max_name)
+                    let bar = if show_bars { "  ${tui_bar(it.bytes, max_bytes, 8)}" } else { "" }
+                    let sz = "  ${pad(size(it.bytes), 9)}"
+                    let grp = if show_group && !it.group.is_empty() { "  [${tui_pad_right(it.group, 8)}]" } else { "" }
+                    let det = if cols >= 96 && !it.detail.is_empty() { "  ${it.detail}" } else { "" }
+                    line(mut screen, y, "  ✓ $label$bar$sz$grp$det", plain)
+                }
+            }
+            if show_note {
+                line(mut screen, height - 3, "Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", muted)
+            }
+            let help = if show_kept {
+                "↑↓ scroll   b back to summary   Enter done"
+            } else if !cleaned.is_empty() {
+                if cols < 72 {
+                    "Enter done  u undo  t trash  c custom${if !kept.is_empty() { "  b kept" } else { "" }}"
+                } else {
+                    "Enter done   u undo all   t Trash all   c custom clean${if !kept.is_empty() { "   b kept(${kept.len()})" } else { "" }}"
+                }
+            } else {
+                "Enter done   c custom clean${if !kept.is_empty() { "   b kept(${kept.len()})" } else { "" }}"
+            }
+            line(mut screen, height - 1, help, accent)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "done" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "done" }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let act = tui_quick_step(mut scroll, mut show_kept, event, !cleaned.is_empty(), !kept.is_empty(), active_len)
+            if !act.is_empty() { return act }
+        }
+    }
+}
+
+priv fn tui_view_lines(title_text: str, subtitle: str, rows: Vec<(str, str)>, color: bool)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let scroll: u64 = 0
+    let tick: u64 = 0
+    screen.dirty = true
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 8 {
+            line(mut screen, 0, "Enter / Esc back · Resize terminal", accent)
+        } else {
+            line(mut screen, 0, "◆ Purge  /  $title_text", accent)
+            let start_y: u64 = if subtitle.is_empty() { 2 } else { line(mut screen, 1, subtitle, muted); 3 }
+            let cap = height.saturating_sub(start_y + 2)
+            if scroll + cap > rows.len() { scroll = rows.len().saturating_sub(cap) }
+            if rows.is_empty() {
+                line(mut screen, start_y, "No details found.", muted)
+            } else {
+                for i in scroll..std.num.min(rows.len(), scroll + cap) {
+                    let style = match rows[i].0 { "ok" => ok, "warn" => warn, "muted" => muted, "accent" => accent, _ => plain }
+                    line(mut screen, start_y + (i - scroll), rows[i].1, style)
+                }
+            }
+            line(mut screen, height - 1, "↑↓ scroll   Enter / Esc back", accent)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            if event is .Key { code, mods, kind, .. } {
+                if kind == terminal.KEY_RELEASE { continue }
+                if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return }
+                if code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE || event.types('q') || event.types('Q') { return }
+                if rows.len() > 1 {
+                    let last = rows.len() - 1
+                    if code == terminal.KEY_DOWN || event.types('j') {
+                        if scroll < last { scroll += 1 }
+                    } else if code == terminal.KEY_UP || event.types('k') {
+                        scroll = scroll.saturating_sub(1)
+                    } else if code == terminal.KEY_PAGE_DOWN {
+                        scroll = std.num.min(last, scroll + 10)
+                    } else if code == terminal.KEY_PAGE_UP {
+                        scroll = scroll.saturating_sub(10)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Returns: "" = stay, "done", "undo", "trash", or "clean_caches".
+priv fn tui_uninstall_step(mut scroll: u64, event: terminal.Event,
+                           has_staged: bool, has_followup: bool, row_count: u64) -> str {
+    let .Key { code, mods, kind, .. } = event else { return "" }
+    if kind == terminal.KEY_RELEASE { return "" }
+    let chord = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return "done" }
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER || event.types('q') || event.types('Q') { return "done" }
+    if !chord {
+        if has_staged && (event.types('u') || event.types('U')) { return "undo" }
+        if has_staged && (event.types('t') || event.types('T')) { return "trash" }
+        if has_followup && (event.types('l') || event.types('L')) { return "clean_caches" }
+    }
+    if row_count > 1 {
+        let last = row_count - 1
+        if code == terminal.KEY_DOWN || event.types('j') {
+            if scroll < last { scroll += 1 }
+        } else if code == terminal.KEY_UP || event.types('k') {
+            scroll = scroll.saturating_sub(1)
+        } else if code == terminal.KEY_PAGE_DOWN {
+            scroll = std.num.min(last, scroll + 10)
+        } else if code == terminal.KEY_PAGE_UP {
+            scroll = scroll.saturating_sub(10)
+        }
+    }
+    ""
+}
+
+priv fn tui_uninstall_summary(staged: Vec<TuiItem>, followup: Vec<TuiItem>,
+                              total_staged: u64, total_followup: u64,
+                              kept_data_paths: u64, color: bool) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { return "done" }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let scroll: u64 = 0
+    let tick: u64 = 0
+    screen.dirty = true
+    let max_bytes: u64 = 0
+    let max_name: u64 = 14
+    for it in staged {
+        if it.bytes > max_bytes { max_bytes = it.bytes }
+        let w = it.name.char_count()
+        if w > max_name { max_name = std.num.min(30u64, w) }
+    }
+    for it in followup {
+        if it.bytes > max_bytes { max_bytes = it.bytes }
+        let w = it.name.char_count()
+        if w > max_name { max_name = std.num.min(30u64, w) }
+    }
+    let rows: Vec<(str, str)> = []
+    for it in staged {
+        let label = tui_clip_right(safe_label(it.name), max_name)
+        let bar = if max_bytes > 0 { "  ${tui_bar(it.bytes, max_bytes, 8)}" } else { "" }
+        let sz = "  ${pad(if it.bytes > 0 { size(it.bytes) } else { "—" }, 9)}"
+        let det = if !it.detail.is_empty() { "  ${it.detail}" } else { "" }
+        rows.push(("plain", "  ✓ $label$bar$sz$det"))
+    }
+    if !followup.is_empty() {
+        rows.push(("muted", ""))
+        rows.push(("accent", "  Safe caches & logs ready to stage (press l)"))
+        for it in followup {
+            let label = tui_clip_right(safe_label(it.name), max_name)
+            let sz = "  ${pad(if it.bytes > 0 { size(it.bytes) } else { "—" }, 9)}"
+            let det = if !it.detail.is_empty() { "  ${it.detail}" } else { "" }
+            rows.push(("muted", "  ○ $label$sz$det"))
+        }
+    }
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let ok = terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_BOLD }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let extra = if !followup.is_empty() {
+        " · ${followup.len()} safe cache/log folder${if followup.len() == 1 { "" } else { "s" }} (${size(total_followup)}) ready"
+    } else {
+        " · no extra safe caches found"
+    }
+    let sub = "Personal/settings kept ($kept_data_paths path${if kept_data_paths == 1 { "" } else { "s" }})$extra"
+    loop {
+        terminal.clear(mut screen.grid)
+        let cols = screen.cols.to_u64()
+        let height = screen.rows.to_u64()
+        if cols < 28 || height < 9 {
+            line(mut screen, 0, "Enter done · Resize terminal", ok)
+        } else {
+            line(mut screen, 0, "◆ Purge  /  Uninstall complete   ·   ${size(total_staged)} staged (${staged.len()} item${if staged.len() == 1 { "" } else { "s" }})", ok)
+            line(mut screen, 1, sub, muted)
+            let start_y: u64 = 3
+            let show_note = height >= 10
+            let reserved: u64 = if show_note { 4 } else { 2 }
+            let cap = height.saturating_sub(start_y + reserved)
+            if scroll + cap > rows.len() { scroll = rows.len().saturating_sub(cap) }
+            for i in scroll..std.num.min(rows.len(), scroll + cap) {
+                let style = match rows[i].0 { "muted" => muted, "accent" => accent, _ => plain }
+                line(mut screen, start_y + (i - scroll), rows[i].1, style)
+            }
+            if show_note {
+                line(mut screen, height - 3, "Staged in ~/.purge-mac (100% undoable). Press u to undo or t to send to Trash.", muted)
+            }
+            let cache_part = if !followup.is_empty() { "   l clean caches (${size(total_followup)})" } else { "" }
+            let help = if cols < 72 {
+                "Enter done  u undo  t trash${if !followup.is_empty() { "  l caches" } else { "" }}"
+            } else {
+                "Enter done   u undo all   t Trash all$cache_part"
+            }
+            line(mut screen, height - 1, help, accent)
+        }
+        tick += 1
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return "done" }
+        let n = host.read(screen.wait_deadline(0), mut input)
+        if n < 0 { return "done" }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            let act = tui_uninstall_step(mut scroll, event, !staged.is_empty(), !followup.is_empty(), rows.len())
+            if !act.is_empty() { return act }
+        }
+    }
+}
+
+priv fn tui_pause(label: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !console() { return }
+    std.sys.Stdio.write_out("  $label")?
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut buf, 64)?
+}

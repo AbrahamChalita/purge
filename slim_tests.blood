@@ -1,0 +1,152 @@
+namespace purge
+
+priv layer FakeSlim(thin_ok: bool, sign_ok: bool): SlimSys needs { std.sys.Fs, std.sys.Process } {
+    fn lipo_info(path: str) -> Option<str> {
+        let content = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+        if content.starts_with("universal") {
+            .Some("Architectures in the fat file: $path are: x86_64 arm64 \narchitecture x86_64\n    size 200000\narchitecture arm64\n    size 180000\n")
+        } else {
+            .Some("Non-fat file: $path is architecture: arm64\n")
+        }
+    }
+    fn thin_arm64(src: str, dst: str) -> bool {
+        if !thin_ok { return false }
+        let ok = try {
+            std.sys.write_text(dst, "arm64-only")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        ok
+    }
+    fn clone_bundle(src: str, dst: str) -> bool {
+        try {
+            std.sys.Fs.make_dir_all("$dst/Contents/MacOS")?
+            let body = std.sys.Fs.read_text("$src/Contents/MacOS/tool")?
+            std.sys.write_text("$dst/Contents/MacOS/tool", body)?
+            let _ = capture("/bin/chmod", ["755", "$dst/Contents/MacOS/tool"])
+            true
+        } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+    }
+    fn adhoc_sign(_app_path: str) -> bool { sign_ok }
+    fn remove_work(path: str) -> bool {
+        if !path.ends_with("/work.app") && !path.ends_with("/replaced.app") { return false }
+        try {
+            let _ = std.sys.Fs.remove("$path/Contents/MacOS/tool")?
+            std.sys.Fs.remove("$path/Contents/MacOS")?
+            std.sys.Fs.remove("$path/Contents")?
+            std.sys.Fs.remove(path)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "lipo parser computes savings and slim keys validate bundle names" {
+    let fat = "architecture x86_64\n    size 300000\narchitecture arm64\n    size 250000\n"
+    let slices = parse_lipo_slices(fat)
+    assert slices.len() == 2 && universal_savings(slices) == 300_000
+    assert universal_savings(parse_lipo_slices("architecture arm64\n    size 100\n")) == 0
+    assert universal_savings(parse_lipo_slices("architecture x86_64\n    size 100\n")) == 0
+    assert parse_lipo_slices("garbage").is_empty()
+    let .Some(local) = slim_item(false, "My App") else { assert false; return }
+    assert slim_key(local.key) && bundle_key(local.key)
+    assert slim_cache(local.key) is .Some(_) && cache_for(local.key) is .Some(_)
+    assert original("/Users/me", local) == "/Users/me/Applications/My App.app"
+    assert slim_cache("slim.app.ZZ") is .None
+}
+
+test "slim rejects App Store apps, failed thinning leaves original untouched, and undo restores original" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live, FakeSlim(true, true) } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-slim")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        // App Store app and apps with bundled LoginItems must be refused.
+        let store = "$home/Applications/Store.app"
+        std.sys.Fs.make_dir_all("$store/Contents/_MASReceipt")?
+        std.sys.write_text("$store/Contents/_MASReceipt/receipt", "receipt")?
+        assert slim_eligible_reason(home, store, std.os.current_euid() ?? 0, "").contains("App Store")
+        let login = "$home/Applications/LoginItem.app"
+        std.sys.Fs.make_dir_all("$login/Contents/Library/LoginItems")?
+        assert slim_eligible_reason(home, login, std.os.current_euid() ?? 0, "").contains("background items")
+        // Normal universal app.
+        let app = "$home/Applications/Fixture.app"
+        std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+        let payload_data = "universal${std.text.repeat("0", 65_536)}"
+        std.sys.write_text("$app/Contents/MacOS/tool", payload_data)?
+        assert capture("/bin/chmod", ["755", "$app/Contents/MacOS/tool"]) is .Some(_)
+        let .Some(cache) = slim_item(false, "Fixture") else { assert false; return }
+        // Failure during thinning must leave original untouched.
+        provide { FakeSlim(false, true) } {
+            std.sys.Stdio.CaptureControl.set_tty(true)
+            std.sys.Stdio.CaptureControl.feed_text("slim Fixture.app\n")
+            assert slim_apply(home, dev, cache, true) == 1
+            assert std.sys.Fs.read_text("$app/Contents/MacOS/tool")? == payload_data
+        }
+        // Success slim -> thinned app in place, original staged -> undo blocked if modified -> undo restores exact original.
+        std.sys.Stdio.CaptureControl.set_tty(true)
+        std.sys.Stdio.CaptureControl.feed_text("slim Fixture.app\n")
+        assert slim_apply(home, dev, cache, true) == 0
+        assert std.sys.Fs.read_text("$app/Contents/MacOS/tool")? == "arm64-only"
+        let id = ""
+        for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries {
+            if entry.name.ends_with("-${cache.key}") && path_state("$home/$VAULT/${entry.name}/staged", .Dir) is .Present {
+                id = entry.name.clone()
+            }
+        }
+        assert !id.is_empty()
+        assert std.sys.Fs.read_text("$home/$VAULT/$id/payload.app/Contents/MacOS/tool")? == payload_data
+        std.sys.Stdio.CaptureControl.feed_text("undo $id\n")
+        assert recover_command(home, dev, "undo", id, true) == 0
+        assert std.sys.Fs.read_text("$app/Contents/MacOS/tool")? == payload_data
+        // Slim again, verify modifying the slimmed app blocks automatic undo, then trash original.
+        std.sys.Stdio.CaptureControl.feed_text("slim Fixture.app\n")
+        assert slim_apply(home, dev, cache, true) == 0
+        let id2 = ""
+        for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries {
+            if entry.name != id && entry.name.ends_with("-${cache.key}") && path_state("$home/$VAULT/${entry.name}/staged", .Dir) is .Present {
+                id2 = entry.name.clone()
+            }
+        }
+        assert !id2.is_empty()
+        std.sys.Stdio.CaptureControl.feed_text("trash $id2\n")
+        assert recover_command(home, dev, "trash", id2, true) == 0
+        assert path_state("$home/.Trash/Purge-$id2.app/Contents/MacOS/tool", .File) is .Present
+        // Restore from Trash, slim a third time, and verify modifying the slimmed app blocks automatic undo.
+        std.sys.Stdio.CaptureControl.feed_text("undo $id2\n")
+        assert recover_command(home, dev, "undo", id2, true) == 0
+        std.sys.Stdio.CaptureControl.feed_text("slim Fixture.app\n")
+        assert slim_apply(home, dev, cache, true) == 0
+        let id3 = ""
+        for entry in std.sys.Fs.list_lossless("$home/$VAULT")?.entries {
+            if entry.name != id && entry.name != id2 && entry.name.ends_with("-${cache.key}") && path_state("$home/$VAULT/${entry.name}/staged", .Dir) is .Present {
+                id3 = entry.name.clone()
+            }
+        }
+        assert !id3.is_empty()
+        std.sys.write_text("$app/Contents/MacOS/tool", "updated-externally")?
+        std.sys.Stdio.CaptureControl.feed_text("undo $id3\n")
+        assert recover_command(home, dev, "undo", id3, true) == 1
+    }
+}
+
+test "is_macho_fat_magic and is_fat_macho_file filter non-fat binaries in-process" {
+    assert is_macho_fat_magic([0xcau8, 0xfeu8, 0xbau8, 0xbeu8])
+    assert is_macho_fat_magic([0xbeu8, 0xbau8, 0xfeu8, 0xcau8])
+    assert is_macho_fat_magic([0xcau8, 0xfeu8, 0xbau8, 0xbfu8])
+    assert is_macho_fat_magic([0xbfu8, 0xbau8, 0xfeu8, 0xcau8])
+    assert !is_macho_fat_magic([0xcfu8, 0xfau8, 0xedu8, 0xfeu8])
+    assert !is_macho_fat_magic([0x7fu8, 0x45u8, 0x4cu8, 0x46u8])
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-fat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.write("$root/fat", std.text.from_hex("cafebabe")?)?
+        std.sys.Fs.write("$root/thin", std.text.from_hex("cffaedfe")?)?
+        std.sys.Fs.write("$root/short", std.text.from_hex("cafe")?)?
+        assert is_fat_macho_file("$root/fat")
+        assert !is_fat_macho_file("$root/thin")
+        assert !is_fat_macho_file("$root/short")
+        assert !is_fat_macho_file("$root/missing")
+    }
+}

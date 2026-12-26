@@ -1,0 +1,404 @@
+namespace purge
+
+// Live system readings from fixed macOS tools and one kernel counter. Read-only.
+priv const STATUS_EVERY: u64 = 2_000_000_000
+priv const STATUS_HISTORY: u64 = 48
+
+// Mach host_cpu_load_info: ticks since startup in user, system, idle, nice order.
+@repr(C)
+@derive(Copy)
+priv struct Ticks { user: u32 = 0u32, system: u32 = 0u32, idle: u32 = 0u32, nice: u32 = 0u32 }
+
+priv extern service LoadSys {
+    fn host_port() -> u32 = "mach_host_self"
+    fn host_stats(host: u32, flavor: i32, mut out: Ticks, mut count: u32) -> i32 = "host_statistics"
+}
+
+// Facts that do not change while the dashboard is open.
+priv struct Machine {
+    chip: str = "",
+    system: str = "",
+    cores: u64 = 0,
+    memory: u64 = 0,
+    booted: u64 = 0,
+    port: u32 = 0u32,
+    condition: str = "",
+    cycles: str = "",
+    capacity: str = "",
+}
+
+@derive(Copy)
+priv struct Counters { at: u64 = 0, ticks: Ticks = Ticks {}, down: u64 = 0, up: u64 = 0, disk: f64 = 0.0, net_ok: bool = false, disk_ok: bool = false }
+
+priv struct Task { cpu: str, memory: u64, name: str }
+
+priv struct Reading {
+    // None until two samples exist, or when the source could not be read.
+    cpu: Option<u64> = .None,
+    gpu: Option<u64> = .None,
+    load: str = "",
+    used: Option<u64> = .None,
+    swap: Option<u64> = .None,
+    pressure: str = "",
+    disk_total: u64 = 0,
+    disk_free: u64 = 0,
+    disk_rate: Option<u64> = .None,
+    down: Option<u64> = .None,
+    up: Option<u64> = .None,
+    battery: str = "",
+    power: str = "",
+    tasks: Vec<Task> = [],
+}
+
+priv fn number(text: str) -> Option<u64> {
+    let clean = text.trim()
+    if !all_digits(clean) { return .None }
+    try { .Some(std.text.parse_u64(clean)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
+}
+
+// The text after "NAME: " on its own line.
+priv fn field(text: str, name: str) -> str {
+    for row in text.lines() {
+        let clean = row.trim()
+        if clean.starts_with("$name:") { return clean[(name.len() + 1)..clean.len()].trim() }
+    }
+    ""
+}
+
+// "used = 854.75M" in vm.swapusage. Always megabytes.
+priv fn swap_used(text: str) -> Option<u64> {
+    let words = text.split_whitespace()
+    for i in 0..words.len() {
+        if words[i] != "used" || i + 2 >= words.len() { continue }
+        let value = words[i + 2].clone()
+        if !value.ends_with("M") { return .None }
+        return try { .Some((std.num.parse_f64(value[0..(value.len() - 1)])? * 1_048_576.0).to_u64()) } catch { std.Malformed { .. } => .None }
+    }
+    .None
+}
+
+// App memory, wired memory and the compressor, as Activity Monitor counts it.
+priv fn memory_used(text: str) -> Option<u64> {
+    let mark = tail_after(text.split("\n")[0], "page size of ")
+    let .Some(page) = number(mark.split(" ")[0]) else { return .None }
+    let sum: u64 = 0
+    for name in ["Anonymous pages", "Pages wired down", "Pages occupied by compressor"] {
+        let value = field(text, name)
+        if !value.ends_with(".") { return .None }
+        let .Some(count) = number(value[0..(value.len() - 1)]) else { return .None }
+        sum = sum.saturating_add(count)
+    }
+    let spare = field(text, "Pages purgeable")
+    let extra = if spare.ends_with(".") { number(spare[0..(spare.len() - 1)]) ?? 0 } else { 0 }
+    .Some(sum.saturating_sub(extra).saturating_mul(page))
+}
+
+// Physical interfaces only: tunnels and bridges carry the same bytes again.
+// The address column can be empty, so count columns from the right.
+priv fn network_bytes(text: str) -> Option<(u64, u64)> {
+    let down: u64 = 0
+    let up: u64 = 0
+    let found = false
+    for row in text.lines() {
+        let cells = row.split_whitespace()
+        if cells.len() < 10 || !cells[0].starts_with("en") || !cells[2].starts_with("<Link") { continue }
+        let .Some(a) = number(cells[cells.len() - 5]) else { continue }
+        let .Some(b) = number(cells[cells.len() - 2]) else { continue }
+        down = down.saturating_add(a)
+        up = up.saturating_add(b)
+        found = true
+    }
+    if found { .Some((down, up)) } else { .None }
+}
+
+// "Volume" and "Available" in 1024-byte blocks from df -k.
+priv fn disk_space(text: str) -> (u64, u64) {
+    let rows = text.trim().lines()
+    if rows.len() != 2 { return (0, 0) }
+    let cells = rows[1].split_whitespace()
+    if cells.len() < 6 { return (0, 0) }
+    ((number(cells[1]) ?? 0).saturating_mul(1024), (number(cells[3]) ?? 0).saturating_mul(1024))
+}
+
+// Total megabytes moved since startup, summed over the drives iostat lists.
+priv fn disk_moved(text: str) -> Option<f64> {
+    let rows = text.trim_end().lines()
+    if rows.len() != 3 { return .None }
+    let cells = rows[2].split_whitespace()
+    if cells.is_empty() || cells.len() % 3 != 0 { return .None }
+    let sum = 0.0
+    for i in 0..cells.len() / 3 {
+        sum += try { std.num.parse_f64(cells[i * 3 + 2])? } catch { std.Malformed { .. } => return .None }
+    }
+    .Some(sum)
+}
+
+priv fn task_rows(text: str, limit: u64) -> Vec<Task> {
+    let tasks: Vec<Task> = []
+    for row in text.lines() {
+        if tasks.len() >= limit { break }
+        let cells = row.split_whitespace()
+        if cells.len() < 3 { continue }
+        let .Some(kib) = number(cells[1]) else { continue }
+        let name = cells[2].clone()
+        for i in 3..cells.len() { name.push(" ${cells[i]}") }
+        // Any program can choose its own name, so never print control characters.
+        tasks.push(Task { cpu: cells[0].clone(), memory: kib.saturating_mul(1024), name: safe_label(name) })
+    }
+    move tasks
+}
+
+priv fn battery_line(text: str) -> (str, str) {
+    let source = if text.contains("'AC Power'") { "Plugged in" } else { "On battery" }
+    for row in text.lines() {
+        if !row.contains("InternalBattery") { continue }
+        for cell in row.split_whitespace() {
+            if !cell.ends_with("%;") { continue }
+            let parts = row.split(";")
+            let left = if parts.len() > 2 { parts[2].trim().split(" ")[0].clone() } else { "" }
+            let time = if left.contains(":") && left != "0:00" && source == "On battery" { "  ·  $left left" } else { "" }
+            return (cell[0..(cell.len() - 1)].clone(), "$source$time")
+        }
+    }
+    ("", "")
+}
+
+priv fn gpu_load(text: str) -> Option<u64> {
+    let tail = tail_after(text, "\"Device Utilization %\"=")
+    if tail.is_empty() { return .None }
+    let end: u64 = 0
+    while end < tail.len() && tail.byte(end) >= '0' && tail.byte(end) <= '9' { end += 1 }
+    number(tail[0..end])
+}
+
+priv fn pressure_name(level: str) -> str {
+    match level { "1" => "Normal", "2" => "High", "4" => "Critical", _ => "Unknown" }
+}
+
+priv fn machine() -> Machine needs { std.sys.Process, LoadSys } {
+    let info = capture("/usr/sbin/sysctl", ["hw.memsize", "hw.logicalcpu", "machdep.cpu.brand_string", "kern.osproductversion", "kern.boottime"]) ?? ""
+    let power = capture("/usr/sbin/system_profiler", ["SPPowerDataType"]) ?? ""
+    let boot = tail_after(field(info, "kern.boottime"), "{ sec = ")
+    Machine {
+        chip: safe_label(field(info, "machdep.cpu.brand_string")),
+        system: safe_label(field(info, "kern.osproductversion")),
+        cores: number(field(info, "hw.logicalcpu")) ?? 0,
+        memory: number(field(info, "hw.memsize")) ?? 0,
+        booted: number(boot.split(",")[0]) ?? 0,
+        port: LoadSys.host_port(),
+        condition: safe_label(field(power, "Condition")),
+        cycles: safe_label(field(power, "Cycle Count")),
+        capacity: safe_label(field(power, "Maximum Capacity")),
+    }
+}
+
+// Tick counters are 32 bits and wrap, so subtract without a sign.
+priv fn cpu_busy(before: Ticks, after: Ticks) -> Option<u64> {
+    let busy = after.user.wrapping_sub(before.user).to_u64() + after.system.wrapping_sub(before.system).to_u64() + after.nice.wrapping_sub(before.nice).to_u64()
+    let all = busy + after.idle.wrapping_sub(before.idle).to_u64()
+    if all == 0 { .None } else { .Some((busy * 100 + all / 2) / all) }
+}
+
+// None when a counter went backwards, for example after an interface reset.
+priv fn per_second(before: u64, after: u64, elapsed: u64) -> Option<u64> {
+    if after < before || elapsed < 1_000_000 { return .None }
+    .Some((after - before).saturating_mul(1000) / (elapsed / 1_000_000))
+}
+
+priv fn sample(box: Machine, mut last: Counters) -> Reading needs { std.sys.Process, std.sys.Clock, LoadSys } {
+    let r = Reading {}
+    let now = Counters { at: std.sys.Clock.now() }
+    let ticks = Ticks {}
+    let count: u32 = 4
+    let ticks_ok = LoadSys.host_stats(box.port, 3, mut ticks, mut count) == 0
+    now.ticks = ticks
+    if capture("/usr/sbin/netstat", ["-ibn"]) is .Some(text) {
+        if network_bytes(text) is .Some(pair) { now.down = pair.0; now.up = pair.1; now.net_ok = true }
+    }
+    if capture("/usr/sbin/iostat", ["-Id"]) is .Some(text) {
+        if disk_moved(text) is .Some(moved) { now.disk = moved; now.disk_ok = true }
+    }
+    if last.at > 0 {
+        let elapsed = now.at.saturating_sub(last.at)
+        if ticks_ok { r.cpu = cpu_busy(last.ticks, now.ticks) }
+        if last.net_ok && now.net_ok { r.down = per_second(last.down, now.down, elapsed); r.up = per_second(last.up, now.up, elapsed) }
+        if last.disk_ok && now.disk_ok && now.disk >= last.disk { r.disk_rate = per_second(0, ((now.disk - last.disk) * 1_048_576.0).to_u64(), elapsed) }
+    }
+    last = now
+    let live = capture("/usr/sbin/sysctl", ["vm.loadavg", "vm.swapusage", "kern.memorystatus_vm_pressure_level"]) ?? ""
+    r.load = safe_label(field(live, "vm.loadavg").replace("{", "").replace("}", "").trim())
+    r.swap = swap_used(field(live, "vm.swapusage"))
+    r.pressure = pressure_name(field(live, "kern.memorystatus_vm_pressure_level"))
+    if capture("/usr/bin/vm_stat", []) is .Some(text) { r.used = memory_used(text) }
+    if capture("/usr/sbin/ioreg", ["-r", "-c", "IOAccelerator", "-d", "1", "-w0"]) is .Some(text) { r.gpu = gpu_load(text) }
+    let space = disk_space(capture("/bin/df", ["-k", "/System/Volumes/Data"]) ?? "")
+    r.disk_total = space.0
+    r.disk_free = space.1
+    let battery = battery_line(capture("/usr/bin/pmset", ["-g", "batt"]) ?? "")
+    r.battery = battery.0.clone()
+    r.power = battery.1.clone()
+    r.tasks = task_rows(capture("/bin/ps", ["-Aceo", "pcpu=,rss=,comm=", "-r"]) ?? "", 12)
+    move r
+}
+
+priv fn uptime(booted: u64, now: u64) -> str {
+    if booted == 0 || now < booted { return "unknown" }
+    let minutes = (now - booted) / 60
+    if minutes < 60 { return "${minutes}m" }
+    if minutes < 1440 { return "${minutes / 60}h ${minutes % 60}m" }
+    "${minutes / 1440}d ${minutes / 60 % 24}h"
+}
+
+priv fn shown_percent(value: Option<u64>) -> str { if value is .Some(n) { "$n%" } else { "—" } }
+priv fn shown_rate(value: Option<u64>) -> str { if value is .Some(n) { "${size(n)}/s" } else { "—" } }
+priv fn shown_size(value: Option<u64>) -> str { if value is .Some(n) { size(n) } else { "—" } }
+
+// One line per thing that may need attention. Empty when nothing does.
+priv fn warnings(box: Machine, r: Reading) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.pressure == "High" || r.pressure == "Critical" { out.push("Memory pressure is ${std.text.ascii_lower_str(r.pressure)}. Close apps you are not using.") }
+    if r.disk_total > 0 && percent(r.disk_free, r.disk_total) < 10 { out.push("Less than 10% of the disk is free.") }
+    if !box.condition.is_empty() && box.condition != "Normal" { out.push("Battery condition: ${box.condition}.") }
+    move out
+}
+
+priv fn spark(history: Vec<u64>, width: u64) -> str {
+    let marks: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let out = ""
+    for i in history.len().saturating_sub(width)..history.len() { out.push(marks[std.num.min(7u64, history[i] * 8 / 101)]) }
+    move out
+}
+
+// Label and text of every reading, shared by the live view and plain output.
+priv fn status_rows(box: Machine, r: Reading) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = []
+    let gpu = if r.gpu is .Some(n) { "  ·  GPU $n%" } else { "" }
+    rows.push(("CPU", "${pad(shown_percent(r.cpu), 4)}  ·  load ${r.load}  ·  ${box.cores} cores$gpu"))
+    let share = if r.used is .Some(n) { pad("${percent(n, box.memory)}%", 4) } else { "   —" }
+    rows.push(("Memory", "$share  ·  ${shown_size(r.used)} of ${size(box.memory)}  ·  swap ${shown_size(r.swap)}  ·  pressure ${std.text.ascii_lower_str(r.pressure)}"))
+    let full = if r.disk_total == 0 { "   —" } else { pad("${percent(r.disk_total.saturating_sub(r.disk_free), r.disk_total)}%", 4) }
+    rows.push(("Disk", "$full  ·  ${size(r.disk_free)} free of ${size(r.disk_total)}  ·  ${shown_rate(r.disk_rate)}"))
+    rows.push(("Network", "  ↓ ${shown_rate(r.down)}  ↑ ${shown_rate(r.up)}"))
+    if !r.battery.is_empty() {
+        let health = if box.capacity.is_empty() { "" } else { "  ·  ${box.capacity} of original capacity, ${box.cycles} cycles" }
+        rows.push(("Battery", "${pad(r.battery, 4)}  ·  ${r.power}$health"))
+    }
+    move rows
+}
+
+priv fn paint_status(mut screen: terminal.Screen, box: Machine, r: Reading, history: Vec<u64>, now: u64) {
+    terminal.clear(mut screen.grid)
+    let cols = screen.cols.to_u64()
+    let height = screen.rows.to_u64()
+    let plain = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE }
+    let muted = terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_DIM }
+    let accent = terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_BOLD }
+    let warn = terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_BOLD }
+    if cols < 28 || height < 10 {
+        line(mut screen, 0, "q quit · Resize to 28×10", warn)
+        return
+    }
+    line(mut screen, 0, "◆ Purge  /  Status", accent)
+    line(mut screen, 1, "${box.chip}  ·  macOS ${box.system}  ·  up ${uptime(box.booted, now)}", muted)
+    let y: u64 = 3
+    for row in status_rows(box, r) {
+        if y + 2 > height { break }
+        line(mut screen, y, "${row.0}${std.text.repeat(" ", 9u64.saturating_sub(row.0.len()))}${row.1}", plain)
+        y += 1
+        if row.0 == "CPU" && height >= 20 { line(mut screen, y, "         ${spark(history, std.num.min(STATUS_HISTORY, cols.saturating_sub(12)))}", accent); y += 1 }
+    }
+    for text in warnings(box, r) { if y + 2 <= height { line(mut screen, y, "! $text", warn); y += 1 } }
+    y += 1
+    if y + 3 <= height && !r.tasks.is_empty() {
+        line(mut screen, y, "  CPU      Memory  Busiest programs", muted)
+        y += 1
+        for task in r.tasks {
+            if y + 2 > height { break }
+            line(mut screen, y, "${pad(task.cpu, 5)}  ${pad(size(task.memory), 10)}  ${task.name}", plain)
+            y += 1
+        }
+    }
+    line(mut screen, height - 1, if cols < 48 { "q quit" } else { "Updates every 2 seconds   q quit" }, accent)
+}
+
+priv fn watch(ui: Screen) -> u8
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Stdio, std.sys.Process, LoadSys } {
+    let box = machine()
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() {
+        std.sys.Stdio.eprintln("Cannot open the interactive terminal. Use purge-mac status --json.")
+        return 2
+    }
+    let dims = host.size()
+    let look = terminal.Look { theme: .Dark, depth: if ui.color { .C16 } else { .Mono } }
+    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let input: [u8; 4096] = [0u8; 4096]
+    let last = Counters {}
+    let r = sample(box, mut last)
+    let history: Vec<u64> = []
+    // The second sample gives the first rates, so take it early.
+    let next = host.now() + 500_000_000
+    let tick: u64 = 0
+    screen.dirty = true
+    loop {
+        if host.now() >= next {
+            r = sample(box, mut last)
+            if r.cpu is .Some(n) {
+                let kept: Vec<u64> = []
+                for i in history.len().saturating_sub(STATUS_HISTORY - 1)..history.len() { kept.push(history[i]) }
+                kept.push(n)
+                history = move kept
+            }
+            next = host.now() + STATUS_EVERY
+        }
+        tick += 1
+        paint_status(mut screen, box, r, history, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+        let bytes = screen.present(tick)
+        if !host.show(mut screen, bytes) { return 0 }
+        let n = host.read(screen.wait_deadline(next), mut input)
+        if n < 0 { return 0 }
+        screen.keys_from_host(host)
+        loop {
+            let event = screen.read_event_at(input[0..n.to_u64()], host.now())
+            if event is .None { break }
+            if event is .Key { code, mods, kind, .. } {
+                if kind == terminal.KEY_RELEASE { continue }
+                if event.types('q') || code == terminal.KEY_ESCAPE || ((mods & terminal.MOD_CTRL) != 0 && code == 'c') { return 0 }
+            }
+        }
+    }
+}
+
+priv fn json_number(value: Option<u64>) -> str { if value is .Some(n) { "$n" } else { "null" } }
+
+priv fn status_json(box: Machine, r: Reading, now: u64) -> str {
+    let tasks = ""
+    for task in r.tasks {
+        if !tasks.is_empty() { tasks.push(",") }
+        tasks.push("{\"name\":${json_text(task.name)},\"cpu_percent\":${json_text(task.cpu)},\"memory_bytes\":${task.memory}}")
+    }
+    let up = if box.booted == 0 || now < box.booted { "null" } else { "${now - box.booted}" }
+    "{\"chip\":${json_text(box.chip)},\"macos\":${json_text(box.system)},\"uptime_seconds\":$up,\"cpu_percent\":${json_number(r.cpu)},\"gpu_percent\":${json_number(r.gpu)},\"load\":${json_text(r.load)},\"memory_total_bytes\":${box.memory},\"memory_used_bytes\":${json_number(r.used)},\"swap_used_bytes\":${json_number(r.swap)},\"memory_pressure\":${json_text(r.pressure)},\"disk_total_bytes\":${r.disk_total},\"disk_free_bytes\":${r.disk_free},\"disk_bytes_per_second\":${json_number(r.disk_rate)},\"network_down_bytes_per_second\":${json_number(r.down)},\"network_up_bytes_per_second\":${json_number(r.up)},\"battery\":${json_text(r.battery)},\"battery_condition\":${json_text(box.condition)},\"programs\":[$tasks]}\n"
+}
+
+priv fn status(ui: Screen, json: bool) -> u8
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Env, LoadSys } fails { std.sys.IoError } {
+    if !json && console() && std.sys.Env.var("TERM") != .Some("dumb") { return watch(ui) }
+    let box = machine()
+    let last = Counters {}
+    let _ = sample(box, mut last)
+    std.sys.Clock.sleep(std.time.millis(500))
+    let r = sample(box, mut last)
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    if json { std.sys.Stdio.write_out(status_json(box, r, now))?; return 0 }
+    let out = title(ui, "Status")
+    out.push("  ${box.chip}  ·  macOS ${box.system}  ·  up ${uptime(box.booted, now)}\n\n")
+    for row in status_rows(box, r) { out.push("  ${row.0}${std.text.repeat(" ", 9u64.saturating_sub(row.0.len()))}${row.1}\n") }
+    for text in warnings(box, r) { out.push("  ${ink(ui, "33", "! $text")}\n") }
+    out.push("\n")
+    for i in 0..std.num.min(5u64, r.tasks.len()) { out.push("  ${pad(r.tasks[i].cpu, 5)}%  ${pad(size(r.tasks[i].memory), 10)}  ${r.tasks[i].name}\n") }
+    out.push("\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}

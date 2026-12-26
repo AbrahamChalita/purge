@@ -8,5 +8,5 @@ Package {
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env, .Tty], allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["renameatx_np", "getuid"] }
+    ffi: Ffi { symbols: ["renameatx_np", "getuid", "setiopolicy_np", "mach_host_self", "host_statistics"] }
 }

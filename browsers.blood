@@ -1,0 +1,241 @@
+namespace purge
+
+// Regenerable browser caches only. Cookies, history, logins, extensions, site
+// storage and Service Worker data never have a key.
+priv struct WebBrowser {
+    alias: str,
+    name: str,
+    // Below both Library/Caches and Library/Application Support.
+    root: str,
+}
+
+priv const WEB_BROWSERS: [WebBrowser; 14] = [
+    WebBrowser { alias: "chrome", name: "Chrome", root: "Google/Chrome" },
+    WebBrowser { alias: "chromium", name: "Chromium", root: "Chromium" },
+    WebBrowser { alias: "brave", name: "Brave", root: "BraveSoftware/Brave-Browser" },
+    WebBrowser { alias: "edge", name: "Microsoft Edge", root: "Microsoft Edge" },
+    WebBrowser { alias: "vivaldi", name: "Vivaldi", root: "Vivaldi" },
+    WebBrowser { alias: "opera", name: "Opera", root: "com.operasoftware.Opera" },
+    WebBrowser { alias: "arc", name: "Arc", root: "Arc/User Data" },
+    WebBrowser { alias: "dia", name: "Dia", root: "Dia/User Data" },
+    WebBrowser { alias: "helium", name: "Helium", root: "net.imput.helium" },
+    WebBrowser { alias: "ardia", name: "Ardia", root: "com.ardia.browser/Chromium" },
+    WebBrowser { alias: "phi", name: "Phi", root: "com.phibrowser.Mac" },
+    WebBrowser { alias: "ask", name: "Ask", root: "AskBrowser" },
+    WebBrowser { alias: "radian", name: "Radian", root: "Radian/RadianKit" },
+    WebBrowser { alias: "firefox", name: "Firefox", root: "Firefox/Profiles" },
+]
+priv const WEB_BASES: [str; 2] = ["Library/Caches", "Library/Application Support"]
+priv const WEB_LEAVES: [str; 9] = ["Cache", "Code Cache", "GPUCache", "DawnCache", "DawnWebGPUCache", "DawnGraphiteCache",
+    "GraphiteDawnCache", "GrShaderCache", "ShaderCache"]
+
+priv fn web_key(key: str) -> bool { key.starts_with("web.") }
+
+priv fn web_profile(alias: str, name: str) -> bool {
+    if alias == "firefox" { return name.len() > 9 && name.byte(8) == '.' && package_token(name) }
+    name == "Default" || name == "Guest Profile" || name == "System Profile" ||
+        (name.starts_with("Profile ") && digits(name[8..name.len()]))
+}
+
+priv fn web_leaf(alias: str, leaf: str) -> bool {
+    if alias == "firefox" { return leaf == "cache2" }
+    for name in WEB_LEAVES { if leaf == name { return true } }
+    false
+}
+
+// base is an index into WEB_BASES. An empty profile means the browser's root.
+priv fn web_item(browser: u64, base: u64, profile: str, leaf: str) -> Option<Cache> {
+    let b = WEB_BROWSERS[browser]
+    if !web_leaf(b.alias, leaf) { return .None }
+    if profile.is_empty() { if b.alias == "firefox" { return .None } }
+    else if !web_profile(b.alias, profile) { return .None }
+    let code = std.enc.base64_str(std.bytes.of_str("$profile/$leaf"), .UrlNoPad)
+    let parent = "${WEB_BASES[base]}/${b.root}${if profile.is_empty() { "" } else { "/$profile" }}"
+    .Some(Cache { key: "web.${b.alias}.$base.$code", parent: move parent, leaf: leaf.clone() })
+}
+
+priv fn web_index(key: str) -> Option<u64> {
+    let parts = key.split(".")
+    if parts.len() != 4 || parts[0] != "web" { return .None }
+    for i in 0..WEB_BROWSERS.len() { if WEB_BROWSERS[i].alias == parts[1] { return .Some(i) } }
+    .None
+}
+
+priv fn web_cache(key: str) -> Option<Cache> {
+    let .Some(browser) = web_index(key) else { return .None }
+    let parts = key.split(".")
+    let base: u64 = match parts[2] { "0" => 0, "1" => 1, _ => return .None }
+    let .Some(rel) = decode_path(parts[3]) else { return .None }
+    let names = rel.split("/")
+    if names.len() != 2 { return .None }
+    let .Some(item) = web_item(browser, base, names[0], names[1]) else { return .None }
+    if item.key != key { return .None }
+    .Some(move item)
+}
+
+// Chromium's simple and block-file cache formats.
+priv fn cache_file(name: str) -> bool {
+    if name == "index" || name == "the-real-index" || name == "temp-index" || name == "journal.baj" || name == "snapshot.baf" { return true }
+    if name.len() == 6 && name.starts_with("data_") { return name.byte(5) >= '0' && name.byte(5) <= '3' }
+    if name.len() == 8 && name.starts_with("f_") { return std.enc.is_lower_hex(name[2..8]) }
+    if name.starts_with("todelete_") { return package_token(name) }
+    if name.len() < 18 || name.len() > 19 || !std.text.is_ascii(name) || name.byte(16) != '_' { return false }
+    std.enc.is_lower_hex(name[0..16]) && package_token(name[17..name.len()])
+}
+
+priv fn web_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
+    if key.starts_with("web.firefox.") {
+        if depth == 0 {
+            if folder { return name == "entries" || name == "doomed" }
+            return name == "index" || name == "index.log" || name == "index.tmp" || (name.starts_with("ce_") && package_token(name))
+        }
+        if depth != 1 || folder { return false }
+        if section == "doomed" { return all_digits(name) }
+        return name.len() == 40 && std.text.is_ascii(name) && std.enc.is_lower_hex(std.text.ascii_lower_str(name))
+    }
+    web_cache(key) is .Some(item) && chromium_entry(item.leaf, name, depth, folder)
+}
+
+priv fn chromium_entry(leaf: str, name: str, depth: u64, folder: bool) -> bool {
+    if !folder { return depth <= 2 && cache_file(name) }
+    if name == "index-dir" { return depth <= 1 }
+    if depth != 0 { return false }
+    if leaf == "Cache" { return name == "Cache_Data" || name == "No_Vary_Search" }
+    leaf == "Code Cache" && (name == "js" || name == "wasm" || name == "webui_js")
+}
+
+// A running browser keeps files open in its profile or cache.
+priv fn web_user(home: str, browser: u64, open: str) -> str {
+    for base in WEB_BASES {
+        let root = "$home/$base/${WEB_BROWSERS[browser].root}"
+        let user = project_user(open, root, root)
+        if !user.is_empty() { return move user }
+    }
+    ""
+}
+
+priv fn check_web(home: str, key: str, path: str, staging: bool, files: Option<str>) -> str {
+    let .Some(browser) = web_index(key) else { return "Unsupported browser key." }
+    let .Some(item) = web_cache(key) else { return "Unsupported browser key." }
+    if !staging { return if recovery_path(home, item, path) { "" } else { "Unexpected browser path." } }
+    if path != original(home, item) { return "Unexpected browser path." }
+    let .Some(open) = files else { return "Cannot check whether the browser is running." }
+    if web_user(home, browser, open).is_empty() { "" } else { "${WEB_BROWSERS[browser].name} is running. Quit it first." }
+}
+
+priv struct WebGroup {
+    browser: u64,
+    keys: Vec<str> = [],
+    profiles: u64 = 0,
+    bytes: u64 = 0,
+    files: u64 = 0,
+    partial: bool = false,
+    reason: str = "",
+}
+
+priv fn web_profiles(home: str, dev: u64, browser: u64, base: u64) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = [""]
+    let b = WEB_BROWSERS[browser]
+    let root = "${WEB_BASES[base]}/${b.root}"
+    if !(probe(home, dev, root, .Dir) is .Present) { return [] }
+    let listing = Review { id: "" }
+    for name in entries("$home/$root", mut listing) { if web_profile(b.alias, name) { names.push(name.clone()) } }
+    move names
+}
+
+priv fn web_groups(home: str, dev: u64, ui: Screen, open: Option<str>) -> Vec<WebGroup>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, Progress, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let cutoff = std.sys.Clock.wall().ns - MONTH_NS
+    let groups: Vec<WebGroup> = []
+    for i in 0..WEB_BROWSERS.len() {
+        show_status(ui, "Checking ${WEB_BROWSERS[i].name}…")
+        let group = WebGroup { browser: i }
+        let seen: Set<u64> = Set.new()
+        let used: Set<str> = Set.new()
+        for base in 0..WEB_BASES.len() {
+            for profile in web_profiles(home, dev, i, base) {
+                let leaves: Vec<str> = if WEB_BROWSERS[i].alias == "firefox" { ["cache2"] } else { [] }
+                if leaves.is_empty() { for leaf in WEB_LEAVES { leaves.push(leaf.clone()) } }
+                for leaf in leaves {
+                    let .Some(item) = web_item(i, base, profile, leaf) else { continue }
+                    let .Some(row) = inspect(home, dev, "${item.parent}/${item.leaf}", cutoff, mut seen) else { continue }
+                    if row_gaps(row) > 0 || !row.issue.is_empty() { group.partial = true }
+                    if row.files == 0 { continue }
+                    group.bytes = group.bytes.saturating_add(row.bytes)
+                    group.files += row.files
+                    group.keys.push(item.key.clone())
+                    if !profile.is_empty() { let _ = used.insert(profile.clone()) }
+                }
+            }
+        }
+        if group.keys.is_empty() && !group.partial { continue }
+        group.profiles = used.len()
+        group.reason = if open is .Some(list) { if web_user(home, i, list).is_empty() { "" } else { "Running · quit it first" } }
+            else { "Process check unavailable" }
+        groups.push(move group)
+    }
+    clear_status(ui)
+    groups.sort_by { a, b => b.bytes.cmp(a.bytes) }
+    move groups
+}
+
+priv fn web_status(groups: Vec<WebGroup>) -> u8 { if (groups.any { g => g.partial }) { 1 } else { 0 } }
+
+priv fn web_json(groups: Vec<WebGroup>) -> str {
+    let items = ""
+    for g in groups {
+        if !items.is_empty() { items.push(",") }
+        items.push("{\"browser\":${json_text(WEB_BROWSERS[g.browser].name)},\"allocated_bytes\":${g.bytes},\"files\":${g.files},\"folders\":${g.keys.len()},\"profiles\":${g.profiles},\"partial\":${g.partial},\"eligible\":${g.reason.is_empty() && !g.keys.is_empty()},\"reason\":${json_text(g.reason)}}")
+    }
+    "{\"scan_status\":\"${if web_status(groups) == 0 { "complete" } else { "partial" }}\",\"read_only\":true,\"browsers\":[$items]}\n"
+}
+
+priv fn browsers(home: str, dev: u64, ui: Screen, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc, MoveSys, Tools,
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup } fails { std.sys.IoError } {
+    let groups = web_groups(home, dev, if json { Screen {} } else { ui }, open_files())
+    if json { std.sys.Stdio.write_out(web_json(groups))?; return web_status(groups) }
+    if tui_tty() {
+        let items: Vec<TuiItem> = []
+        for i in 0..groups.len() {
+            let g = groups[i]
+            let reason = if !g.reason.is_empty() { g.reason.clone() } else if g.keys.is_empty() { "Unreadable" } else { "" }
+            items.push(TuiItem {
+                key: "$i", name: WEB_BROWSERS[g.browser].name.clone(), bytes: g.bytes,
+                detail: "${g.keys.len()} folders · ${g.profiles} profile${if g.profiles == 1 { "" } else { "s" }}",
+                blocked: reason,
+            })
+        }
+        let picked = tui_multi_select("Browser caches", items, true, ui.color)
+        if picked.is_empty() { return web_status(groups) }
+        let keys: Vec<str> = []
+        for choice in picked {
+            for i in 0..groups.len() { if choice == "$i" { for key in groups[i].keys { keys.push(key.clone()) } } }
+        }
+        if keys.is_empty() { return web_status(groups) }
+        return recover_batch_tui(home, dev, "clean", keys, ui)?
+    }
+    let options: Vec<str> = []
+    let blocked = ""
+    std.sys.Stdio.write_out(heading(ui, "Browser caches"))?
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let label = "${WEB_BROWSERS[g.browser].name}  ·  ${size(g.bytes)}"
+        if !g.reason.is_empty() || g.keys.is_empty() {
+            blocked.push("  · $label  ·  ${if g.reason.is_empty() { "Unreadable" } else { g.reason }}\n")
+            continue
+        }
+        options.push("$i")
+        std.sys.Stdio.write_out("  ${options.len()}. ${ink(ui, "1", label)}\n     ${g.keys.len()} cache folders · ${g.profiles} profile${if g.profiles == 1 { "" } else { "s" }}\n")?
+    }
+    if options.is_empty() { std.sys.Stdio.write_out("  Nothing to stage.\n")? }
+    if !blocked.is_empty() { std.sys.Stdio.write_out("\n  ${ink(ui, "33", "Kept in place")}\n$blocked")? }
+    std.sys.Stdio.write_out("\n  Page, script and graphics caches only. Sites load slower once and stay signed in.\n  Safari is not covered: macOS protects its cache.\n")?
+    if !console() { std.sys.Stdio.write_out("\n  Run in a terminal to choose. No files moved.\n\n")?; return web_status(groups) }
+    let keys: Vec<str> = []
+    for choice in pick_many(options)? {
+        for i in 0..groups.len() { if choice == "$i" { for key in groups[i].keys { keys.push(key.clone()) } } }
+    }
+    if keys.is_empty() { return web_status(groups) }
+    recover_batch(home, dev, "clean", keys)?
+}

@@ -1,6 +1,8 @@
 namespace purge
 
-priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  clean [KEY]              Choose a cache, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  doctor                   Inspect services and unusual app paths.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move. All moves require typed confirmation.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
+// Keep equal to the version in package.blood. A test and CI compare them.
+priv const VERSION: str = "0.1.0"
+priv const HELP: str = "Usage: purge-mac [COMMAND]  ·  Run without arguments for the menu.\n\n  scan [-i | --json]       Measure developer caches; -i opens a live view.\n  explore [PATH] [--json]  See what fills any folder; stage items.\n  projects [PATH] [--json] Find rebuildable project folders to stage.\n  browsers [--json]        Choose browser caches to stage.\n  caches [--json]          Choose app caches and logs to stage.\n  installers [--json]      Choose downloaded installers to stage.\n  services [--json]        Inspect and stage background launch jobs.\n  clean [KEY | FOLDER]     Choose caches, logs or build files to stage.\n  remove [APP]             List removable apps or stage one verified app.\n  undo [ID]                Restore without replacing anything.\n  trash [ID]               Send a staged item to Trash.\n  history                  List recovery records.\n  protect [PATH]           List protected items, or protect one.\n  unprotect PATH           Remove an item from that list.\n  access [--trash]         Check folder permissions.\n  orphans [--json]         Find possible app leftovers without an app name.\n  audit APP [--json]       Check known app data under HOME.\n  verify APP [--trash]     Check copies, processes, services and data.\n  uninstall APP [--trash]  Guided manual removal and follow-up scan.\n  status [--json]          Watch processor, memory, disk and network.\n  optimize [TASK | --json] Check this Mac and choose upkeep tasks.\n  doctor                   Inspect services and unusual app paths.\n  update [--check|--json]  Check for or install a verified release.\n  slim [APP] [--json]      Thin universal apps with exact undo.\n  --version                Print the version.\n\nOmit the item in brackets to choose interactively. With an explicit target,\nadd --apply to request a move or task. Both require typed confirmation.\nAdministrator-owned apps, system services, system caches and elevated tasks also need --admin, after --apply.\nTasks: thumbnails, openwith, dsstore, dns, fonts, dock, finder, menubar, audio,\nbluetooth, prefs, spotlight, simulators, docker, snapshots.\nKeys: go, npm, pip, npm.logs, modules, bun, pnpm, node-gyp, logs.APP, cache.APP,\norphan.cache.ID, orphan.logs.ID, golangci, homebrew, uv, npx, playwright,\npuppeteer, yarn, bun.packages, cargo.sources, gradle, cocoapods, xcode.derived,\nxcode.devices, go.mod, maven, pnpm.store, xcode.simulators, docker.logs.\nVerify by installed app name, catalog alias or third-party bundle ID.\n"
 priv const MONTH_NS: i64 = 2_592_000_000_000_000
 
 priv struct Row {
@@ -19,6 +21,7 @@ priv struct Row {
     errors: u64 = 0,
     restricted: u64 = 0,
     issue: str = "",
+    folder: bool = false,
 }
 
 // Validate each component: lstat alone only checks the final component.
@@ -97,21 +100,32 @@ priv fn inspect(home: str, dev: u64, relative: str, cutoff: i64, mut seen: Set<u
     .Some(move row)
 }
 
-priv const ROOTS: [(str, str); 14] = [
+priv const ROOTS: [(str, str); 25] = [
     ("Xcode", "Library/Developer/Xcode/DerivedData"),
     ("Homebrew", "Library/Caches/Homebrew"),
     ("pip", "Library/Caches/pip"),
     ("Go", "Library/Caches/go-build"),
+    ("Go modules", "go/pkg/mod/cache"),
     ("Yarn", "Library/Caches/Yarn"),
     ("npm", ".npm/_cacache"),
     ("npm logs", ".npm/_logs"),
     ("Bun", "Library/Caches/bun/@t@"),
     ("pnpm", "Library/Caches/pnpm/v11"),
+    ("pnpm store", "Library/pnpm/store"),
     ("node-gyp", "Library/Caches/node-gyp"),
     ("uv", ".cache/uv"),
     ("npx", ".npm/_npx"),
     ("Playwright", "Library/Caches/ms-playwright"),
     ("Puppeteer", ".cache/puppeteer"),
+    ("golangci", "Library/Caches/golangci-lint"),
+    ("Bun packages", ".bun/install/cache"),
+    ("Cargo", ".cargo/registry/src"),
+    ("Gradle", ".gradle/caches"),
+    ("Maven", ".m2/repository"),
+    ("CocoaPods", "Library/Caches/CocoaPods"),
+    ("iOS devices", "Library/Developer/Xcode/iOS DeviceSupport"),
+    ("Simulators", "Library/Developer/CoreSimulator/Caches"),
+    ("Docker logs", "Library/Containers/com.docker.docker/Data/log"),
 ]
 
 priv fn scan(home: str, dev: u64, now: i64) -> Vec<Row>
@@ -157,6 +171,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         std.sys.Stdio.write_out(HELP)?
         return 0
     }
+    if (cmd == "--version" || cmd == "-V") && arg is .None {
+        std.sys.Stdio.write_out("purge-mac $VERSION\n")?
+        return 0
+    }
     let interactive = arg == .Some("-i") || arg == .Some("--interactive")
     let review = cmd == "verify" || cmd == "uninstall"
     let target = target_for(arg ?? "")
@@ -165,15 +183,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     let json = arg == .Some("--json")
     let change = cmd == "clean" || cmd == "undo" || cmd == "trash" || cmd == "remove"
     let apply = extra == .Some("--apply")
+    // Allows sudo to ask for a password in this one command.
+    let admin = std.sys.Env.arg(3) == .Some("--admin") && apply &&
+        (cmd == "remove" || cmd == "optimize" || (cmd == "clean" && (svc_admin(arg ?? "") || sys_key(arg ?? ""))))
     let valid = (cmd == "scan" && (arg is .None || interactive || json)) || (cmd == "audit" && target is .Some(_)) ||
-        (cmd == "orphans" && (arg is .None || json)) ||
+        ((cmd == "orphans" || cmd == "browsers" || cmd == "caches" || cmd == "installers" || cmd == "status" || cmd == "services") && (arg is .None || json)) ||
+        (cmd == "update" && (arg is .None || json || arg == .Some("--check") || arg == .Some("--apply") || (arg == .Some("--archive") && extra is .Some(_)))) ||
+        (cmd == "slim" && (arg is .None || json || (review_name(arg ?? "") && !(arg ?? "").starts_with("-")))) ||
+        ((cmd == "explore" || cmd == "projects") && (json || !(arg ?? "").starts_with("-"))) ||
         (review && review_name(arg ?? "")) || ((cmd == "doctor" || cmd == "history") && arg is .None) ||
+        ((cmd == "protect" || cmd == "unprotect") && printable(arg ?? "") && !(arg ?? "-").starts_with("-")) || (cmd == "protect" && arg is .None) ||
+        (cmd == "optimize" && (json || arg is .None || upkeep_key(arg ?? ""))) ||
         (cmd == "menu" && arg is .None && console()) || (cmd == "access" && (arg is .None || arg == .Some("--trash"))) ||
         (change && arg is .None) || (cmd == "remove" && arg is .Some(value) && review_name(value)) ||
+        (cmd == "clean" && (arg ?? "").contains("/")) ||
         (cmd == "clean" && !bundle_key(arg ?? "") && cache_for(arg ?? "") is .Some(_)) ||
         ((cmd == "undo" || cmd == "trash") && operation_cache(arg ?? "") is .Some(_))
-    if !valid || std.sys.Env.arg(3) is .Some(_) || (extra is .Some(_) && !(review && trash) && !(change && apply) &&
-        !(cmd == "audit" && extra == .Some("--json"))) {
+    if !valid || (std.sys.Env.arg(3) is .Some(_) && !admin && !(cmd == "update" && arg == .Some("--archive") && std.sys.Env.arg(3) == .Some("--apply"))) || std.sys.Env.arg(4) is .Some(_) || (extra is .Some(_) && !(review && trash) && !((change || (cmd == "optimize" && !json) || (cmd == "slim" && !json)) && apply) &&
+        !(cmd == "update" && arg == .Some("--archive")) &&
+        !(cmd == "audit" && extra == .Some("--json")) && !((cmd == "explore" || cmd == "projects") && !json && extra == .Some("--json"))) {
         std.sys.Stdio.eprintln(HELP)
         return 2
     }
@@ -188,13 +216,62 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         return 2
     }
     if cmd == "menu" {
-        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui), terminal.HostSys, std.os.ExitCleanup, QuietProgress,
-                         walk.DarwinBulkSys, std.tasks.PoolTasks } { menu(home, dev, ui)? }
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, true), LoadSys, LiveTuner(true), LiveUpdate, LiveSlim, terminal.HostSys, std.os.ExitCleanup, QuietProgress,
+                         walk.DarwinBulkSys, std.tasks.PoolTasks, PolicySys } { menu(home, dev, ui)? }
+    }
+    if cmd == "update" {
+        let arch = if arg == .Some("--archive") { extra ?? "" } else { "" }
+        let do_apply = arg == .Some("--apply") || (arg == .Some("--archive") && std.sys.Env.arg(3) == .Some("--apply"))
+        return provide { std.os.Libc, LiveUpdate } { update_command("", arch, do_apply, json, ui)? }
+    }
+    if cmd == "slim" {
+        let name = if json { "" } else { arg ?? "" }
+        return provide { std.os.Libc, MoveSys, LiveSlim, terminal.HostSys, std.os.ExitCleanup } { slim_command(home, dev, name, apply, json, ui)? }
+    }
+    if cmd == "explore" {
+        let start = if json { home.clone() } else { arg ?? home }
+        let plain = json || extra == .Some("--json")
+        let full = !plain && console() && std.sys.Env.var("TERM") != .Some("dumb")
+        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), terminal.HostSys, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+            explore_command(start, home, dev, ui, plain, full)?
+        }
     }
     if cmd == "access" { return provide { std.os.Libc } { access_report(home, dev, arg == .Some("--trash"), ui)? } }
-    if cmd == "orphans" { return orphans(home, dev, ui, json, false)? }
+    if cmd == "orphans" { return orphan_status(orphans(home, dev, ui, json, false)?) }
+    if cmd == "protect" || cmd == "unprotect" {
+        return provide { std.os.Libc } { protect(home, dev, arg ?? "", cmd == "protect", false, ui)? }
+    }
+    if cmd == "caches" {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, arg is .None), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
+            app_caches(home, dev, ui, json)?
+        }
+    }
+    if cmd == "installers" {
+        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), QuietProgress, terminal.HostSys, std.os.ExitCleanup } { installers(home, dev, ui, json)? }
+    }
+    if cmd == "services" {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, arg is .None), terminal.HostSys, std.os.ExitCleanup } { services_command(home, dev, ui, json)? }
+    }
+    if cmd == "status" {
+        return provide { std.os.Libc, terminal.HostSys, std.os.ExitCleanup, LoadSys } { status(ui, json)? }
+    }
+    if cmd == "optimize" {
+        return provide { LoadSys, LiveTuner(admin || arg is .None), terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { optimize(home, ui, if json { "" } else { arg ?? "" }, apply, json)? }
+    }
+    if cmd == "browsers" {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, false), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
+            browsers(home, dev, ui, json)?
+        }
+    }
+    if cmd == "projects" {
+        let start = if json { home.clone() } else { arg ?? home }
+        let plain = json || extra == .Some("--json")
+        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
+            projects(home, dev, start, ui, plain)?
+        }
+    }
     if change || cmd == "history" {
-        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, admin || arg is .None), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
             actions(home, dev, cmd, arg ?? "", apply, ui)?
         }
     }

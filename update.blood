@@ -1,0 +1,329 @@
+namespace purge
+
+// Verified self-update from GitHub Releases or a local archive.
+// Never uses sudo, never touches Homebrew installs, and keeps <target>.previous.
+priv const REPO_API: str = "https://api.github.com/repos/AbrahamChalita/purge/releases/latest"
+priv const REPO_DL: str = "https://github.com/AbrahamChalita/purge/releases/download"
+
+priv service UpdateSys {
+    // Returns (version without leading 'v', release html_url).
+    fn latest_release() -> Option<(str, str)>
+    fn download(url: str, dest: str) -> bool
+    fn sha256(path: str) -> Option<str>
+    fn extract_binary(archive: str, member: str, out_dir: str) -> bool
+    fn verify_binary(path: str, expected_version: str) -> bool
+    fn current_binary() -> Option<str>
+}
+
+priv layer LiveUpdate: UpdateSys needs { std.sys.Fs, std.sys.Process } {
+    fn latest_release() -> Option<(str, str)> {
+        let .Some(body) = capture("/usr/bin/curl", ["--proto", "=https", "--tlsv1.2", "-fsSL", "--max-time", "10", "-H", "Accept: application/vnd.github+json", REPO_API.clone()]) else {
+            return .None
+        }
+        let obj = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+        let .Some(tag_val) = obj.get_view("tag_name") else { return .None }
+        let .Some(tag) = tag_val.as_str() else { return .None }
+        let url = if obj.get_view("html_url") is .Some(u) { u.as_str() ?? "" } else { "" }
+        let ver = if tag.starts_with("v") { tag[1..tag.len()].clone() } else { tag.clone() }
+        if parse_semver(ver) is .None { return .None }
+        .Some((move ver, move url))
+    }
+    fn download(url: str, dest: str) -> bool {
+        if !url.starts_with("https://github.com/AbrahamChalita/purge/releases/download/") { return false }
+        let cmd = std.sys.command("/usr/bin/curl")
+        for arg in ["--proto", "=https", "--tlsv1.2", "-fsSL", "--retry", "3", "-o", dest.clone(), url.clone()] {
+            std.sys.arg(mut cmd, arg)
+        }
+        cmd.timeout_ns = 120_000_000_000
+        let result = try { std.sys.run_bytes(cmd, 1_048_576)? } catch { std.sys.IoError { .. } => return false }
+        !result.timed_out && result.status is .Code(0)
+    }
+    fn sha256(path: str) -> Option<str> {
+        let .Some(out) = capture("/usr/bin/shasum", ["-a", "256", path.clone()]) else { return .None }
+        let digest = out.trim().split_whitespace()
+        if digest.is_empty() || digest[0].len() != 64 || !std.enc.is_lower_hex(digest[0]) { return .None }
+        .Some(digest[0].clone())
+    }
+    fn extract_binary(archive: str, member: str, out_dir: str) -> bool {
+        if !canonical_path(archive) || !canonical_path(out_dir) || member.contains("..") || member.starts_with("/") { return false }
+        let cmd = std.sys.command("/usr/bin/tar")
+        for arg in ["-xzf", archive.clone(), "-C", out_dir.clone(), member.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 30_000_000_000
+        let result = try { std.sys.run_bytes(cmd, 1_048_576)? } catch { std.sys.IoError { .. } => return false }
+        !result.timed_out && result.status is .Code(0)
+    }
+    fn verify_binary(path: str, expected_version: str) -> bool {
+        if !canonical_path(path) { return false }
+        if capture("/usr/bin/codesign", ["--verify", "--strict", path.clone()]) is .None { return false }
+        let .Some(out) = capture(path, ["--version"]) else { return false }
+        out.trim() == "purge-mac $expected_version"
+    }
+    fn current_binary() -> Option<str> {
+        let .Some(comm) = capture("/bin/ps", ["-p", "${std.sys.Process.pid()}", "-o", "comm="]) else { return .None }
+        let raw = comm.trim()
+        if raw.is_empty() || !printable(raw) { return .None }
+        let resolved = try { std.sys.Fs.resolve(raw)? } catch { std.sys.IoError { .. } => return .None }
+        if canonical_path(resolved) { .Some(move resolved) } else { .None }
+    }
+}
+
+priv fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
+    let text = if raw.starts_with("v") { raw[1..raw.len()].clone() } else { raw.clone() }
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    for p in parts { if !digits(p) { return .None } }
+    let a = std.text.parse_u64(parts[0]) ?? 0
+    let b = std.text.parse_u64(parts[1]) ?? 0
+    let c = std.text.parse_u64(parts[2]) ?? 0
+    .Some((a, b, c))
+}
+
+priv fn version_newer(latest: str, current: str) -> bool {
+    let .Some(l) = parse_semver(latest) else { return false }
+    let .Some(c) = parse_semver(current) else { return false }
+    if l.0 != c.0 { return l.0 > c.0 }
+    if l.1 != c.1 { return l.1 > c.1 }
+    l.2 > c.2
+}
+
+priv fn homebrew_managed(path: str) -> bool {
+    path.starts_with("/opt/homebrew/") || path.starts_with("/usr/local/Cellar/") || path.starts_with("/usr/local/opt/")
+}
+
+priv fn parse_sha256sums(text: str, filename: str) -> Option<str> {
+    for line in text.lines() {
+        let clean = line.trim()
+        if clean.is_empty() { continue }
+        let parts = clean.split_whitespace()
+        if parts.len() < 2 { continue }
+        let sum = parts[0]
+        let name = if parts[1].starts_with("*") { parts[1][1..parts[1].len()] } else { parts[1] }
+        if name == filename && sum.len() == 64 && std.enc.is_lower_hex(sum) {
+            return .Some(sum.clone())
+        }
+    }
+    .None
+}
+
+priv fn archive_version(path: str) -> Option<str> {
+    let leaf = tail_after(path, "/")
+    let prefix = "purge-mac-"
+    let suffix = "-macos-arm64.tar.gz"
+    if !leaf.starts_with(prefix) || !leaf.ends_with(suffix) { return .None }
+    let ver = leaf[prefix.len()..(leaf.len() - suffix.len())].clone()
+    if parse_semver(ver) is .Some(_) { .Some(move ver) } else { .None }
+}
+
+priv fn target_dir_of(path: str) -> str {
+    let leaf = tail_after(path, "/")
+    if path.len() <= leaf.len() + 1 { return "/" }
+    path[0..(path.len() - leaf.len() - 1)].clone()
+}
+
+priv fn check_update_target(path: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    if !canonical_path(path) { return "Cannot resolve current executable path." }
+    if homebrew_managed(path) { return "Managed by Homebrew. Run: brew upgrade purge-mac" }
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return "Cannot inspect target executable."
+    }
+    if st.kind == .Symlink { return "Target executable is a symlink. Update with the tool that installed it." }
+    if st.kind != .File { return "Target executable is not a regular file." }
+    let uid = std.os.current_euid() ?? 0
+    if uid == 0 { return "Run as your normal user, without sudo." }
+    let dir = target_dir_of(path)
+    let dst = try { std.sys.Fs.lstat(dir)? } catch {
+        std.sys.IoError { .. } => return "Cannot inspect executable directory."
+    }
+    if dst.kind != .Dir { return "Executable parent is not a directory." }
+    if (dst.mode & 0o002) != 0 { return "Executable directory is world-writable. Refusing to update." }
+    let fd = try { std.os.DirFd.open_dir_nofollow(dir)? } catch {
+        std.os.Errno { .. } => return "Cannot open executable directory."
+    }
+    defer std.os.DirFd.close_quiet(move fd)
+    if !fd.access_bytes(".", 2 | std.os.X_OK) { return "Executable directory is not writable by you." }
+    ""
+}
+
+priv fn update_json(current: str, latest: Option<str>, newer: bool, brew: bool, target: str, status: str) -> str {
+    let lat = if latest is .Some(v) { json_text(v) } else { "null" }
+    "{\"current_version\":${json_text(current)},\"latest_version\":$lat,\"update_available\":$newer,\"managed_by_homebrew\":$brew,\"target_path\":${json_text(target)},\"status\":\"$status\"}\n"
+}
+
+priv struct UpdatePlan {
+    archive: str,
+    version: str,
+    expected_sum: str,
+    target: str,
+    dir: str,
+}
+
+priv fn install_from_archive(plan: UpdatePlan, apply: bool) -> u8
+    needs { UpdateSys, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if !plan.expected_sum.is_empty() {
+        let .Some(actual) = UpdateSys.sha256(plan.archive) else {
+            std.sys.Stdio.eprintln("  Stopped: could not compute SHA-256 of archive.")
+            return 1
+        }
+        if actual != plan.expected_sum {
+            std.sys.Stdio.eprintln("  Stopped: SHA-256 mismatch.\n    expected ${plan.expected_sum}\n    received $actual")
+            return 1
+        }
+    }
+    let stage_dir = "${plan.dir}/.purge-mac-update-${std.sys.Process.pid()}"
+    let _ = try { std.sys.Fs.make_dir_all(stage_dir)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("  Stopped: cannot create temporary staging folder.")
+            return 1
+        }
+    }
+    let name = "purge-mac-${plan.version}-macos-arm64"
+    let extracted = "$stage_dir/$name/purge-mac"
+    let ok_extract = UpdateSys.extract_binary(plan.archive, "$name/purge-mac", stage_dir)
+    if !ok_extract {
+        cleanup_update_dir(stage_dir)
+        std.sys.Stdio.eprintln("  Stopped: could not extract binary from archive.")
+        return 1
+    }
+    if !UpdateSys.verify_binary(extracted, plan.version) {
+        cleanup_update_dir(stage_dir)
+        std.sys.Stdio.eprintln("  Stopped: binary signature or --version check failed.")
+        return 1
+    }
+    try {
+        if !confirm("update to ${plan.version}", apply)? {
+            cleanup_update_dir(stage_dir)
+            return 0
+        }
+    } catch {
+        Refusal.Blocked(reason) => {
+            cleanup_update_dir(stage_dir)
+            std.sys.Stdio.eprintln("  Stopped: $reason")
+            return 1
+        },
+        _ => ?,
+    }
+    let next = "${plan.dir}/.purge-mac.new.${std.sys.Process.pid()}"
+    let prev = "${plan.target}.previous"
+    let copied = try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(extracted, 67_108_864)?
+        std.sys.Fs.write_atomic(next, bytes)?
+        let _ = capture("/bin/chmod", ["755", next.clone()])
+        true
+    } catch { std.sys.IoError { .. } => false }
+    cleanup_update_dir(stage_dir)
+    if !copied {
+        std.sys.Stdio.eprintln("  Stopped: could not stage new binary next to ${plan.target}.")
+        return 1
+    }
+    let swapped = try {
+        let old_bytes = std.sys.Fs.read_regular_bounded_nofollow(plan.target, 67_108_864)?
+        std.sys.Fs.write_atomic(prev, old_bytes)?
+        let _ = capture("/bin/chmod", ["755", prev.clone()])
+        std.sys.Fs.rename(next, plan.target)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !swapped {
+        std.sys.Stdio.eprintln("  Stopped: atomic swap failed. Target unchanged.")
+        return 1
+    }
+    std.sys.Stdio.write_out("  Updated purge-mac to ${plan.version}.\n  Previous binary kept at $prev\n\n")?
+    0
+}
+
+priv fn cleanup_update_dir(stage_dir: str) needs { std.sys.Fs, std.sys.Process } {
+    if !stage_dir.contains("/.purge-mac-update-") { return }
+    if !(std.sys.Fs.exists(stage_dir) ?? false) { return }
+    let cmd = std.sys.command("/bin/rm")
+    for arg in ["-rf", stage_dir.clone()] { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 10_000_000_000
+    let _ = try { std.sys.run_bytes(cmd, 4096)? } catch { std.sys.IoError { .. } => return }
+}
+
+priv fn update_command(target_override: str, archive: str, apply: bool, json: bool, ui: Screen) -> u8
+    needs { UpdateSys, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let target = if !target_override.is_empty() { target_override.clone() } else { UpdateSys.current_binary() ?? "" }
+    let brew = homebrew_managed(target)
+    if !archive.is_empty() {
+        let .Some(ver) = archive_version(archive) else {
+            std.sys.Stdio.eprintln("  Stopped: archive must be named purge-mac-X.Y.Z-macos-arm64.tar.gz.")
+            return 2
+        }
+        let problem = check_update_target(target)
+        if !problem.is_empty() {
+            std.sys.Stdio.eprintln("  Stopped: $problem")
+            return 1
+        }
+        if json {
+            let newer = version_newer(ver, VERSION)
+            std.sys.Stdio.write_out(update_json(VERSION, .Some(ver), newer, brew, target, "archive"))?
+            return 0
+        }
+        std.sys.Stdio.write_out(heading(ui, "Update from archive"))?
+        std.sys.Stdio.write_out("  Current: $VERSION  →  Archive: $ver\n  Target:  $target\n\n")?
+        return install_from_archive(UpdatePlan { archive: archive.clone(), version: ver, expected_sum: "", target: target.clone(), dir: target_dir_of(target) }, apply)?
+    }
+    let release = UpdateSys.latest_release()
+    let .Some((latest, url)) = release else {
+        if json {
+            std.sys.Stdio.write_out(update_json(VERSION, .None, false, brew, target, "unavailable"))?
+            return 0
+        }
+        std.sys.Stdio.write_out(heading(ui, "Check for updates"))?
+        std.sys.Stdio.write_out("  Current version: $VERSION\n  No published release found or network unavailable.\n\n")?
+        return if apply { 1 } else { 0 }
+    }
+    let newer = version_newer(latest, VERSION)
+    if json {
+        std.sys.Stdio.write_out(update_json(VERSION, .Some(latest), newer, brew, target, "ok"))?
+        return 0
+    }
+    std.sys.Stdio.write_out(heading(ui, "Check for updates"))?
+    std.sys.Stdio.write_out("  Current: $VERSION  ·  Latest: $latest\n")?
+    if !url.is_empty() { std.sys.Stdio.write_out("  Release: $url\n")? }
+    if !newer {
+        std.sys.Stdio.write_out("  You are up to date.\n\n")?
+        return 0
+    }
+    let problem = check_update_target(target)
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln("  $problem")
+        return 1
+    }
+    if !apply {
+        std.sys.Stdio.write_out("  Run purge-mac update --apply to download, verify and install $latest.\n\n")?
+        return 0
+    }
+    let dir = target_dir_of(target)
+    let tmp = "$dir/.purge-mac-update-${std.sys.Process.pid()}"
+    let _ = try { std.sys.Fs.make_dir_all(tmp)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("  Stopped: cannot create download folder.")
+            return 1
+        }
+    }
+    let name = "purge-mac-$latest-macos-arm64.tar.gz"
+    let dl_archive = "$tmp/$name"
+    let dl_sums = "$tmp/SHA256SUMS"
+    let ok_dl = UpdateSys.download("$REPO_DL/v$latest/$name", dl_archive) &&
+        UpdateSys.download("$REPO_DL/v$latest/SHA256SUMS", dl_sums)
+    if !ok_dl {
+        cleanup_update_dir(tmp)
+        std.sys.Stdio.eprintln("  Stopped: download failed. Nothing changed.")
+        return 1
+    }
+    let sums_text = try { std.sys.Fs.read_text(dl_sums)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            cleanup_update_dir(tmp)
+            std.sys.Stdio.eprintln("  Stopped: could not read SHA256SUMS.")
+            return 1
+        }
+    }
+    let .Some(expected) = parse_sha256sums(sums_text, name) else {
+        cleanup_update_dir(tmp)
+        std.sys.Stdio.eprintln("  Stopped: SHA256SUMS lacks entry for $name.")
+        return 1
+    }
+    let code = install_from_archive(UpdatePlan { archive: dl_archive, version: latest, expected_sum: expected, target, dir }, true)?
+    cleanup_update_dir(tmp)
+    code
+}

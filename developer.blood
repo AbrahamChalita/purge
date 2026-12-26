@@ -2,7 +2,10 @@ namespace purge
 
 // Limit writes to disposable outputs. Package stores, browser binaries,
 // lockfiles outside the selected subtree and adjacent projects stay put.
-priv const DEV_KEYS: [str; 8] = ["go", "pip", "npm", "npm.logs", "modules", "bun", "pnpm", "node-gyp"]
+priv const DEV_KEYS: [str; 26] = ["go", "pip", "npm", "npm.logs", "modules", "bun", "pnpm", "node-gyp",
+    "golangci", "homebrew", "uv", "npx", "playwright", "puppeteer", "yarn", "bun.packages", "cargo.sources",
+    "gradle", "xcode.devices", "xcode.derived", "cocoapods",
+    "go.mod", "maven", "pnpm.store", "xcode.simulators", "docker.logs"]
 
 priv fn digits(value: str) -> bool {
     if value.is_empty() || value.len() > 10 { return false }
@@ -54,6 +57,5 @@ priv fn cleanup_hint(rel: str) -> str {
             if rel == "${item.parent}/${item.leaf}" { return "Preview: purge-mac clean $key" }
         }
     }
-    if rel == "Library/Developer/Xcode/DerivedData" { return "Module cache only: purge-mac clean modules" }
     "Review only · no move rule for this location"
 }

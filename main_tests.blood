@@ -1,5 +1,16 @@
 namespace purge
 
+test "the printed version matches the package" {
+    provide { std.sys.SystemFs } {
+        let found = ""
+        for line in std.sys.Fs.read_text("package.blood")?.lines() {
+            let row = line.trim()
+            if row.starts_with("version:") { found = row[8..row.len()].trim().clone() }
+        }
+        assert found == "\"$VERSION\""
+    }
+}
+
 test "binary sizes cover zero, boundaries and large sparse files" {
     assert size(0) == "0 B"
     assert size(1023) == "1023 B"
@@ -66,8 +77,8 @@ test "skip links both above and inside a cache" {
             assert row.skipped == 1
             assert row.measured == (row.path == ".npm/_cacache")
         }
-        // Nine Library roots are behind the symlink plus the real npm cache.
-        assert rows.len() == 10
+        // Fifteen Library roots are behind the symlink plus the real npm cache.
+        assert rows.len() == 16
         assert home_device("$home/Library/Caches") is .None
     }
 }

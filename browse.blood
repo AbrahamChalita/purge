@@ -8,12 +8,20 @@ priv struct Snapshot {
     files: u64 = 0,
     disk: u64 = 0,
     done: bool = false,
+    // Exact totals of finished rows. files and disk also include live counts.
+    settled_files: u64 = 0,
+    settled_disk: u64 = 0,
+    total: u64 = 0,
+    issue: str = "",
 }
 
 priv shareable service Board {
     fn snapshot() -> Snapshot
     fn complete()
     fn stop()
+    fn expect(total: u64)
+    fn unavailable(reason: str)
+    fn load(data: Snapshot)
 }
 
 priv layer BoardProgress: Progress, Board {
@@ -33,15 +41,16 @@ priv layer BoardProgress: Progress, Board {
         state.with { mut s =>
             s.rows.push(row.clone())
             // Reconcile provisional counts after link merging or read errors.
-            s.disk = 0
-            s.files = 0
-            for item in s.rows {
-                s.disk = s.disk.saturating_add(item.bytes)
-                s.files += item.files
-            }
+            s.settled_disk = s.settled_disk.saturating_add(row.bytes)
+            s.settled_files += row.files
+            s.disk = s.settled_disk
+            s.files = s.settled_files
         }
     }
     fn stopped() -> bool { cancel.load(.Relaxed) }
+    fn expect(total: u64) { state.with { mut s => s.total = total } }
+    fn unavailable(reason: str) { state.with { mut s => s.issue = reason.clone() } }
+    fn load(data: Snapshot) { state.with { mut s => s = data.clone() } }
     fn stop() { cancel.store(true, .Relaxed) }
     fn snapshot() -> Snapshot { state.with { mut s => s.clone() } }
     fn complete() {

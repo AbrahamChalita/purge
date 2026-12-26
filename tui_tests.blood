@@ -1,0 +1,229 @@
+namespace purge
+
+priv fn key_ev(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS, key: code, us_key: Option<u32>.None }
+}
+
+test "tui_visible filters, sorts by size or name, and separates blocked items" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "a", name: "Beta", bytes: 100, detail: "com.beta" },
+        TuiItem { key: "b", name: "Alpha", bytes: 500, detail: "com.alpha" },
+        TuiItem { key: "c", name: "Gamma", bytes: 200, blocked: "Running" },
+    ]
+    let s = MultiState {}
+    let by_size = tui_visible(items, s)
+    assert by_size == [1u64, 0u64]
+    s.sort_by_size = false
+    assert tui_visible(items, s) == [1u64, 0u64]
+    s.filter = "beta"
+    assert tui_visible(items, s) == [0u64]
+    s.filter = ""
+    s.show_blocked = true
+    assert tui_visible(items, s) == [2u64]
+}
+
+test "tui_multi_step supports arrows, Space multi-select, select-all, filter and Enter" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "k1", name: "Dia", bytes: 900 },
+        TuiItem { key: "k2", name: "Ask", bytes: 400 },
+        TuiItem { key: "k3", name: "Warp", bytes: 100, blocked: "Running" },
+    ]
+    // Enter with nothing selected picks the highlighted row immediately.
+    let s1 = MultiState {}
+    tui_multi_step(mut s1, key_ev(terminal.KEY_DOWN, 0), items, true)
+    assert s1.cursor == 1
+    tui_multi_step(mut s1, key_ev(terminal.KEY_ENTER, 0), items, true)
+    assert s1.done && tui_multi_result(items, s1) == ["k2"]
+
+    // Space marks multiple items; Enter returns them in order.
+    let s2 = MultiState {}
+    tui_multi_step(mut s2, key_ev(' ', 0), items, false)
+    tui_multi_step(mut s2, key_ev(terminal.KEY_DOWN, 0), items, false)
+    tui_multi_step(mut s2, key_ev(' ', 0), items, false)
+    // Select-all must do nothing when allow_all is false.
+    tui_multi_step(mut s2, key_ev('a', 0), items, false)
+    assert s2.selected.len() == 2
+    tui_multi_step(mut s2, key_ev(terminal.KEY_ENTER, 0), items, false)
+    assert tui_multi_result(items, s2) == ["k1", "k2"]
+
+    // Select-all toggles when allow_all is true.
+    let s3 = MultiState {}
+    tui_multi_step(mut s3, key_ev('a', 0), items, true)
+    assert s3.selected.len() == 2
+    tui_multi_step(mut s3, key_ev('a', 0), items, true)
+    assert s3.selected.len() == 0
+
+    // Live filter + Backspace + Escape clears filter before cancelling.
+    let s4 = MultiState {}
+    tui_multi_step(mut s4, key_ev('/', 0), items, true)
+    tui_multi_step(mut s4, key_ev('a', 0), items, true)
+    tui_multi_step(mut s4, key_ev('s', 0), items, true)
+    assert s4.filter == "as"
+    tui_multi_step(mut s4, key_ev(terminal.KEY_BACKSPACE, 0), items, true)
+    assert s4.filter == "a"
+    tui_multi_step(mut s4, key_ev(terminal.KEY_ENTER, 0), items, true)
+    assert !s4.typing && s4.filter == "a"
+    tui_multi_step(mut s4, key_ev(terminal.KEY_ESCAPE, 0), items, true)
+    assert !s4.cancelled && s4.filter.is_empty()
+    tui_multi_step(mut s4, key_ev('q', 0), items, true)
+    assert s4.cancelled && tui_multi_result(items, s4).is_empty()
+}
+
+test "tui_confirm_step and tui_select_step handle Enter, jumps and cancel" {
+    assert tui_confirm_step(key_ev(terminal.KEY_ENTER, 0)) == 1
+    assert tui_confirm_step(key_ev(terminal.KEY_ESCAPE, 0)) == -1
+    assert tui_confirm_step(key_ev('q', 0)) == -1
+    assert tui_confirm_step(key_ev('c', terminal.MOD_CTRL)) == -1
+    assert tui_confirm_step(key_ev('x', 0)) == 0
+
+    let c: u64 = 0
+    assert tui_select_step(mut c, key_ev(terminal.KEY_DOWN, 0), 5) == -1 && c == 1
+    assert tui_select_step(mut c, key_ev(terminal.KEY_UP, 0), 5) == -1 && c == 0
+    assert tui_select_step(mut c, key_ev(terminal.KEY_UP, 0), 5) == -1 && c == 4
+    assert tui_select_step(mut c, key_ev('3', 0), 5) == 2
+    assert tui_select_step(mut c, key_ev('9', 0), 5) == -1
+    assert tui_select_step(mut c, key_ev(terminal.KEY_ENTER, 0), 5) == 4
+    assert tui_select_step(mut c, key_ev(terminal.KEY_ESCAPE, 0), 5) == -2
+    assert tui_select_step(mut c, key_ev('q', 0), 5) == -2
+}
+
+test "tui_bar, tab switching, secondary action and home hotkeys work cleanly" {
+    assert tui_bar(0, 100, 8) == "░░░░░░░░"
+    assert tui_bar(50, 100, 8) == "████░░░░"
+    assert tui_bar(100, 100, 8) == "████████"
+    assert tui_bar(200, 100, 8) == "████████"
+    assert tui_bar(1, 0, 8).is_empty()
+
+    let tabs: Vec<str> = ["All", "Dev", "Apps"]
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "g", name: "go", bytes: 500, group: "Dev" },
+        TuiItem { key: "c", name: "ChatGPT", bytes: 900, group: "Apps" },
+    ]
+    let s = MultiState {}
+    assert tui_visible_tabbed(items, s, tabs) == [1u64, 0u64]
+    tui_multi_step_tabbed(mut s, key_ev(terminal.KEY_TAB, 0), items, tabs, true, true, "")
+    assert s.tab == 1 && tui_visible_tabbed(items, s, tabs) == [0u64]
+    tui_multi_step_tabbed(mut s, key_ev(terminal.KEY_RIGHT, 0), items, tabs, true, true, "")
+    assert s.tab == 2 && tui_visible_tabbed(items, s, tabs) == [1u64]
+    tui_multi_step_tabbed(mut s, key_ev('t', 0), items, tabs, true, true, "")
+    assert s.done && s.secondary && tui_multi_result(items, s) == ["c"]
+
+    let hc: u64 = 0
+    assert tui_home_step(mut hc, key_ev(terminal.KEY_DOWN, 0)).is_empty() && hc == 1
+    assert tui_home_step(mut hc, key_ev(terminal.KEY_ENTER, 0)) == "uninstall"
+    assert tui_home_step(mut hc, key_ev('1', 0)) == "clean"
+    assert tui_home_step(mut hc, key_ev('c', 0)) == "custom_clean"
+    assert tui_home_step(mut hc, key_ev('C', 0)) == "custom_clean"
+    assert tui_home_step(mut hc, key_ev('r', 0)) == "recovery"
+    assert tui_home_step(mut hc, key_ev('P', 0)) == "protect"
+    assert tui_home_step(mut hc, key_ev('u', 0)) == "update"
+    assert tui_home_step(mut hc, key_ev('q', 0)) == "quit"
+}
+
+test "tui_quick_step and tui_tab_needs_load handle actions, toggles and lazy tabs" {
+    let scroll: u64 = 0
+    let show_kept = false
+    // With nothing staged, u/t stay; c/Enter/Esc/q/Ctrl+C act.
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('u', 0), false, false, 0).is_empty()
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('t', 0), false, false, 0).is_empty()
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('b', 0), false, false, 0).is_empty() && !show_kept
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('c', 0), false, false, 0) == "custom"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev(terminal.KEY_ENTER, 0), false, false, 0) == "done"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev(terminal.KEY_ESCAPE, 0), false, false, 0) == "done"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('q', 0), false, false, 0) == "done"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('c', terminal.MOD_CTRL), true, true, 5) == "done"
+
+    // With staged and kept items, u/t/b work and scrolling clamps.
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('u', 0), true, true, 5) == "undo"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('t', 0), true, true, 5) == "trash"
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('j', 0), true, true, 3).is_empty() && scroll == 1
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev(terminal.KEY_PAGE_DOWN, 0), true, true, 3).is_empty() && scroll == 2
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev(terminal.KEY_DOWN, 0), true, true, 3).is_empty() && scroll == 2
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('k', 0), true, true, 3).is_empty() && scroll == 1
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('b', 0), true, true, 3).is_empty() && show_kept && scroll == 0
+    assert tui_quick_step(mut scroll, mut show_kept, key_ev('B', 0), true, true, 3).is_empty() && !show_kept
+
+    let tabs: Vec<str> = ["All", "Dev", "Projects", "Installers"]
+    let unloaded: Set<str> = Set.new()
+    let _ = unloaded.insert("Projects")
+    assert !tui_tab_needs_load(tabs, 0, unloaded)
+    assert !tui_tab_needs_load(tabs, 1, unloaded)
+    assert tui_tab_needs_load(tabs, 2, unloaded)
+    assert !tui_tab_needs_load(tabs, 3, unloaded)
+    assert !tui_tab_needs_load(tabs, 9, unloaded)
+}
+
+test "parse_nul_fields splits mdls NUL output accurately" {
+    assert parse_nul_fields([]) == .Some([])
+    assert parse_nul_fields([97u8]) == .Some(["a"])
+    assert parse_nul_fields([97u8, 0u8, 98u8]) == .Some(["a", "b"])
+    assert parse_nul_fields([97u8, 0u8, 0u8, 98u8]) == .Some(["a", "", "b"])
+    assert parse_nul_fields([0xffu8]) is .None
+}
+
+test "app_layout_ok and admin_owned check bundle structure without subprocesses" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let good = "$root/Good.app"
+        std.sys.Fs.make_dir_all("$good/Contents/MacOS")?
+        std.sys.write_text("$good/Contents/Info.plist", "plist")?
+        assert app_layout_ok(good)
+        assert !admin_owned(good)
+
+        let no_plist = "$root/NoPlist.app"
+        std.sys.Fs.make_dir_all("$no_plist/Contents/MacOS")?
+        assert !app_layout_ok(no_plist)
+
+        let extra_root = "$root/Extra.app"
+        std.sys.Fs.make_dir_all("$extra_root/Contents/MacOS")?
+        std.sys.write_text("$extra_root/Contents/Info.plist", "plist")?
+        std.sys.write_text("$extra_root/README", "nope")?
+        assert !app_layout_ok(extra_root)
+
+        let blocked = "$root/Blocked.app"
+        std.sys.Fs.make_dir_all("$blocked/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("$blocked/Contents/LaunchAgents")?
+        std.sys.write_text("$blocked/Contents/Info.plist", "plist")?
+        assert !app_layout_ok(blocked)
+
+        let login_app = "$root/Login.app"
+        std.sys.Fs.make_dir_all("$login_app/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("$login_app/Contents/Library/LoginItems")?
+        std.sys.write_text("$login_app/Contents/Info.plist", "plist")?
+        assert app_layout_ok(login_app) && has_login_items(login_app)
+    }
+}
+
+test "tui_multi_step_ex supports inspect in normal and blocked views and tui_uninstall_step gates actions" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "k1", name: "Dia", bytes: 900, group: "Apps" },
+        TuiItem { key: "", name: "Phi", blocked: "Background items", group: "Apps" },
+    ]
+    let tabs: Vec<str> = ["Apps", "Leftovers"]
+    let s0 = MultiState {}
+    tui_multi_step_ex(mut s0, key_ev('i', 0), items, tabs, false, false, false, "")
+    assert !s0.inspect && !s0.done
+
+    let s1 = MultiState {}
+    tui_multi_step_ex(mut s1, key_ev('i', 0), items, tabs, false, false, true, "")
+    assert s1.inspect && s1.done && !s1.show_blocked
+
+    let s2 = MultiState { show_blocked: true }
+    tui_multi_step_ex(mut s2, key_ev('I', 0), items, tabs, false, false, true, "")
+    assert s2.inspect && s2.done && s2.show_blocked
+
+    let scroll: u64 = 0
+    assert tui_uninstall_step(mut scroll, key_ev('l', 0), true, false, 3).is_empty()
+    assert tui_uninstall_step(mut scroll, key_ev('l', 0), true, true, 3) == "clean_caches"
+    assert tui_uninstall_step(mut scroll, key_ev('u', 0), false, false, 0).is_empty()
+    assert tui_uninstall_step(mut scroll, key_ev('u', 0), true, true, 3) == "undo"
+    assert tui_uninstall_step(mut scroll, key_ev('t', 0), true, true, 3) == "trash"
+    assert tui_uninstall_step(mut scroll, key_ev('j', 0), true, true, 2).is_empty() && scroll == 1
+    assert tui_uninstall_step(mut scroll, key_ev('j', 0), true, true, 2).is_empty() && scroll == 1
+    assert tui_uninstall_step(mut scroll, key_ev('k', 0), true, true, 2).is_empty() && scroll == 0
+    assert tui_uninstall_step(mut scroll, key_ev(terminal.KEY_ENTER, 0), true, true, 2) == "done"
+    assert tui_uninstall_step(mut scroll, key_ev(terminal.KEY_ESCAPE, 0), true, true, 2) == "done"
+    assert tui_uninstall_step(mut scroll, key_ev('c', terminal.MOD_CTRL), true, true, 2) == "done"
+}

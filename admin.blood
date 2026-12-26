@@ -1,0 +1,137 @@
+namespace purge
+
+// The only two commands Purge can run as the administrator. sudo is started
+// directly, without a shell. It asks for the password itself on the terminal,
+// and -k makes it ask every time and remember nothing.
+priv enum AdminJob {
+    // Rename one verified app, launch plist, or system cache/log between its origin and recovery folders.
+    Move { from: str, to: str },
+    // Tell the macOS name service to drop its cache.
+    FlushNames,
+    // Unload or reload a validated system launch agent or daemon.
+    Bootout { domain: str, path: str },
+    Bootstrap { domain: str, path: str },
+    // Fixed upkeep actions with zero user-supplied arguments.
+    ClearFonts,
+    RestartAudio,
+    RestartBluetooth,
+    ReindexSpotlight,
+    ThinSnapshots,
+}
+
+priv const ADMIN_NOTE: str = "sudo asks for your password. Purge never sees or stores it."
+
+priv fn admin_command(job: AdminJob) -> Option<Vec<str>> {
+    match job {
+        .Move { from, to } => {
+            if !canonical_path(from) || !canonical_path(to) || !admin_route(from, to) { return .None }
+            // -n never replaces and -h never follows a link at the destination.
+            .Some(["/bin/mv", "-n", "-h", from.clone(), to.clone()])
+        },
+        .FlushNames => .Some(["/usr/bin/killall", "-HUP", "mDNSResponder"]),
+        .Bootout { domain, path } => {
+            if !svc_domain_ok(domain, path) { return .None }
+            .Some(["/bin/launchctl", "bootout", domain.clone(), path.clone()])
+        },
+        .Bootstrap { domain, path } => {
+            if !svc_domain_ok(domain, path) { return .None }
+            .Some(["/bin/launchctl", "bootstrap", domain.clone(), path.clone()])
+        },
+        .ClearFonts => .Some(["/usr/bin/atsutil", "databases", "-remove"]),
+        .RestartAudio => .Some(["/usr/bin/killall", "coreaudiod"]),
+        .RestartBluetooth => .Some(["/usr/bin/killall", "bluetoothd"]),
+        .ReindexSpotlight => .Some(["/usr/bin/mdutil", "-E", "/"]),
+        .ThinSnapshots => .Some(["/usr/bin/tmutil", "thinlocalsnapshots", "/", "10000000000", "4"]),
+    }
+}
+
+priv fn admin_app(path: str) -> bool {
+    path.starts_with("/Applications/") && path.ends_with(".app") && path.split("/").len() == 3
+}
+
+priv fn admin_plist(path: str) -> bool {
+    for prefix in ["/Library/LaunchAgents/", "/Library/LaunchDaemons/"] {
+        if !path.starts_with(prefix) { continue }
+        let leaf = path[prefix.len()..path.len()]
+        if leaf.contains("/") || leaf.len() <= 6 || !leaf.ends_with(".plist") { return false }
+        return svc_stem_ok(leaf[0..(leaf.len() - 6)].clone())
+    }
+    false
+}
+
+priv fn admin_sys_cache(path: str) -> bool {
+    for prefix in ["/Library/Caches/", "/Library/Logs/"] {
+        if !path.starts_with(prefix) { continue }
+        let leaf = path[prefix.len()..path.len()]
+        if leaf.is_empty() || leaf.contains("/") { return false }
+        return sys_name(leaf)
+    }
+    false
+}
+
+priv fn admin_shelf_kind(path: str) -> u8 {
+    // 0 = invalid, 1 = /Applications bundle, 2 = system launch plist, 3 = system cache/log
+    let parts = path.split("/")
+    let n = parts.len()
+    if n < 4 { return 0 }
+    let leaf = parts[n - 1]
+    if leaf == "payload.app" && n > 4 && parts[n - 3] == VAULT {
+        if operation_cache(parts[n - 2]) is .Some(item) && item.parent == "/Applications" { return 1 }
+        return 0
+    }
+    if leaf == "payload" && n > 4 && parts[n - 3] == VAULT {
+        if operation_cache(parts[n - 2]) is .Some(item) {
+            if svc_admin(item.key) { return 2 }
+            if sys_key(item.key) { return 3 }
+        }
+        return 0
+    }
+    if parts[n - 2] == ".Trash" && leaf.starts_with("Purge-") {
+        if leaf.ends_with(".app") {
+            let id = leaf["Purge-".len()..(leaf.len() - 4)].clone()
+            if operation_cache(id) is .Some(item) && item.parent == "/Applications" { return 1 }
+            return 0
+        }
+        let id = leaf["Purge-".len()..leaf.len()].clone()
+        if operation_cache(id) is .Some(item) {
+            if svc_admin(item.key) { return 2 }
+            if sys_key(item.key) { return 3 }
+        }
+    }
+    0
+}
+
+priv fn admin_route(from: str, to: str) -> bool {
+    let fa = admin_app(from)
+    let ta = admin_app(to)
+    let fp = admin_plist(from)
+    let tp = admin_plist(to)
+    let fc = admin_sys_cache(from)
+    let tc = admin_sys_cache(to)
+    let fs = admin_shelf_kind(from)
+    let ts = admin_shelf_kind(to)
+    (fa && ts == 1) || (fs == 1 && ta) || (fs == 1 && ts == 1 && from != to) ||
+        (fp && ts == 2) || (fs == 2 && tp) || (fs == 2 && ts == 2 && from != to) ||
+        (fc && ts == 3) || (fs == 3 && tc) || (fs == 3 && ts == 3 && from != to)
+}
+
+priv fn run_admin(job: AdminJob) -> bool needs { std.sys.Process } {
+    let .Some(args) = admin_command(job) else { return false }
+    let cmd = std.sys.command("/usr/bin/sudo")
+    for arg in ["-k", "-p", "  Password for %p, read by sudo: ", "--"] { std.sys.arg(mut cmd, arg) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    // No limit of our own: sudo stops waiting for a password after a few minutes.
+    cmd.timeout_ns = 0
+    let result = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    result.status is .Code(0)
+}
+
+// Empty when this person can and did allow administrator actions.
+priv fn admin_block(allowed: bool) -> str needs { std.sys.Process } {
+    if !allowed { return "Needs administrator rights. Add --admin after --apply to allow it." }
+    let .Some(groups) = capture("/usr/bin/id", ["-Gn"]) else { return "Cannot check whether you are an administrator." }
+    for name in groups.trim().split(" ") { if name == "admin" { return "" } }
+    "Needs an administrator account, and yours is not one."
+}

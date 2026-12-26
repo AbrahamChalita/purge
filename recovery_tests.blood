@@ -1,6 +1,10 @@
 namespace purge
 
 priv layer TestTools(ok: bool): Tools {
+    fn admin_ready(_fresh: bool) -> str { "Not in tests." }
+    fn admin_move(_from: str, _to: str) -> bool { false }
+    fn unload_service(_key: str, _path: str) -> Option<bool> { .Some(false) }
+    fn reload_service(_key: str, _path: str) -> bool { true }
     fn idle(_key: str) -> bool { ok }
     fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
     fn sealed(_key: str, _path: str) -> bool { ok }
@@ -30,7 +34,7 @@ priv fn stage_test(home: str, dev: u64) -> str
 }
 
 test "recovery commands reject paths, wildcards, other catalogs and ambiguous IDs" {
-    for value in ["*", "go/..", "GO", "pip/cache", ".npm", "xcode", "chrome", "homebrew", ""] {
+    for value in ["*", "go/..", "GO", "pip/cache", ".npm", "xcode", "chrome", "brew", "web", "item", ""] {
         assert cache_for(value) is .None
     }
     for value in ["../tmp", "123-go", "0000000000000000000-go/..", "0000000000000000000-go-a", "0000000000000000000-xcode"] {

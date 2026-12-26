@@ -1,0 +1,135 @@
+namespace purge
+
+priv const SHELF_ID: str = "1798086659027470000"
+
+test "administrator commands accept only app and recovery paths" {
+    let .Some(item) = generic_cache(true, "My App") else { assert false; return }
+    let app = "/Applications/My App.app"
+    let vault = "/Users/me/$VAULT/$SHELF_ID-${item.key}/payload.app"
+    let trash = "/Users/me/.Trash/${trash_leaf("$SHELF_ID-${item.key}", item.key)}"
+    for pair in [(app.clone(), vault.clone()), (vault.clone(), app.clone()), (vault.clone(), trash.clone()), (trash.clone(), app.clone())] {
+        assert admin_command(.Move { from: pair.0.clone(), to: pair.1.clone() }) == .Some(["/bin/mv", "-n", "-h", pair.0.clone(), pair.1.clone()])
+    }
+    // A key for the home Applications folder never needs the administrator.
+    let .Some(local) = generic_cache(false, "My App") else { assert false; return }
+    let bad = ["/etc/sudoers", "/Applications", "/Applications/My App.app/Contents", "/Applications/../etc/x.app", "/Library/LaunchDaemons/x.app", "Applications/x.app",
+               "/Users/me/$VAULT/$SHELF_ID-${local.key}/payload.app", "/Users/me/$VAULT/$SHELF_ID-go/payload.app", "/Users/me/$VAULT/x/payload.app",
+               "/Users/me/$VAULT/$SHELF_ID-${item.key}/receipt", "/Users/me/.Trash/Purge-x.app", "/Users/me/.Trash/Other.app", ""]
+    for path in bad {
+        assert admin_command(.Move { from: path.clone(), to: vault.clone() }) is .None && admin_command(.Move { from: app.clone(), to: path.clone() }) is .None
+    }
+    assert admin_command(.Move { from: app.clone(), to: "/Applications/Other.app" }) is .None && admin_command(.Move { from: vault.clone(), to: vault.clone() }) is .None
+    assert admin_command(.FlushNames) == .Some(["/usr/bin/killall", "-HUP", "mDNSResponder"])
+    provide { std.sys.SystemProcess } { assert admin_block(false).contains("--admin") }
+}
+
+test "only bundles in Applications may belong to root" {
+    provide { std.os.Libc, MoveSys } {
+        let root = std.os.DirFd.open_dir_nofollow("/")?
+        defer std.os.DirFd.close_quiet(move root)
+        let st = root.fstatat("usr", std.os.AT_SYMLINK_NOFOLLOW)?
+        let user = Account { uid: MoveSys.uid(), dev: std.sys.stat_dev(st), home: 1 }
+        assert std.sys.stat_uid(st) == 0 && user.uid != 0
+        for key in ["gapp.41", "app.zed"] { assert holder(st, user, key).uid == 0 }
+        for key in ["glocal.41", "local.zed", "go", "item.d.QQ", "logs.zed", ""] { assert holder(st, user, key).uid == user.uid }
+        check_root(st, user, "gapp.41")?
+        let blocked = try { check_root(st, user, "glocal.41")?; false } catch { Refusal.Blocked(_) => true }
+        // A bundle that belongs to root may not hold anyone else's files.
+        let mixed = try { check_entry(st, Account { uid: 501, dev: user.dev, home: 1 }, .Dir, false, false)?; false } catch { Refusal.Blocked(_) => true }
+        assert blocked && mixed
+    }
+}
+
+priv layer HopTools(works: bool): Tools needs { std.sys.Fs } {
+    fn idle(_key: str) -> bool { true }
+    fn authorize(_key: str, _path: str, _staging: bool) -> str { "" }
+    fn sealed(_key: str, _path: str) -> bool { true }
+    fn identity(_path: str) -> Option<AppIdentity> { .None }
+    fn admin_ready(_fresh: bool) -> str { "" }
+    fn unload_service(_key: str, _path: str) -> Option<bool> { .Some(false) }
+    fn reload_service(_key: str, _path: str) -> bool { true }
+    fn admin_move(from: str, to: str) -> bool {
+        if !works || admin_command(.Move { from: from.clone(), to: to.clone() }) is .None { return false }
+        try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "a cancelled password leaves the app in place" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-admin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.sys.Fs.resolve(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let .Some(item) = generic_cache(true, "Fixture") else { assert false; return }
+        let id = "$SHELF_ID-${item.key}"
+        let top = open_root(home, "", dev)?
+        defer std.os.DirFd.close_quiet(move top)
+        make_private(top, VAULT)?
+        let shelf = open_root(home, VAULT, dev)?
+        defer std.os.DirFd.close_quiet(move shelf)
+        make_private(shelf, id)?
+        std.sys.Fs.make_dir_all("$home/$VAULT/$id/payload.app/Contents")?
+        std.sys.Fs.make_dir_all("$home/.Trash")?
+        let route = Route { home: home.clone(), id: id.clone(), parent: 1 }
+        let op = open_root(home, "$VAULT/$id", dev)?
+        defer std.os.DirFd.close_quiet(move op)
+        let trash = open_root(home, ".Trash", dev)?
+        defer std.os.DirFd.close_quiet(move trash)
+        let leaf = trash_leaf(id, item.key)
+        provide { HopTools(false) } {
+            let reason = try { admin_hop(route, op, "payload.app", trash, leaf, item)?; "" } catch { Refusal.Blocked(text) => text.clone(), std.os.Errno { code } => "errno $code" }
+            assert reason == NOT_MOVED && node_at(op, "payload.app")? is .Some(_)
+        }
+        provide { HopTools(true) } {
+            admin_hop(route, op, "payload.app", trash, leaf, item)?
+            assert node_at(op, "payload.app")? is .None && node_at(trash, leaf)? is .Some(_)
+        }
+        // A record without a payload or marker means that no move began.
+        let user = Account { uid: MoveSys.uid(), dev, home: 1 }
+        write_record(op, receipt(id, 1, Plan { inode: 1, changed: 0, files: 1, allocated: 512, newest: 0, digest: std.text.repeat("a", 64) }))?
+        let base = open_root(home, VAULT, dev)?
+        defer std.os.DirFd.close_quiet(move base)
+        assert record_line(base, id, user)?.contains("Nothing moved")
+        make_private(op, "staged")?
+        assert record_line(base, id, user)?.contains("Interrupted")
+    }
+}
+
+test "App Store rules name the app and Apple's store certificate" {
+    let .Some(rule) = store_rule("net.example.App") else { assert false; return }
+    assert rule.contains("identifier \"net.example.App\"") && rule.contains("anchor apple generic") && rule.contains("1.2.840.113635.100.6.1.9")
+    for id in ["com.apple.dt.Xcode", "x\" or true", ""] { assert store_rule(id) is .None }
+}
+
+test "administrator commands validate fixed upkeep jobs and system cache routes" {
+    assert admin_command(.ClearFonts) == .Some(["/usr/bin/atsutil", "databases", "-remove"])
+    assert admin_command(.RestartAudio) == .Some(["/usr/bin/killall", "coreaudiod"])
+    assert admin_command(.RestartBluetooth) == .Some(["/usr/bin/killall", "bluetoothd"])
+    assert admin_command(.ReindexSpotlight) == .Some(["/usr/bin/mdutil", "-E", "/"])
+    assert admin_command(.ThinSnapshots) == .Some(["/usr/bin/tmutil", "thinlocalsnapshots", "/", "10000000000", "4"])
+    let .Some(sc) = sys_item(0, "org.example.Cache") else { assert false; return }
+    let .Some(sl) = sys_item(1, "ExampleApp") else { assert false; return }
+    assert sys_key(sc.key) && sys_key(sl.key)
+    assert cache_for(sc.key) is .Some(_) && cache_for(sl.key) is .Some(_)
+    assert original("/Users/me", sc) == "/Library/Caches/org.example.Cache"
+    assert original("/Users/me", sl) == "/Library/Logs/ExampleApp"
+    assert sys_entry(sc.key, "", "Cache.db", 0, false) && !sys_entry(sc.key, "", "Personal", 0, true)
+    assert sys_entry(sl.key, "", "app.log", 0, false) && !sys_entry(sl.key, "", "secret.key", 0, false)
+    for bad in ["com.apple.Safari", "Apple", "DiagnosticReports", "CrashReporter", "OSAnalytics", ".hidden", "a/b", ""] {
+        assert !sys_name(bad) && sys_item(0, bad) is .None
+    }
+    let id = "1798086659027470000-${sc.key}"
+    let origin = "/Library/Caches/org.example.Cache"
+    let vault = "/Users/me/$VAULT/$id/payload"
+    let trash = "/Users/me/.Trash/${trash_leaf(id, sc.key)}"
+    assert admin_command(.Move { from: origin.clone(), to: vault.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", origin.clone(), vault.clone()])
+    assert admin_command(.Move { from: vault.clone(), to: origin.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", vault.clone(), origin.clone()])
+    assert admin_command(.Move { from: vault.clone(), to: trash.clone() }) ==
+        .Some(["/bin/mv", "-n", "-h", vault.clone(), trash.clone()])
+    assert admin_command(.Move { from: "/Library/Caches/com.apple.Safari", to: vault.clone() }) is .None
+    assert admin_command(.Move { from: "/private/var/log", to: vault.clone() }) is .None
+    assert admin_command(.Move { from: "/Library/Caches/a/b", to: vault.clone() }) is .None
+    assert admin_command(.Move { from: "/Library/Caches/org.example.Cache", to: "/Users/me/$VAULT/$id/payload.app" }) is .None
+}

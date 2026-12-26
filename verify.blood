@@ -1,7 +1,7 @@
 namespace purge
 
-// Display names are for manual reviews only. Never turn a discovered ID,
-// filename or folder into a new write target.
+// Display names are for manual reviews only. Never turn a discovered filename
+// or folder into a new write target. Only orphan_cache may accept a bundle ID.
 priv fn review_name(value: str) -> bool {
     if value.is_empty() || value.len() > 200 || !printable(value) || value.trim() != value { return false }
     !value.starts_with(".") && !value.starts_with("-") && !value.contains("/") &&

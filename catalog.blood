@@ -1,0 +1,134 @@
+namespace purge
+
+// Whole cache folders at fixed paths. Links move with the folder and are never
+// followed. The first level must match a known layout, because some tools keep
+// other data next to their cache: Playwright's MCP server stores signed-in
+// browser profiles beside the browsers it downloads.
+priv struct DevCache {
+    key: str,
+    parent: str,
+    leaf: str,
+    // Process names that block a move. A trailing * matches any suffix.
+    busy: str,
+    marker: str,
+    note: str,
+}
+
+priv const DEV_CACHES: [DevCache; 18] = [
+    DevCache { key: "golangci", parent: "Library/Caches", leaf: "golangci-lint", busy: "golangci-lint*", marker: "", note: "The next lint run starts from scratch." },
+    DevCache { key: "homebrew", parent: "Library/Caches", leaf: "Homebrew", busy: "brew ruby", marker: "", note: "Reinstalling a formula or cask downloads it again." },
+    DevCache { key: "uv", parent: ".cache", leaf: "uv", busy: "uv uvx python*", marker: "CACHEDIR.TAG", note: "Python packages download again when needed." },
+    DevCache { key: "npx", parent: ".npm", leaf: "_npx", busy: "node npm npx npm-cli.js", marker: "", note: "Commands run with npx download again." },
+    DevCache { key: "playwright", parent: "Library/Caches", leaf: "ms-playwright", busy: "", marker: "", note: "Run playwright install to download the browsers again." },
+    DevCache { key: "puppeteer", parent: ".cache", leaf: "puppeteer", busy: "", marker: "", note: "Puppeteer downloads its browser again on install." },
+    DevCache { key: "yarn", parent: "Library/Caches", leaf: "Yarn", busy: "yarn* node", marker: "", note: "Packages download again when needed." },
+    DevCache { key: "bun.packages", parent: ".bun/install", leaf: "cache", busy: "bun bunx", marker: "", note: "Packages download again when needed." },
+    DevCache { key: "cargo.sources", parent: ".cargo/registry", leaf: "src", busy: "cargo* rustc rust-analyzer*", marker: "", note: "Cargo unpacks crates again on the next build." },
+    DevCache { key: "gradle", parent: ".gradle", leaf: "caches", busy: "java gradle*", marker: "CACHEDIR.TAG", note: "Dependencies download again on the next build." },
+    DevCache { key: "xcode.devices", parent: "Library/Developer/Xcode", leaf: "iOS DeviceSupport", busy: "xcode* lldb*", marker: "", note: "Xcode copies these again when you connect a device." },
+    DevCache { key: "xcode.derived", parent: "Library/Developer/Xcode", leaf: "DerivedData", busy: "xcode* xcbuild* xcbbuild* swift* clang* sourcekit*", marker: "", note: "The next Xcode build starts from scratch. Built products, indexes and logs move too." },
+    DevCache { key: "cocoapods", parent: "Library/Caches", leaf: "CocoaPods", busy: "pod ruby xcode*", marker: "", note: "The next pod install downloads pods again." },
+    DevCache { key: "go.mod", parent: "go/pkg/mod", leaf: "cache", busy: "go compile link gofmt gopls golangci-lint*", marker: "", note: "Go downloads module zips again on the next build." },
+    DevCache { key: "maven", parent: ".m2", leaf: "repository", busy: "mvn* java javac gradle* idea*", marker: "", note: "Maven downloads dependencies again on the next build." },
+    DevCache { key: "pnpm.store", parent: "Library/pnpm", leaf: "store", busy: "pnpm pnpx node nodejs corepack pnpm.cjs", marker: "", note: "pnpm downloads packages again on the next install. Hard-linked active projects keep the store in place." },
+    DevCache { key: "xcode.simulators", parent: "Library/Developer/CoreSimulator", leaf: "Caches", busy: "xcode* simctl simulator* launchd_sim com.apple.CoreSimulator*", marker: "", note: "Simulator runtime caches rebuild automatically when a simulator starts." },
+    DevCache { key: "docker.logs", parent: "Library/Containers/com.docker.docker/Data", leaf: "log", busy: "docker* com.docker.* vpnkit*", marker: "", note: "Docker Desktop recreates log files when it runs. Volumes and images stay in place." },
+]
+
+priv fn dev_index(key: str) -> Option<u64> {
+    for i in 0..DEV_CACHES.len() { if DEV_CACHES[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn dev_cache(key: str) -> Option<Cache> {
+    let .Some(i) = dev_index(key) else { return .None }
+    .Some(Cache { key: key.clone(), parent: DEV_CACHES[i].parent.clone(), leaf: DEV_CACHES[i].leaf.clone() })
+}
+
+priv fn dev_busy(key: str, name: str) -> bool {
+    let .Some(i) = dev_index(key) else { return false }
+    for rule in DEV_CACHES[i].busy.split(" ") {
+        if rule.is_empty() { continue }
+        if rule.ends_with("*") { if name.starts_with(rule[0..(rule.len() - 1)]) { return true } }
+        else if name == rule { return true }
+    }
+    false
+}
+
+priv fn all_digits(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() { if !std.text.is_ascii_digit(value.byte(i)) { return false } }
+    true
+}
+
+// <prefix>-<suffix>, split at the last hyphen.
+priv fn tail_after(name: str, mark: str) -> str {
+    let parts = name.split(mark)
+    if parts.len() < 2 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+// Xcode names a project folder NAME-<28 letters>. Shared caches end in .noindex.
+priv fn derived_entry(name: str, folder: bool) -> bool {
+    if !folder { return name == "info.plist" }
+    if name.ends_with(".noindex") { return true }
+    let hash = tail_after(name, "-")
+    if hash.len() != 28 { return false }
+    for i in 0..hash.len() { if hash.byte(i) < 'a' || hash.byte(i) > 'z' { return false } }
+    true
+}
+
+priv fn dev_entry(key: str, section: str, name: str, depth: u64, folder: bool) -> bool {
+    // A repository can hold work that exists nowhere else.
+    // Xcode checks Swift packages out at PROJECT/SourcePackages/checkouts/NAME.
+    if std.text.ascii_lower_str(name) == ".git" {
+        // uv writes an empty .git file so that builds do not find an outer repository.
+        return (key == "xcode.derived" && depth == 4) || (key == "uv" && !folder)
+    }
+    if key == "golangci" {
+        if depth == 0 {
+            if folder { return name.len() == 2 && std.enc.is_lower_hex(name) }
+            return name == "README" || name == "trim.txt"
+        }
+        return depth == 1 && !folder && name.len() == 66 && std.text.is_ascii(name) &&
+            std.enc.is_lower_hex(name[0..64]) && name.starts_with(section) && (name.ends_with("-a") || name.ends_with("-d"))
+    }
+    if key == "docker.logs" {
+        if depth == 0 && folder { return name == "vm" || name == "host" || name == "desktop" || name == "electron" }
+        return if folder { depth < 4 && orphan_entry(name, true) }
+            else { (log_file(name) || name.ends_with(".txt") || name.ends_with(".json")) && orphan_entry(name, false) }
+    }
+    if key == "maven" && depth > 0 { return orphan_entry(name, folder) }
+    if depth > 0 { return true }
+    match key {
+        "npx" => folder && name.len() == 16 && std.enc.is_lower_hex(name),
+        "playwright" => folder && (name == ".links" || (name.split("-").len() == 2 && all_digits(tail_after(name, "-")))),
+        "puppeteer" => folder && (name == "chrome" || name == "chrome-headless-shell" || name == "chromium" || name == "firefox"),
+        "yarn" => folder && (name == ".tmp" || (name.starts_with("v") && all_digits(name[1..name.len()]))),
+        "cargo.sources" => {
+            let hash = tail_after(name, "-")
+            folder && hash.len() == 16 && std.enc.is_lower_hex(hash)
+        },
+        "cocoapods" => if folder { name == "Pods" } else { name == "search_index.json" },
+        "xcode.derived" => derived_entry(name, folder),
+        "xcode.devices" => folder && name.contains(" (") && name.ends_with(")"),
+        "go.mod" => if folder { name == "download" || name == "vcs" } else { name == "README" || name == "lock" },
+        "maven" => if folder { name == ".locks" || name == ".cache" || (package_token(name) && std.text.is_ascii_lower(name.byte(0))) }
+            else { name.ends_with(".properties") || name.ends_with(".lastUpdated") },
+        "pnpm.store" => folder && (name == ".tmp" || (name.starts_with("v") && all_digits(name[1..name.len()]))),
+        "xcode.simulators" => if folder { name == "dyld" } else { name == ".DS_Store" },
+        _ => true,
+    }
+}
+
+// Trees that may hold links and files linked to each other.
+priv fn linked_tree(key: str) -> bool { project_key(key) || item_key(key) || dev_index(key) is .Some(_) }
+
+// Paths below home whose every component is opened and checked in turn.
+priv fn walked_key(key: str) -> bool { linked_tree(key) || web_key(key) || desk_key(key) || sys_key(key) }
+
+priv fn check_open(key: str, path: str, staging: bool, files: Option<str>) -> str {
+    if !staging { return "" }
+    let .Some(open) = files else { return "Cannot check which programs use this folder." }
+    let user = project_user(open, path, path)
+    if user.is_empty() { "" } else { "$user is using ${key_label(key)}. Quit it first." }
+}
