@@ -192,4 +192,8 @@ test "upkeep_tier classifies all 17 tasks and run_auto_upkeep guards DNS on VPN"
         // Direct CLI DNS task skips cleanly when VPN is active.
         assert run_upkeep(upkeep(false)[3], false, true, "", 1)? == 0
     }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, FakeTuner(false), std.sys.Stdio.Capture } {
+        let (res_no_xcode, _) = run_auto_upkeep(tasks, "", 0)
+        assert res_no_xcode.any { r => r.key == "simulators" && r.status == "skipped" && r.detail.contains("Full Xcode") }
+    }
 }

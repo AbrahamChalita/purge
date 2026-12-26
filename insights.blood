@@ -652,8 +652,8 @@ priv fn dedup_group_apfs(group: DupGroup) -> (u64, u64) needs { std.sys.Fs, std.
 }
 
 // Check whether Touch ID for `sudo` is enabled, available, or unsupported.
-priv fn touchid_sudo_status() -> str needs { std.sys.Fs } {
-    let maybe_text: Option<str> = try { .Some(std.sys.Fs.read_text("/etc/pam.d/sudo_local")?) } catch {
+priv fn touchid_sudo_status_at(dir: str) -> str needs { std.sys.Fs } {
+    let maybe_text: Option<str> = try { .Some(std.sys.Fs.read_text("$dir/sudo_local")?) } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => .None,
     }
     if maybe_text is .Some(text) {
@@ -664,7 +664,11 @@ priv fn touchid_sudo_status() -> str needs { std.sys.Fs } {
             }
         }
     }
-    if path_state("/etc/pam.d/sudo_local.template", .File) is .Present { "available" } else { "unsupported" }
+    if path_state("$dir/sudo_local.template", .File) is .Present { "available" } else { "unsupported" }
+}
+
+priv fn touchid_sudo_status() -> str needs { std.sys.Fs } {
+    touchid_sudo_status_at("/private/etc/pam.d")
 }
 
 priv fn ollama_name_ok(name: str) -> bool {

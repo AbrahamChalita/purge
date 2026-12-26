@@ -65,8 +65,8 @@ priv fn run_auto_upkeep(tasks: Vec<Upkeep>, home: str = "", vpn_state: u8 = 0) -
                 }
                 continue
             }
-            if task.key == "simulators" && !(path_state("/usr/bin/xcrun", .File) is .Present) {
-                results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Xcode CLI tools not installed" })
+            if task.key == "simulators" && (!(path_state("/usr/bin/xcrun", .File) is .Present) || !Tuner.run("/usr/bin/xcrun", ["--find", "simctl"])) {
+                results.push(AutoResult { key: task.key.clone(), name: task.name.clone(), status: "skipped", detail: "Full Xcode not installed" })
                 continue
             }
             if task.key == "docker" {
@@ -387,9 +387,11 @@ priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool, home_override: str = 
         std.sys.Stdio.write_out("\n")?
     }
     std.sys.Stdio.write_out("\n")?
-    if task.key == "simulators" && !(path_state("/usr/bin/xcrun", .File) is .Present) {
-        std.sys.Stdio.eprintln("  Stopped: Xcode command-line tools (/usr/bin/xcrun) are not installed.")
-        return 1
+    if task.key == "simulators" && apply {
+        if !(path_state("/usr/bin/xcrun", .File) is .Present) || !Tuner.run("/usr/bin/xcrun", ["--find", "simctl"]) {
+            std.sys.Stdio.eprintln("  Stopped: Full Xcode (simctl) is not installed.")
+            return 1
+        }
     }
     if task.key == "docker" && apply {
         let .Some(bin) = resolved_docker else {
@@ -418,7 +420,7 @@ priv fn run_upkeep(task: Upkeep, quiet: bool, apply: bool, home_override: str = 
             return 0
         }
         if status != "available" {
-            std.sys.Stdio.eprintln("  Stopped: /etc/pam.d/sudo_local.template not found on this Mac.")
+            std.sys.Stdio.eprintln("  Stopped: /private/etc/pam.d/sudo_local.template not found on this Mac.")
             return 1
         }
         let outcomes = run_admin_batch([.CopyTouchIdTemplate, .EnableTouchIdPam])
@@ -492,8 +494,8 @@ priv fn run_upkeep_tui(task: Upkeep, quiet: bool, ui: Screen, home_override: str
         std.sys.Stdio.write_out("\n  Cancelled. Nothing changed.\n\n")?
         return 0
     }
-    if task.key == "simulators" && !(path_state("/usr/bin/xcrun", .File) is .Present) {
-        std.sys.Stdio.eprintln("  Stopped: Xcode command-line tools (/usr/bin/xcrun) are not installed.")
+    if task.key == "simulators" && (!(path_state("/usr/bin/xcrun", .File) is .Present) || !Tuner.run("/usr/bin/xcrun", ["--find", "simctl"])) {
+        std.sys.Stdio.eprintln("  Stopped: Full Xcode (simctl) is not installed.")
         return 1
     }
     if task.key == "docker" {

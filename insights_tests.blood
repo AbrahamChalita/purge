@@ -154,3 +154,21 @@ test "VPN detection, disk image diagnostics, background CPU and critical disk hi
     assert critical_disk_hint(500_000_000_000, 20_000_000_000).contains("press e to Explore")
     assert critical_disk_hint(100_000_000_000, 5_000_000_000).contains("95% full")
 }
+
+test "touchid_sudo_status_at handles missing, available, commented and enabled templates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-touchid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        assert touchid_sudo_status_at(dir) == "unsupported"
+        std.sys.write_text("$dir/sudo_local.template", "#auth sufficient pam_tid.so\n")?
+        assert touchid_sudo_status_at(dir) == "available"
+        std.sys.write_text("$dir/sudo_local", "#auth sufficient pam_tid.so\n")?
+        assert touchid_sudo_status_at(dir) == "available"
+        std.sys.write_text("$dir/sudo_local", "auth sufficient pam_tid.so\n")?
+        assert touchid_sudo_status_at(dir) == "enabled"
+        if path_state("/private/etc/pam.d/sudo_local.template", .File) is .Present {
+            assert touchid_sudo_status() != "unsupported"
+        }
+    }
+}
