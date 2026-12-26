@@ -1,0 +1,3 @@
+benchmarks/** linguist-vendored
+ci/** linguist-vendored
+packaging/** linguist-vendored
