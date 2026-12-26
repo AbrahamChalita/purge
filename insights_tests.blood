@@ -1,0 +1,110 @@
+namespace purge
+
+test "tui_fuzzy_score ranks exact, boundary and camelCase subsequences accurately" {
+    assert tui_fuzzy_score("", "Anything") == .Some(0)
+    assert tui_fuzzy_score("xyz", "ChatGPT.app") is .None
+    assert tui_fuzzy_score("cgpt", "ChatGPT.app") is .Some(_)
+    assert tui_fuzzy_score("dg", "DataGrip.app") is .Some(_)
+    let .Some(exact) = tui_fuzzy_score("dia", "Dia.app") else { assert false; return }
+    let .Some(spread) = tui_fuzzy_score("dia", "DistantAudio.app") else { assert false; return }
+    assert exact > spread
+}
+
+test "tui_bar_fine and tui_braille_spark keep exact widths and render cells" {
+    let (f0, e0) = tui_bar_fine(0, 100, 8)
+    assert f0.is_empty() && e0.char_count() == 8
+    let (f50, e50) = tui_bar_fine(50, 100, 8)
+    assert f50.char_count() + e50.char_count() == 8
+    let (f100, e100) = tui_bar_fine(100, 100, 8)
+    assert f100.char_count() == 8 && e100.is_empty()
+    let (f200, e200) = tui_bar_fine(200, 100, 8)
+    assert f200.char_count() == 8 && e200.is_empty()
+    let (f1, e1) = tui_bar_fine(1, 100, 8)
+    assert f1.char_count() == 1 && e1.char_count() == 7
+
+    let sp = tui_braille_spark([0u64, 25u64, 50u64, 75u64, 100u64, 100u64], 4)
+    assert sp.char_count() == 3
+    assert tui_braille_spark([], 8).is_empty()
+}
+
+test "treemap_layout packs proportional rectangles inside bounds" {
+    let bounds = TmRect { x: 1, y: 4, w: 60, h: 16 }
+    let items: Vec<(u64, str, u64)> = [
+        (0, "Big.app", 600),
+        (1, "Mid.app", 300),
+        (2, "Small.app", 100),
+    ]
+    let cells = treemap_layout(items, bounds)
+    assert cells.len() == 3
+    for c in cells {
+        assert c.rect.x >= bounds.x && c.rect.y >= bounds.y
+        assert c.rect.x + c.rect.w <= bounds.x + bounds.w
+        assert c.rect.y + c.rect.h <= bounds.y + bounds.h
+        assert c.rect.w >= 3 && c.rect.h >= 2
+    }
+    let area0 = cells[0].rect.w * cells[0].rect.h
+    let area2 = cells[2].rect.w * cells[2].rect.h
+    assert area0 > area2
+    assert treemap_layout([], bounds).is_empty()
+    assert treemap_layout(items, TmRect { x: 0, y: 0, w: 2, h: 1 }).is_empty()
+}
+
+test "parse_entitlement_groups, parse_lsbom_paths and parse_btm_entries parse macOS outputs" {
+    let xml = "<dict>\n  <key>com.apple.security.application-groups</key>\n  <array>\n    <string>TEAM1.com.example.shared</string>\n    <string>group.com.example.sync</string>\n  </array>\n  <key>com.apple.security.app-sandbox</key>\n  <true/>\n</dict>"
+    assert parse_entitlement_groups(xml) == ["TEAM1.com.example.shared", "group.com.example.sync"]
+    assert parse_entitlement_groups("<dict><key>other</key><array><string>x</string></array></dict>").is_empty()
+
+    let bom = "./Library/Application Support/Vendor/helper\n./System/Library/Skip\n./Applications/Vendor.app\n./Applications/.DS_Store\n./usr/local/bin/vendor\n"
+    assert parse_lsbom_paths(bom) == ["/Library/Application Support/Vendor/helper", "/Applications/Vendor.app", "/usr/local/bin/vendor"]
+
+    let btm = "#1:\n  Name: Helper Agent\n  Bundle Identifier: com.example.helper\n  URL: file:///Applications/Helper.app/\n  Type: login item\n  Disposition: [enabled, allowed]\n#2:\n  Name: Second\n  Bundle Identifier: com.example.two\n  Type: agent\n"
+    let parsed = parse_btm_entries(btm)
+    assert parsed.len() == 2
+    assert parsed[0].name == "Helper Agent" && parsed[0].bundle_id == "com.example.helper"
+    assert btm_local_path(parsed[0].url) == "/Applications/Helper.app"
+    assert parsed[1].name == "Second" && parsed[1].kind == "agent"
+}
+
+test "tui_clean_paste and tui_tab_at_col handle Finder paths and tab clicks" {
+    assert tui_clean_paste("'/Users/me/My\\ Folder/'\n") == "/Users/me/My Folder/"
+    assert tui_clean_paste("/Users/me/Code\\ Base") == "/Users/me/Code Base"
+    assert tui_clean_paste("  \"~/Projects\"  \r\n") == "~/Projects"
+
+    let tabs: Vec<str> = ["Apps", "Leftovers", "Services"]
+    assert tui_tab_at_col(tabs, 0, 1) == .Some(0)
+    assert tui_tab_at_col(tabs, 0, 6) == .Some(0)
+    assert tui_tab_at_col(tabs, 0, 9) == .Some(1)
+    assert tui_tab_at_col(tabs, 0, 99) is .None
+}
+
+test "find_duplicates, dedup_group_apfs and fast_remove_tree work safely on temp fixtures" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-insights")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let same = std.text.repeat("A", 131_072)
+        let diff = "${std.text.repeat("A", 131_071)}B"
+        std.sys.write_text("$root/a.bin", same)?
+        std.sys.write_text("$root/b.bin", same)?
+        std.sys.write_text("$root/c.bin", diff)?
+        let groups = find_duplicates(root, 65_536, 1000)
+        assert groups.len() == 1 && groups[0].paths.len() == 2
+        let (done_n, saved_b) = dedup_group_apfs(groups[0])
+        assert done_n == 1 && saved_b == 131_072
+        assert std.sys.Fs.read_text("$root/a.bin")? == same
+        assert std.sys.Fs.read_text("$root/b.bin")? == same
+
+        // Fast parallel unlinkat removes multi-subdir tree without touching external symlink targets.
+        let outside = "$root/keep.txt"
+        std.sys.write_text(outside, "safe")?
+        let victim = "$root/victim"
+        std.sys.Fs.make_dir_all("$victim/sub1/deep")?
+        std.sys.Fs.make_dir_all("$victim/sub2")?
+        std.sys.write_text("$victim/sub1/deep/f1", "x")?
+        std.sys.write_text("$victim/sub2/f2", "y")?
+        let _ = capture("/bin/ln", ["-s", outside.clone(), "$victim/link"])
+        assert fast_remove_tree(victim)
+        assert !(std.sys.Fs.exists(victim) ?? true)
+        assert std.sys.Fs.read_text(outside)? == "safe"
+    }
+}

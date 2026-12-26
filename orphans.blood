@@ -37,7 +37,7 @@ priv fn orphan_data_area_ok(area: str, leaf: str, folder: bool) -> bool {
     if folder {
         return (area == "Application Support" || area == "Caches" || area == "Logs" ||
             area == "HTTPStorages" || area == "WebKit" || area == "Saved Application State" ||
-            area == "Containers") && orphan_data_leaf_ok(leaf)
+            area == "Containers" || area == "Group Containers") && orphan_data_leaf_ok(leaf)
     }
     if area == "Preferences" || area == "SyncedPreferences" {
         return leaf.ends_with(".plist") && orphan_data_leaf_ok(leaf[0..(leaf.len() - ".plist".len())].clone())

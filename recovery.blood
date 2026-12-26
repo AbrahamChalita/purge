@@ -127,7 +127,7 @@ priv service Tools {
     fn reload_service(key: str, path: str) -> bool
 }
 
-priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     fn idle(key: str) -> bool {
         let .Some(ps) = capture("/bin/ps", ["-xww", "-o", "comm="]) else { return false }
         !ps.trim().is_empty() && !busy(key, ps)
@@ -153,6 +153,7 @@ priv layer LiveTools(home: str, dev: u64, ui: Screen, admin: bool): Tools needs 
         let parts = rest.split("/")
         if parts.len() != 2 || operation_cache(parts[0]) is .None { return false }
         let _ = capture("/bin/chmod", ["-R", "u+w", "--", target.clone()])
+        if fast_remove_tree(target) { return true }
         let cmd = std.sys.command("/bin/rm")
         for arg in ["-rf", "--", target.clone()] { std.sys.arg(mut cmd, arg) }
         cmd.timeout_ns = 30_000_000_000

@@ -613,7 +613,12 @@ priv fn collect_product_items(home: str, dev: u64, ui: Screen) -> (Vec<TuiItem>,
         if has_login_items(path) { bparts.push("login item") }
         let badge = ""
         for bp in bparts { if !badge.is_empty() { badge.push(" · ") }; badge.push(bp) }
-        items.push(TuiItem { key: cache.key.clone(), name: cache.leaf.clone(), bytes: sz, detail: declared_ids[i].clone(), badge })
+        let pv = "Bundle ID\n  ${declared_ids[i]}\n\nLocation\n  $path\n\nEstimated size\n  ${size(sz)}"
+        if is_running { pv.push("\n\n! Currently running\n  Purge can quit it gracefully on Enter.") }
+        if has_login_items(path) { pv.push("\n\n! Bundles a Login Item\n  Check System Settings → Login Items.") }
+        if admin_owned(path) { pv.push("\n\n! Admin-owned bundle\n  Will prompt once for password.") }
+        pv.push("\n\nShortcuts\n  i  Full audit (groups, .pkg, BTM, APFS)\n  Enter  Review & remove (undoable)")
+        items.push(TuiItem { key: cache.key.clone(), name: cache.leaf.clone(), bytes: sz, detail: declared_ids[i].clone(), badge, preview: pv })
     }
     clear_status(ui)
     (move items, true)
@@ -946,7 +951,7 @@ priv fn quick_stage_key(home: str, dev: u64, target: TuiItem,
 
 priv fn quick_clean(home: str, dev: u64, ui: Screen) -> str
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
-            Progress, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys, terminal.HostSys, std.os.ExitCleanup }
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys, ApfsSys, terminal.HostSys, std.os.ExitCleanup }
     fails { std.sys.IoError } {
     std.sys.Stdio.write_out("\n  ◆ Purge  /  Quick Clean\n\n")?
     let ps = capture("/bin/ps", ["-axww", "-o", "comm="]) ?? ""
@@ -1210,7 +1215,7 @@ priv fn clean_custom(home: str, dev: u64, ui: Screen) -> str
 }
 
 priv fn inspect_uninstall_item(home: str, dev: u64, item: TuiItem, ui: Screen)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, ApfsSys } {
     if item.group == "Services" {
         let rows: Vec<(str, str)> = [
             ("accent", "Service: ${item.name}"),
@@ -1292,6 +1297,57 @@ priv fn inspect_uninstall_item(home: str, dev: u64, item: TuiItem, ui: Screen)
         rows.push(("plain", ""))
         rows.push(("warn", "Coverage warnings (${r.gaps.len()})"))
         for g in r.gaps { rows.push(("muted", "  · $g")) }
+    }
+    if cache_for(item.key) is .Some(c) && bundle_key(item.key) {
+        let app_path = original(home, c)
+        let (alloc_b, priv_b) = apfs_tree_private_bytes(app_path, 4000)
+        if alloc_b > 0 {
+            rows.push(("plain", ""))
+            if priv_b < alloc_b {
+                rows.push(("accent", "APFS reclaimable size"))
+                rows.push(("plain", "  ${size(priv_b)} private (${size(alloc_b)} allocated · rest shared/snapshot-pinned)"))
+            } else {
+                rows.push(("accent", "APFS reclaimable size"))
+                rows.push(("ok", "  ${size(priv_b)} (100% exclusive to this app)"))
+            }
+        }
+        let peer_apps: Vec<str> = []
+        let peer_listing = Review { id: "" }
+        for dir in ["/Applications", "$home/Applications"] {
+            for entry in entries(dir, mut peer_listing) {
+                if entry.ends_with(".app") { peer_apps.push("$dir/$entry") }
+            }
+        }
+        let ex_groups = exclusive_group_containers(home, app_path, peer_apps)
+        if !ex_groups.is_empty() {
+            rows.push(("plain", ""))
+            rows.push(("accent", "Exclusive App Group Containers (cross-checked installed apps)"))
+            for g in ex_groups { rows.push(("plain", "  · ~/Library/Group Containers/$g")) }
+        }
+    }
+    let pkg_files = pkg_receipt_files(r.id)
+    if !pkg_files.is_empty() {
+        rows.push(("plain", ""))
+        rows.push(("accent", "Package receipt files (.pkg / lsbom)"))
+        for pf in pkg_files { rows.push(("muted", "  · $pf")) }
+    }
+    let btm_hits: Vec<BtmEntry> = []
+    let needle_id = std.text.ascii_lower_str(r.id)
+    let needle_name = std.text.ascii_lower_str(item.name)
+    for b in discover_btm_entries() {
+        let bid = std.text.ascii_lower_str(b.bundle_id)
+        let bnm = std.text.ascii_lower_str(b.name)
+        if (!bid.is_empty() && bid.contains(needle_id)) || (!bnm.is_empty() && bnm == needle_name) {
+            btm_hits.push(b.clone())
+        }
+    }
+    if !btm_hits.is_empty() {
+        rows.push(("plain", ""))
+        rows.push(("accent", "Background Task Management (sfltool dumpbtm)"))
+        for b in btm_hits {
+            let st = if b.missing { "warn" } else { "muted" }
+            rows.push((st, "  · ${b.name}  (${b.kind}${if b.missing { " · missing target" } else { "" }})"))
+        }
     }
     let sub = "${r.id}  ·  ${r.checked} data checks  ·  ${r.findings.len()} finding${if r.findings.len() == 1 { "" } else { "s" }}"
     tui_view_lines("Inspect ${item.name}", sub, rows, ui.color)
@@ -1743,7 +1799,7 @@ priv fn load_leftovers_items(home: str, dev: u64, ui: Screen, mut items: Vec<Tui
 
 priv fn uninstall_unified_at(home: str, dev: u64, ui: Screen, start_tab: u64) -> str
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
-            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup }
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup, ApfsSys }
     fails { std.sys.IoError } {
     let items: Vec<TuiItem> = []
     let orphan_groups: Map<str, Vec<str>> = Map.new()
@@ -1758,7 +1814,7 @@ priv fn uninstall_unified_at(home: str, dev: u64, ui: Screen, start_tab: u64) ->
         let (app_items, complete) = collect_product_items(home, dev, ui)
         if !complete { return "! App listing incomplete · generic removal paused" }
         for it in app_items {
-            items.push(TuiItem { key: it.key.clone(), name: it.name.clone(), bytes: it.bytes, detail: it.detail.clone(), badge: it.badge.clone(), blocked: it.blocked.clone(), group: "Apps" })
+            items.push(TuiItem { key: it.key.clone(), name: it.name.clone(), bytes: it.bytes, detail: it.detail.clone(), badge: it.badge.clone(), blocked: it.blocked.clone(), group: "Apps", preview: it.preview.clone() })
         }
     } else if cur_tab == 1 {
         let _ = unloaded.remove("Leftovers")
@@ -1800,6 +1856,11 @@ priv fn uninstall_unified_at(home: str, dev: u64, ui: Screen, start_tab: u64) ->
                     let badge = if e.missing { "missing target" } else if e.admin { "password" } else { "" }
                     items.push(TuiItem { key: e.key.clone(), name: e.label.clone(), detail: "${e.scope} · ${e.state}", badge, blocked: e.reason.clone(), group: "Services" })
                 }
+                for b in discover_btm_entries() {
+                    let det = "BTM · ${b.kind}${if b.bundle_id.is_empty() { "" } else { " · ${b.bundle_id}" }}"
+                    let badge = if b.missing { "missing target" } else { "" }
+                    items.push(TuiItem { key: "", name: b.name.clone(), detail: det, badge, group: "Services", preview: "Background Task Management\n\nName: ${b.name}\nType: ${b.kind}\nBundle ID: ${b.bundle_id}\nDisposition: ${b.disposition}\nURL: ${b.url}" })
+                }
                 clear_status(ui)
             }
             continue
@@ -1833,7 +1894,7 @@ priv fn uninstall_unified_at(home: str, dev: u64, ui: Screen, start_tab: u64) ->
 
 priv fn uninstall_unified(home: str, dev: u64, ui: Screen) -> str
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, MoveSys, Tools,
-            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup }
+            Progress, walk.DarwinBulkSys, std.tasks.Tasks, terminal.HostSys, std.os.ExitCleanup, ApfsSys }
     fails { std.sys.IoError } {
     uninstall_unified_at(home, dev, ui, 0)?
 }
@@ -1923,7 +1984,7 @@ priv fn optimize_unified(home: str, dev: u64, ui: Screen) -> str
             if !chosen.is_empty() {
                 for t in tasks {
                     if t.key == chosen {
-                        let code = run_upkeep_tui(t, quiet, ui)?
+                        let code = run_upkeep_tui(t, quiet, ui, home)?
                         if code == 0 { return "✓ Ran ${t.key}" }
                     }
                 }
@@ -2020,7 +2081,7 @@ priv fn recovery_unified(home_path: str, dev: u64, ui: Screen) -> str
 
 priv fn menu(home: str, dev: u64, ui: Screen) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
-        std.os.Libc, MoveSys, Tools, Progress, terminal.HostSys, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys, LoadSys, Tuner, UpdateSys, SlimSys } fails { std.sys.IoError } {
+        std.os.Libc, MoveSys, Tools, Progress, terminal.HostSys, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks, PolicySys, LoadSys, Tuner, UpdateSys, SlimSys, ApfsSys } fails { std.sys.IoError } {
     let toast = ""
     loop {
         let stats = home_summary(home, dev)

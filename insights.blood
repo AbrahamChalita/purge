@@ -1,0 +1,804 @@
+namespace purge
+
+// High-leverage algorithms & deep macOS internals:
+//   1. Fuzzy subsequence scorer (fzy-style word-boundary & camelCase bonuses)
+//   2. 8-step fractional bars (▏▎▍▌▋▊▉█) & Braille 2x4 sparklines
+//   3. Squarified treemap layout (Bruls-Huizing-van Wijk)
+//   4. Entitlement-verified App Groups (sole-ownership check via codesign)
+//   5. .pkg Bill-of-Materials (lsbom) receipt inspector
+//   6. Modern Background Task Management (sfltool dumpbtm) parser
+//   7. APFS true reclaimable bytes (ATTR_CMNEXT_PRIVATESIZE via fgetattrlist)
+//   8. 3-stage duplicate finder + APFS zero-loss clonefile deduplication
+//   9. Safe Touch ID sudo_local detection, Ollama model list, safe SQLite VACUUM
+//  10. Bounded parallel unlinkat tree remover (for verified vault payloads only)
+
+priv fn ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn ascii_lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+priv fn fuzzy_boundary(b: u8) -> bool { b == '/' || b == '.' || b == '-' || b == '_' || b == ' ' }
+
+// Case-insensitive ASCII subsequence scorer. Higher is better; .None if no match.
+priv fn tui_fuzzy_score(query: str, text: str) -> Option<i64> {
+    if query.is_empty() { return .Some(0) }
+    if text.is_empty() { return .None }
+    let ql = query.len()
+    let tl = text.len()
+    if ql > tl { return .None }
+    let qi: u64 = 0
+    let score: i64 = 0
+    let prev_match: Option<u64> = .None
+    for ti in 0..tl {
+        if qi >= ql { break }
+        let qb = ascii_lower_b(query.byte(qi))
+        let raw_tb = text.byte(ti)
+        let tb = ascii_lower_b(raw_tb)
+        if qb == tb {
+            let bonus: i64 = 1
+            if ti == 0 { bonus += 20 }
+            else {
+                let prev = text.byte(ti - 1)
+                if fuzzy_boundary(prev) { bonus += 14 }
+                else if ascii_lower(prev) && ascii_upper(raw_tb) { bonus += 10 }
+            }
+            if prev_match is .Some(pm) {
+                if ti == pm + 1 { bonus += 8 }
+                else { score -= (ti - pm - 1).to_i64() }
+            }
+            score += bonus
+            prev_match = .Some(ti)
+            qi += 1
+        }
+    }
+    if qi < ql { return .None }
+    .Some(score - (tl.saturating_sub(ql)).to_i64() / 4)
+}
+
+// 8-step fractional bar split into (filled, empty) segments summing to `width`.
+priv fn tui_bar_fine(bytes: u64, max_bytes: u64, width: u64) -> (str, str) {
+    if max_bytes == 0 || width == 0 { return ("", "") }
+    let capped = std.num.min(bytes, max_bytes)
+    let total_eighths = width * 8
+    let eighths: u64 = if capped == 0 { 0u64 }
+        else if max_bytes > std.u64.MAX / total_eighths { capped / (max_bytes / total_eighths) }
+        else {
+            let raw = (capped * total_eighths + max_bytes / 2) / max_bytes
+            if raw == 0 { 1 } else { std.num.min(total_eighths, raw) }
+        }
+    let full = eighths / 8
+    let rem = eighths % 8
+    let partials: [str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    let filled = std.text.repeat("█", full)
+    let used = full
+    if rem > 0 && used < width {
+        filled.push(partials[rem])
+        used += 1
+    }
+    (move filled, std.text.repeat("░", width.saturating_sub(used)))
+}
+
+// 2x4 Braille sparkline packing 2 percentage samples (0..=100) per character cell.
+priv fn tui_braille_spark(history: Vec<u64>, width: u64) -> str {
+    if history.is_empty() || width == 0 { return "" }
+    let need = width * 2
+    let start = history.len().saturating_sub(need)
+    let left_bits: [u32; 4] = [0x40u32, 0x04u32, 0x02u32, 0x01u32]
+    let right_bits: [u32; 4] = [0x80u32, 0x20u32, 0x10u32, 0x08u32]
+    let out = ""
+    let i = start
+    while i < history.len() {
+        let code: u32 = 0x2800u32
+        let lv = std.num.min(100u64, history[i])
+        let lh: u64 = if lv == 0 { 0 } else { std.num.min(4u64, (lv + 24) / 25) }
+        for dot in 0..lh { code = code | left_bits[dot] }
+        if i + 1 < history.len() {
+            let rv = std.num.min(100u64, history[i + 1])
+            let rh: u64 = if rv == 0 { 0 } else { std.num.min(4u64, (rv + 24) / 25) }
+            for dot in 0..rh { code = code | right_bits[dot] }
+        }
+        let b0 = (0xE0u32 | ((code >> 12) & 0x0Fu32)).to_u8()
+        let b1 = (0x80u32 | ((code >> 6) & 0x3Fu32)).to_u8()
+        let b2 = (0x80u32 | (code & 0x3Fu32)).to_u8()
+        out.push(std.text.from_utf8([b0, b1, b2]) ?? " ")
+        i += 2
+    }
+    move out
+}
+
+// Squarified treemap layout (Bruls-Huizing-van Wijk).
+@derive(Copy)
+priv struct TmRect { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+priv struct TmCell {
+    idx: u64,
+    name: str,
+    bytes: u64,
+    rect: TmRect,
+    color_slot: u8,
+}
+
+priv fn tm_worst_ratio(sum: f64, min_a: f64, max_a: f64, side: f64) -> f64 {
+    if side <= 0.0 || min_a <= 0.0 || sum <= 0.0 { return 1e9 }
+    let s2 = sum * sum
+    let w2 = side * side
+    let r1 = (w2 * max_a) / s2
+    let r2 = s2 / (w2 * min_a)
+    if r1 > r2 { r1 } else { r2 }
+}
+
+priv fn treemap_layout(items: Vec<(u64, str, u64)>, bounds: TmRect) -> Vec<TmCell> {
+    let out: Vec<TmCell> = []
+    if bounds.w < 3 || bounds.h < 2 { return move out }
+    let work: Vec<(u64, str, u64)> = []
+    let total_bytes: u64 = 0
+    for it in items {
+        if it.2 > 0 {
+            work.push((it.0, it.1.clone(), it.2))
+            total_bytes = total_bytes.saturating_add(it.2)
+        }
+    }
+    if work.is_empty() || total_bytes == 0 { return move out }
+    work.sort_by { a, b => b.2.cmp(a.2) }
+    let rect = bounds
+    let pos: u64 = 0
+    let rem_bytes = total_bytes
+    let color_i: u8 = 0
+    while pos < work.len() && rect.w >= 3 && rect.h >= 2 && rem_bytes > 0 {
+        let rem_area = (rect.w * rect.h).to_f64()
+        let scale = rem_area / rem_bytes.to_f64()
+        let horizontal = rect.w >= rect.h
+        let side = (if horizontal { rect.h } else { rect.w }).to_f64()
+        let strip: Vec<u64> = []
+        let strip_sum: u64 = 0
+        let first_a = work[pos].2.to_f64() * scale
+        let cur_max = first_a
+        let cur_min = first_a
+        let best = tm_worst_ratio(first_a, cur_min, cur_max, side)
+        strip.push(pos)
+        strip_sum = work[pos].2
+        let k = pos + 1
+        while k < work.len() {
+            let na = work[k].2.to_f64() * scale
+            let next_sum = (strip_sum + work[k].2).to_f64() * scale
+            let nmax = if na > cur_max { na } else { cur_max }
+            let nmin = if na < cur_min { na } else { cur_min }
+            let cand = tm_worst_ratio(next_sum, nmin, nmax, side)
+            if cand <= best {
+                strip.push(k)
+                strip_sum += work[k].2
+                cur_max = nmax
+                cur_min = nmin
+                best = cand
+                k += 1
+            } else { break }
+        }
+        let strip_frac = strip_sum.to_f64() / rem_bytes.to_f64()
+        let thick: u64 = if k >= work.len() {
+            if horizontal { rect.w } else { rect.h }
+        } else {
+            let raw = ((if horizontal { rect.w } else { rect.h }).to_f64() * strip_frac + 0.5).to_u64()
+            std.num.max(3u64, std.num.min(if horizontal { rect.w } else { rect.h }, raw))
+        }
+        let offset: u64 = 0
+        let strip_len = if horizontal { rect.h } else { rect.w }
+        for si in 0..strip.len() {
+            let wi = strip[si]
+            let item = work[wi]
+            let span: u64 = if si + 1 == strip.len() {
+                strip_len.saturating_sub(offset)
+            } else {
+                let f = item.2.to_f64() / (if strip_sum == 0 { 1.0 } else { strip_sum.to_f64() })
+                let raw = (strip_len.to_f64() * f + 0.5).to_u64()
+                std.num.min(strip_len.saturating_sub(offset), raw)
+            }
+            let cell_rect = if horizontal {
+                TmRect { x: rect.x, y: rect.y + offset, w: thick, h: span }
+            } else {
+                TmRect { x: rect.x + offset, y: rect.y, w: span, h: thick }
+            }
+            if cell_rect.w >= 3 && cell_rect.h >= 2 {
+                out.push(TmCell { idx: item.0, name: item.1.clone(), bytes: item.2, rect: cell_rect, color_slot: color_i % 6 })
+                color_i += 1
+            }
+            offset += span
+        }
+        if horizontal {
+            rect = TmRect { x: rect.x + thick, y: rect.y, w: rect.w.saturating_sub(thick), h: rect.h }
+        } else {
+            rect = TmRect { x: rect.x, y: rect.y + thick, w: rect.w, h: rect.h.saturating_sub(thick) }
+        }
+        rem_bytes = rem_bytes.saturating_sub(strip_sum)
+        pos = k
+    }
+    move out
+}
+
+// Extract application-groups array from codesign XML entitlements.
+priv fn parse_entitlement_groups(xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let key = "<key>com.apple.security.application-groups</key>"
+    let in_key = false
+    let in_array = false
+    for raw in xml.lines() {
+        let line = raw.trim()
+        if !in_key {
+            if line.contains(key) { in_key = true }
+            continue
+        }
+        if !in_array {
+            if line.starts_with("<array") { in_array = true }
+            else if line.starts_with("<key>") { break }
+            continue
+        }
+        if line.starts_with("</array>") { break }
+        if line.starts_with("<string>") && line.ends_with("</string>") {
+            let s = line["<string>".len()..(line.len() - "</string>".len())].trim().clone()
+            if !s.is_empty() && !out.contains(s) { out.push(move s) }
+        }
+    }
+    move out
+}
+
+priv fn app_entitlement_groups(app_path: str) -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/codesign")
+    for arg in ["-d", "--entitlements", ":-", "--", app_path.clone()] { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 3_000_000_000
+    let xml = try {
+        let r = std.sys.run_bytes(cmd, 262_144)?
+        if r.timed_out || !(r.status is .Code(0)) { return [] }
+        std.text.from_utf8(r.stdout) ?? ""
+    } catch { std.sys.IoError { .. } => return [] }
+    parse_entitlement_groups(xml)
+}
+
+// Returns Group Containers proven exclusively claimed by `app_path` (no peer app shares them).
+priv fn exclusive_group_containers(home: str, app_path: str, peer_apps: Vec<str>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = []
+    for g in app_entitlement_groups(app_path) {
+        if !orphan_data_leaf_ok(g) { continue }
+        if path_state("$home/Library/Group Containers/$g", .Dir) is .Present {
+            candidates.push(g.clone())
+        }
+    }
+    if candidates.is_empty() { return [] }
+    let shared: Set<str> = Set.new()
+    for peer in peer_apps {
+        if peer == app_path { continue }
+        for pg in app_entitlement_groups(peer) {
+            if candidates.contains(pg) { let _ = shared.insert(pg.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    for g in candidates {
+        if !shared.contains(g) { out.push(g.clone()) }
+    }
+    move out
+}
+
+// Parse `lsbom -fls` output into normalized system paths.
+priv fn parse_lsbom_paths(output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in output.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let path = if line.starts_with("./") { line[1..line.len()].clone() }
+            else if line.starts_with("/") { line.clone() }
+            else { continue }
+        if path.ends_with("/.DS_Store") || path.starts_with("/System/") { continue }
+        let interesting = path.starts_with("/Library/") || path.starts_with("/Applications/") ||
+            path.starts_with("/usr/local/") || path.starts_with("/opt/")
+        if !interesting { continue }
+        if seen.insert(path.clone()) { out.push(move path) }
+        if out.len() >= 64 { break }
+    }
+    move out
+}
+
+priv fn pkg_receipt_files(bundle_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if !valid_id(bundle_id) { return [] }
+    let listing = Review { id: "" }
+    let needle = std.text.ascii_lower_str(bundle_id)
+    let matched_boms: Vec<str> = []
+    for name in entries("/private/var/db/receipts", mut listing) {
+        let lower = std.text.ascii_lower_str(name)
+        if !lower.ends_with(".bom") { continue }
+        if lower == "$needle.bom" || lower.starts_with("$needle.") {
+            matched_boms.push("/private/var/db/receipts/$name")
+        }
+    }
+    if matched_boms.is_empty() { return [] }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for bom in matched_boms {
+        let cmd = std.sys.command("/usr/bin/lsbom")
+        for arg in ["-fls", bom.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 3_000_000_000
+        let text = try {
+            let r = std.sys.run_bytes(cmd, 524_288)?
+            if r.timed_out || !(r.status is .Code(0)) { continue }
+            std.text.from_utf8(r.stdout) ?? ""
+        } catch { std.sys.IoError { .. } => continue }
+        for p in parse_lsbom_paths(text) {
+            if seen.insert(p.clone()) { out.push(p.clone()) }
+            if out.len() >= 64 { return move out }
+        }
+    }
+    move out
+}
+
+// Modern macOS Background Task Management (sfltool dumpbtm) parser.
+priv struct BtmEntry {
+    name: str,
+    bundle_id: str = "",
+    url: str = "",
+    kind: str = "",
+    disposition: str = "",
+    missing: bool = false,
+}
+
+priv fn parse_btm_entries(output: str) -> Vec<BtmEntry> {
+    let out: Vec<BtmEntry> = []
+    let cur_name = ""
+    let cur_id = ""
+    let cur_url = ""
+    let cur_kind = ""
+    let cur_disp = ""
+    for raw in output.lines() {
+        let line = raw.trim()
+        if line.starts_with("#") && line.contains(":") {
+            if !cur_name.is_empty() {
+                out.push(BtmEntry {
+                    name: cur_name, bundle_id: cur_id, url: cur_url,
+                    kind: cur_kind, disposition: cur_disp,
+                })
+                cur_name = ""
+                cur_id = ""
+                cur_url = ""
+                cur_kind = ""
+                cur_disp = ""
+            }
+            continue
+        }
+        if line.starts_with("Name:") { cur_name = line["Name:".len()..line.len()].trim().clone() }
+        else if line.starts_with("Bundle Identifier:") { cur_id = line["Bundle Identifier:".len()..line.len()].trim().clone() }
+        else if line.starts_with("URL:") { cur_url = line["URL:".len()..line.len()].trim().clone() }
+        else if line.starts_with("Type:") { cur_kind = line["Type:".len()..line.len()].trim().clone() }
+        else if line.starts_with("Disposition:") { cur_disp = line["Disposition:".len()..line.len()].trim().clone() }
+    }
+    if !cur_name.is_empty() {
+        out.push(BtmEntry {
+            name: cur_name, bundle_id: cur_id, url: cur_url,
+            kind: cur_kind, disposition: cur_disp,
+        })
+    }
+    move out
+}
+
+priv fn btm_local_path(url: str) -> str {
+    if !url.starts_with("file:///") { return "" }
+    let rest = url["file://".len()..url.len()].clone()
+    let cleaned = rest.replace("%20", " ")
+    if cleaned.ends_with("/") && cleaned.len() > 1 { cleaned[0..(cleaned.len() - 1)].clone() } else { move cleaned }
+}
+
+priv fn discover_btm_entries() -> Vec<BtmEntry> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/sfltool")
+    std.sys.arg(mut cmd, "dumpbtm")
+    cmd.timeout_ns = 3_000_000_000
+    let text = try {
+        let r = std.sys.run_bytes(cmd, 1_048_576)?
+        if r.timed_out || !(r.status is .Code(0)) { return [] }
+        std.text.from_utf8(r.stdout) ?? ""
+    } catch { std.sys.IoError { .. } => return [] }
+    let entries = parse_btm_entries(text)
+    for e in mut entries {
+        let p = btm_local_path(e.url)
+        if !p.is_empty() && !p.starts_with("/Volumes/") && !p.starts_with("/Network/") {
+            if !(std.sys.Fs.exists(p) ?? true) { e.missing = true }
+        }
+    }
+    move entries
+}
+
+// APFS true reclaimable bytes via fgetattrlist + ATTR_CMNEXT_PRIVATESIZE.
+@derive(Copy)
+@repr(C)
+priv struct ApfsAttrList {
+    priv bitmapcount: u16,
+    priv reserved: u16,
+    priv commonattr: u32,
+    priv volattr: u32,
+    priv dirattr: u32,
+    priv fileattr: u32,
+    priv forkattr: u32,
+}
+
+pub shareable extern service ApfsSys {
+    @target(os: "macos")
+    priv fn fgetattrlist(
+        fd: i32, mut attr_list: ApfsAttrList, mut buf: [u8], bufsize: u64, options: u64,
+    ) -> i32 fails { std.os.Errno } = "fgetattrlist";
+}
+
+priv fn apfs_private_bytes_fd(raw_fd: i32) -> Option<u64> needs { ApfsSys } {
+    let list = ApfsAttrList {
+        bitmapcount: 5u16, reserved: 0u16, commonattr: 0u32,
+        volattr: 0u32, dirattr: 0u32, fileattr: 0u32,
+        forkattr: 0x0000_0008u32, // ATTR_CMNEXT_PRIVATESIZE
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let ok = try {
+        ApfsSys.fgetattrlist(raw_fd, mut list, mut buf, 16u64, 0x0000_0021u64)? == 0
+    } catch { std.os.Errno { .. } => false }
+    if !ok { return .None }
+    let len = buf[0].to_u64() | (buf[1].to_u64() << 8) | (buf[2].to_u64() << 16) | (buf[3].to_u64() << 24)
+    if len < 12 { return .None }
+    let val: u64 = 0
+    for i in 0..8 { val = val | (buf[4 + i].to_u64() << (i * 8)) }
+    .Some(val)
+}
+
+// Walks up to `cap_files` regular files inside `root`, returning (allocated_bytes, private_bytes).
+priv fn apfs_tree_private_bytes(root: str, cap_files: u64) -> (u64, u64)
+    needs { std.os.Libc, ApfsSys } {
+    let alloc: u64 = 0
+    let priv_b: u64 = 0
+    let files: u64 = 0
+    let stack: Vec<str> = [root.clone()]
+    while !stack.is_empty() && files < cap_files {
+        let dir_path = stack.pop() ?? break
+        let dir = try { std.os.DirFd.open_dir_nofollow(dir_path)? } catch { std.os.Errno { .. } => continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        let buf = std.bytes.Bytes.new()
+        let names = try { names_in(dir, mut buf)? } catch { std.os.Errno { .. } | Refusal.Blocked(_) => continue }
+        for name in names {
+            if files >= cap_files { break }
+            let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+            let meta = std.sys.stat_meta(st)
+            if meta.kind == .Dir {
+                stack.push("$dir_path/$name")
+            } else if meta.kind == .File {
+                let blocks = std.sys.stat_blocks(st)
+                let disk = if blocks > 0 { blocks.to_u64() * 512 } else { 0u64 }
+                alloc = alloc.saturating_add(disk)
+                let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
+                let pb = try {
+                    let f = dir.open_at_bytes(std.bytes.of_str(name), flags, 0)?
+                    defer std.os.close_quiet(move f)
+                    apfs_private_bytes_fd(f.borrow().raw_fd()) ?? disk
+                } catch { std.os.Errno { .. } => disk }
+                priv_b = priv_b.saturating_add(pb)
+                files += 1
+            }
+        }
+    }
+    (alloc, priv_b)
+}
+
+// 3-Stage Duplicate Finder:
+//   Stage 1: exact size buckets (deduping hard links by (dev, inode))
+//   Stage 2: SHA-256 of first 4 KiB + last 4 KiB
+//   Stage 3: full SHA-256
+priv struct DupGroup {
+    size: u64,
+    sha256: str,
+    paths: Vec<str>,
+}
+
+priv fn edge_hash_hex(path: str, len: u64) -> Option<str> needs { std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow() | std.os.O_NONBLOCK
+    try {
+        let dir_end = path.len()
+        let last_slash = 0u64
+        for i in 0..path.len() { if path.byte(i) == '/' { last_slash = i } }
+        let parent = if last_slash == 0 { "/" } else { path[0..last_slash].clone() }
+        let leaf = path[(last_slash + 1)..dir_end].clone()
+        let dir = std.os.DirFd.open_dir_nofollow(parent)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let fd = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 0)?
+        defer std.os.close_quiet(move fd)
+        let head: [u8; 4096] = [0u8; 4096]
+        let tail: [u8; 4096] = [0u8; 4096]
+        let n1 = fd.pread(mut head, 0)?
+        let combined = std.bytes.Bytes.new()
+        combined.push_bytes(head[0..n1])
+        if len > 4096 {
+            let n2 = fd.pread(mut tail, len.saturating_sub(4096))?
+            combined.push_bytes(tail[0..n2])
+        }
+        .Some(std.enc.hex_32(std.crypto.sha256(combined.view_of())))
+    } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn full_sha256_hex(path: str, len: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if len <= 67_108_864 {
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, 67_108_864)? } catch { std.sys.IoError { .. } => return .None }
+        return .Some(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))
+    }
+    let out = capture("/usr/bin/shasum", ["-a", "256", "--", path.clone()]) ?? return .None
+    let parts = out.trim().split(" ")
+    if !parts.is_empty() && parts[0].len() == 64 && std.enc.is_lower_hex(parts[0]) { .Some(parts[0].clone()) } else { .None }
+}
+
+priv fn find_duplicates(root: str, min_bytes: u64, max_files: u64) -> Vec<DupGroup>
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let by_size: Map<u64, Vec<str>> = Map.new()
+    let seen_inodes: Set<str> = Set.new()
+    let stack: Vec<str> = [root.clone()]
+    let scanned: u64 = 0
+    while !stack.is_empty() && scanned < max_files {
+        let dir_path = stack.pop() ?? break
+        let dir = try { std.os.DirFd.open_dir_nofollow(dir_path)? } catch { std.os.Errno { .. } => continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        let buf = std.bytes.Bytes.new()
+        let names = try { names_in(dir, mut buf)? } catch { std.os.Errno { .. } | Refusal.Blocked(_) => continue }
+        for name in names {
+            if scanned >= max_files { break }
+            if name == ".git" || name == VAULT { continue }
+            let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => continue }
+            let meta = std.sys.stat_meta(st)
+            let full = if dir_path == "/" { "/$name" } else { "$dir_path/$name" }
+            if meta.kind == .Dir {
+                stack.push(move full)
+            } else if meta.kind == .File && meta.len >= min_bytes {
+                let ikey = "${meta.dev}:${meta.inode}"
+                if !seen_inodes.insert(ikey) { continue }
+                let list = by_size.lookup(meta.len) ?? []
+                list.push(move full)
+                by_size.insert(meta.len, move list)
+                scanned += 1
+            }
+        }
+    }
+    let groups: Vec<DupGroup> = []
+    for sz in by_size.keys_view() {
+        let paths = by_size.lookup(sz) ?? continue
+        if paths.len() < 2 { continue }
+        let by_edge: Map<str, Vec<str>> = Map.new()
+        for p in paths {
+            let .Some(eh) = edge_hash_hex(p, sz) else { continue }
+            let list = by_edge.lookup(eh) ?? []
+            list.push(p.clone())
+            by_edge.insert(eh, move list)
+        }
+        for eh in by_edge.keys_view() {
+            let epaths = by_edge.lookup(eh) ?? continue
+            if epaths.len() < 2 { continue }
+            let by_full: Map<str, Vec<str>> = Map.new()
+            for p in epaths {
+                let .Some(fh) = full_sha256_hex(p, sz) else { continue }
+                let list = by_full.lookup(fh) ?? []
+                list.push(p.clone())
+                by_full.insert(fh, move list)
+            }
+            for fh in by_full.keys_view() {
+                let fpaths = by_full.lookup(fh) ?? continue
+                if fpaths.len() >= 2 {
+                    fpaths.sort()
+                    groups.push(DupGroup { size: sz, sha256: fh.clone(), paths: move fpaths })
+                }
+            }
+        }
+    }
+    groups.sort_by { a, b =>
+        let ra = a.size.saturating_mul(a.paths.len().saturating_sub(1))
+        let rb = b.size.saturating_mul(b.paths.len().saturating_sub(1))
+        rb.cmp(ra)
+    }
+    move groups
+}
+
+// Zero-loss APFS deduplication via `cp -c -p` (clonefile) + atomic rename.
+// Keeps every file path intact and readable while freeing duplicate physical blocks.
+priv fn dedup_group_apfs(group: DupGroup) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } {
+    if group.paths.len() < 2 { return (0, 0) }
+    let src = group.paths[0]
+    let .Some(src_h) = full_sha256_hex(src, group.size) else { return (0, 0) }
+    if src_h != group.sha256 { return (0, 0) }
+    let done: u64 = 0
+    let saved: u64 = 0
+    let pid = std.sys.Process.pid()
+    for i in 1..group.paths.len() {
+        let dst = group.paths[i]
+        let st = try { std.sys.Fs.lstat(dst)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind != .File || st.len != group.size { continue }
+        let .Some(dst_h) = full_sha256_hex(dst, group.size) else { continue }
+        if dst_h != group.sha256 { continue }
+        let tmp = "$dst.purge-clone-$pid-$i"
+        let cmd = std.sys.command("/bin/cp")
+        for arg in ["-c", "-p", "--", src.clone(), tmp.clone()] { std.sys.arg(mut cmd, arg) }
+        cmd.timeout_ns = 10_000_000_000
+        let cloned = try {
+            let r = std.sys.run_bytes(cmd, 4096)?
+            !r.timed_out && r.status is .Code(0)
+        } catch { std.sys.IoError { .. } => false }
+        if !cloned { continue }
+        let swapped = try { std.sys.Fs.rename(tmp, dst)?; true } catch { std.sys.IoError { .. } => false }
+        if swapped {
+            done += 1
+            saved = saved.saturating_add(group.size)
+        } else {
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    (done, saved)
+}
+
+// Check whether Touch ID for `sudo` is enabled, available, or unsupported.
+priv fn touchid_sudo_status() -> str needs { std.sys.Fs } {
+    let maybe_text: Option<str> = try { .Some(std.sys.Fs.read_text("/etc/pam.d/sudo_local")?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if maybe_text is .Some(text) {
+        for raw in text.lines() {
+            let line = raw.trim()
+            if !line.is_empty() && !line.starts_with("#") && line.contains("pam_tid.so") {
+                return "enabled"
+            }
+        }
+    }
+    if path_state("/etc/pam.d/sudo_local.template", .File) is .Present { "available" } else { "unsupported" }
+}
+
+// Safe read-only listing of local Ollama models (never raw-deletes shared blobs).
+priv fn ollama_models_summary() -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    let bin = if path_state("/opt/homebrew/bin/ollama", .File) is .Present { "/opt/homebrew/bin/ollama" }
+        else if path_state("/usr/local/bin/ollama", .File) is .Present { "/usr/local/bin/ollama" }
+        else { return [] }
+    let text = capture(bin, ["list"]) ?? return []
+    let out: Vec<(str, str)> = []
+    let lines = text.lines()
+    for i in 1..lines.len() {
+        let cells = lines[i].trim().split_whitespace()
+        if cells.len() >= 4 {
+            out.push((cells[0].clone(), "${cells[2]} ${cells[3]}"))
+        }
+    }
+    move out
+}
+
+// Backup-verified SQLite VACUUM + WAL checkpoint for closed macOS app databases.
+priv fn sqlite_vacuum_safe(home: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } {
+    let ps = std.text.ascii_lower_str(capture("/bin/ps", ["-axww", "-o", "comm="]) ?? "")
+    if ps.trim().is_empty() { return (0, 0) }
+    let targets: [(str, str); 3] = [
+        ("Library/Safari/History.db", "safari"),
+        ("Library/Messages/chat.db", "messages"),
+        ("Library/Application Support/Google/Chrome/Default/History", "google chrome"),
+    ]
+    let pid = std.sys.Process.pid()
+    let count: u64 = 0
+    let saved: u64 = 0
+    for t in targets {
+        if ps.contains(t.1) { continue }
+        let db = "$home/${t.0}"
+        let st = try { std.sys.Fs.lstat(db)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind != .File || st.len < 1_048_576 { continue }
+        let bak = "$db.purge-bak-$pid"
+        let copied = try {
+            let r = std.sys.run_bytes({
+                let c = std.sys.command("/bin/cp")
+                for a in ["-p", "--", db.clone(), bak.clone()] { std.sys.arg(mut c, a) }
+                c.timeout_ns = 15_000_000_000
+                c
+            }, 4096)?
+            !r.timed_out && r.status is .Code(0)
+        } catch { std.sys.IoError { .. } => false }
+        if !copied { continue }
+        let ran = try {
+            let c = std.sys.command("/usr/bin/sqlite3")
+            std.sys.arg(mut c, db)
+            std.sys.arg(mut c, "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+            c.timeout_ns = 30_000_000_000
+            let r = std.sys.run_bytes(c, 4096)?
+            !r.timed_out && r.status is .Code(0)
+        } catch { std.sys.IoError { .. } => false }
+        let healthy = ran && try {
+            let ic = std.sys.command("/usr/bin/sqlite3")
+            std.sys.arg(mut ic, db)
+            std.sys.arg(mut ic, "PRAGMA integrity_check;")
+            ic.timeout_ns = 15_000_000_000
+            let r = std.sys.run_bytes(ic, 4096)?
+            !r.timed_out && r.status is .Code(0) && (std.text.from_utf8(r.stdout) ?? "").trim() == "ok"
+        } catch { std.sys.IoError { .. } => false }
+        if healthy {
+            let after = try { std.sys.Fs.lstat(db)?.len } catch { std.sys.IoError { .. } => st.len }
+            if after < st.len { saved = saved.saturating_add(st.len - after) }
+            let _ = try { std.sys.Fs.remove(bak)?; true } catch { std.sys.IoError { .. } => false }
+            count += 1
+        } else {
+            let _ = try { std.sys.Fs.rename(bak, db)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    (count, saved)
+}
+
+// Fast recursive unlinkat remover (NEVER follows symlinks).
+// Callers MUST verify the target is strictly confined to a user-owned vault payload.
+priv fn remove_dir_contents(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    let names = try { names_in(dir, mut buf)? } catch { std.os.Errno { .. } | Refusal.Blocked(_) => return false }
+    let ok = true
+    for name in names {
+        let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => { ok = false; continue } }
+        let meta = std.sys.stat_meta(st)
+        if meta.kind == .Dir {
+            let sub = try { dir.open_dir_at_nofollow(name)? } catch { std.os.Errno { .. } => { ok = false; continue } }
+            let sub_ok = remove_dir_contents(sub)
+            std.os.DirFd.close_quiet(move sub)
+            if !sub_ok { ok = false; continue }
+            try { dir.unlink_at(name, std.os.AT_REMOVEDIR)? } catch { std.os.Errno { .. } => ok = false }
+        } else {
+            try { dir.unlink_at(name, 0)? } catch { std.os.Errno { .. } => ok = false }
+        }
+    }
+    ok
+}
+
+priv fn remove_subtree_path(path: str) -> bool needs { std.os.Libc } {
+    let dir = try { std.os.DirFd.open_dir_nofollow(path)? } catch { std.os.Errno { .. } => return false }
+    let ok = remove_dir_contents(dir)
+    std.os.DirFd.close_quiet(move dir)
+    ok
+}
+
+// Bounded parallel unlinkat for verified vault payload directories.
+priv fn fast_remove_tree(target: str) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let dir = try { std.os.DirFd.open_dir_nofollow(target)? } catch { std.os.Errno { .. } => return false }
+    let buf = std.bytes.Bytes.new()
+    let names = try { names_in(dir, mut buf)? } catch { std.os.Errno { .. } | Refusal.Blocked(_) => { std.os.DirFd.close_quiet(move dir); return false } }
+    let subdirs: Vec<str> = []
+    let files: Vec<str> = []
+    for name in names {
+        let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { .. } => { std.os.DirFd.close_quiet(move dir); return false } }
+        if std.sys.stat_meta(st).kind == .Dir { subdirs.push("$target/$name") } else { files.push(name.clone()) }
+    }
+    let files_ok = true
+    for name in files {
+        try { dir.unlink_at(name, 0)? } catch { std.os.Errno { .. } => files_ok = false }
+    }
+    let dirs_ok = true
+    if subdirs.len() >= 2 {
+        let all_ok: Atomic<bool> = Atomic.new(true)
+        let n = subdirs.len()
+        scope {
+            let w0 = fork {
+                for i in 0..n { if i % 4 == 0 && !remove_subtree_path(subdirs[i]) { all_ok.store(false, .Relaxed) } }
+            }
+            let w1 = fork {
+                for i in 0..n { if i % 4 == 1 && !remove_subtree_path(subdirs[i]) { all_ok.store(false, .Relaxed) } }
+            }
+            let w2 = fork {
+                for i in 0..n { if i % 4 == 2 && !remove_subtree_path(subdirs[i]) { all_ok.store(false, .Relaxed) } }
+            }
+            for i in 0..n { if i % 4 == 3 && !remove_subtree_path(subdirs[i]) { all_ok.store(false, .Relaxed) } }
+            std.tasks.Task.join_ok(move w0)
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+        }
+        if !all_ok.load(.Relaxed) { dirs_ok = false }
+        for sp in subdirs {
+            let leaf = tail_after(sp, "/")
+            try { dir.unlink_at(leaf, std.os.AT_REMOVEDIR)? } catch { std.os.Errno { .. } => dirs_ok = false }
+        }
+    } else {
+        for sp in subdirs {
+            let leaf = tail_after(sp, "/")
+            if !remove_subtree_path(sp) { dirs_ok = false }
+            else { try { dir.unlink_at(leaf, std.os.AT_REMOVEDIR)? } catch { std.os.Errno { .. } => dirs_ok = false } }
+        }
+    }
+    std.os.DirFd.close_quiet(move dir)
+    if !files_ok || !dirs_ok { return false }
+    try {
+        let last_slash: u64 = 0
+        for i in 0..target.len() { if target.byte(i) == '/' { last_slash = i } }
+        let parent_path = if last_slash == 0 { "/" } else { target[0..last_slash].clone() }
+        let leaf = target[(last_slash + 1)..target.len()].clone()
+        let parent = std.os.DirFd.open_dir_nofollow(parent_path)?
+        defer std.os.DirFd.close_quiet(move parent)
+        parent.unlink_at(leaf, std.os.AT_REMOVEDIR)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}

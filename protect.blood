@@ -227,12 +227,11 @@ priv fn protect_tui(root: str, dev: u64, ui: Screen) -> str
         Refusal.Blocked(reason) => return "! $reason",
         std.os.Errno { code } => return "! ${fs_reason(code)} (errno $code)",
     }
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { return "" }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if ui.color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(ui.color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let cursor: u64 = 0
     let note = ""
@@ -297,6 +296,26 @@ priv fn protect_tui(root: str, dev: u64, ui: Screen) -> str
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } {
+                screen.look = tui_look(ui.color, light)
+                screen.dirty = true
+                continue
+            }
+            if event is .Mouse { kind, button, row, .. } {
+                if !paths.is_empty() {
+                    if kind == terminal.MOUSE_SCROLL_DOWN { cursor = std.num.min(paths.len() - 1, cursor + 3) }
+                    else if kind == terminal.MOUSE_SCROLL_UP { cursor = cursor.saturating_sub(3) }
+                    else if kind == terminal.MOUSE_PRESS && button == 0 {
+                        let cap = screen.rows.to_u64().saturating_sub(6)
+                        let top = (cursor + 1).saturating_sub(cap)
+                        if row.to_u64() >= 3 && row.to_u64() < 3 + cap {
+                            let idx = top + (row.to_u64() - 3)
+                            if idx < paths.len() { cursor = idx }
+                        }
+                    }
+                }
+                continue
+            }
             let act = tui_protect_step(mut cursor, event, paths.len())
             if !act.is_empty() { action = act; break }
         }

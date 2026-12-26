@@ -158,19 +158,32 @@ priv struct View {
     picked: str = "",
     filter: str = "",
     typing: bool = false,
+    treemap: bool = false,
 }
 
-priv enum Step { Stay, Quit, Rescan, Up, Open { path: str }, Reveal { path: str }, Mark { path: str }, Stage }
+priv enum Step { Stay, Quit, Rescan, Up, Open { path: str }, Reveal { path: str }, Mark { path: str }, Stage, ToggleTreemap, Duplicates }
 
 priv fn visible(data: Snapshot, view: View) -> Vec<u64> {
-    let want = std.text.ascii_lower_str(view.filter)
-    let at: Vec<u64> = []
+    let want = view.filter.trim()
+    let scored: Vec<(u64, i64)> = []
     for i in 0..data.rows.len() {
-        if want.is_empty() || std.text.ascii_lower_str(data.rows[i].name).contains(want) { at.push(i) }
+        if want.is_empty() {
+            scored.push((i, 0))
+        } else if tui_fuzzy_score(want, data.rows[i].name) is .Some(sc) {
+            scored.push((i, sc))
+        }
     }
-    if !data.done {
-        at.sort_by { a, b => data.rows[b].bytes.cmp(data.rows[a].bytes).then(data.rows[a].path.cmp(data.rows[b].path)) }
+    if !want.is_empty() {
+        scored.sort_by { a, b =>
+            b.1.cmp(a.1)
+                .then(data.rows[b.0].bytes.cmp(data.rows[a.0].bytes))
+                .then(data.rows[a.0].path.cmp(data.rows[b.0].path))
+        }
+    } else if !data.done {
+        scored.sort_by { a, b => data.rows[b.0].bytes.cmp(data.rows[a.0].bytes).then(data.rows[a.0].path.cmp(data.rows[b.0].path)) }
     }
+    let at: Vec<u64> = []
+    for pair in scored { at.push(pair.0) }
     move at
 }
 
@@ -210,6 +223,8 @@ priv fn step(mut view: View, event: terminal.Event, data: Snapshot) -> Step {
         if event.types('/') { view.typing = true; return .Stay }
         if event.types('r') { return .Rescan }
         if event.types('d') { return .Stage }
+        if event.types('D') { return .Duplicates }
+        if event.types('v') || event.types('V') { return .ToggleTreemap }
         if code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE || event.types('h') { return .Up }
     }
     let shown = visible(data, view)
@@ -307,17 +322,56 @@ priv fn paint_level(mut screen: terminal.Screen, path: str, home: str, data: Sna
     tui_hline(mut screen, 3, muted)
     tui_hline(mut screen, height - 3, muted)
     let footer: Vec<(str, str)> = if view.typing {
-        [("Type", "filter"), ("Enter", "keep"), ("Esc", "clear")]
+        [("Type", "fuzzy filter"), ("Enter", "keep"), ("Esc", "clear")]
     } else {
         [
             ("↑↓", "move"), ("Enter", "open"), ("←", "up"), ("Space", "select"),
-            ("d", "clean"), ("o", "Finder"), ("/", "filter"), ("q", "quit"),
+            ("d", "clean"), ("v", if view.treemap { "list" } else { "map" }),
+            ("D", "dedup"), ("o", "Finder"), ("/", "fuzzy"), ("q", "quit"),
         ]
     }
     tui_keybar(mut screen, height - 1, footer, accent, muted)
     if shown.is_empty() {
         if data.done && data.issue.is_empty() { line(mut screen, 5, if view.filter.is_empty() { "Empty folder." } else { "No matches." }, muted) }
         if !note.is_empty() {
+            line(mut screen, height - 2, note, if note.starts_with("✓") { ok } else { warn })
+        }
+        return
+    }
+    if view.treemap {
+        let tm_items: Vec<(u64, str, u64)> = []
+        for i in 0..std.num.min(shown.len(), 24u64) {
+            let r = data.rows[shown[i]]
+            let nm = "${safe_label(r.name)}${if r.folder { "/" } else { "" }}"
+            tm_items.push((i, nm, r.bytes))
+        }
+        let cells = treemap_layout(tm_items, TmRect { x: 1, y: 4, w: cols.saturating_sub(2), h: capacity })
+        let slot_styles: [terminal.Style; 6] = [
+            terminal.Style { fg: .Ansi(6), bg: .Default, attr: terminal.ATTR_NONE },
+            terminal.Style { fg: .Ansi(2), bg: .Default, attr: terminal.ATTR_NONE },
+            terminal.Style { fg: .Ansi(3), bg: .Default, attr: terminal.ATTR_NONE },
+            terminal.Style { fg: .Ansi(4), bg: .Default, attr: terminal.ATTR_NONE },
+            terminal.Style { fg: .Ansi(5), bg: .Default, attr: terminal.ATTR_NONE },
+            terminal.Style { fg: .Ansi(1), bg: .Default, attr: terminal.ATTR_NONE },
+        ]
+        for cell in cells {
+            let is_sel = cell.idx == at
+            let box_style = if is_sel { accent } else { slot_styles[cell.color_slot.to_u64() % 6] }
+            let area = ui.tokens.Area { x: cell.rect.x.to_u16(), y: cell.rect.y.to_u16(), w: cell.rect.w.to_u16(), h: cell.rect.h.to_u16() }
+            terminal.draw_box(mut screen.grid, area, .Rounded, box_style)
+            let iw = cell.rect.w.saturating_sub(2)
+            if iw > 0 && cell.rect.h >= 3 {
+                let _ = terminal.put_str_clipped(mut screen.grid, cell.rect.x + 1, cell.rect.y + 1, iw, tui_clip_right(cell.name, iw), if is_sel { bold_plain } else { plain })
+            }
+            if iw > 0 && cell.rect.h >= 4 {
+                let pct = "${size(cell.bytes)} (${percent(cell.bytes, data.disk)}%)"
+                let _ = terminal.put_str_clipped(mut screen.grid, cell.rect.x + 1, cell.rect.y + 2, iw, pct, muted)
+            }
+        }
+        let row = data.rows[shown[at]]
+        if note.is_empty() {
+            line(mut screen, height - 2, row_info(home, row), if row_gaps(row) > 0 || !row.issue.is_empty() { warn } else { muted })
+        } else {
             line(mut screen, height - 2, note, if note.starts_with("✓") { ok } else { warn })
         }
         return
@@ -376,8 +430,40 @@ priv fn review_level(mut host: terminal.Host, mut screen: terminal.Screen, path:
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
             if event is .Key { .. } { note = "" }
+            if event is .Background { light, .. } {
+                screen.look = tui_look(screen.look.depth != .Mono, light)
+                screen.dirty = true
+                continue
+            }
+            if event is .Mouse { kind, button, row, .. } {
+                let shown = visible(data, view)
+                if !shown.is_empty() {
+                    let at = position(data, view, shown)
+                    if kind == terminal.MOUSE_SCROLL_DOWN {
+                        let next = std.num.min(shown.len() - 1, at + 3)
+                        view.picked = data.rows[shown[next]].name.clone()
+                    } else if kind == terminal.MOUSE_SCROLL_UP {
+                        let next = at.saturating_sub(3)
+                        view.picked = data.rows[shown[next]].name.clone()
+                    } else if kind == terminal.MOUSE_PRESS && button == 0 && !view.treemap {
+                        let cap = screen.rows.to_u64().saturating_sub(7)
+                        let start = (at + 1).saturating_sub(cap)
+                        if row.to_u64() >= 4 && row.to_u64() < 4 + cap {
+                            let target_idx = start + (row.to_u64() - 4)
+                            if target_idx < shown.len() {
+                                let target_row = data.rows[shown[target_idx]]
+                                if target_idx == at && target_row.folder { return .Open(target_row.path.clone()) }
+                                view.picked = target_row.name.clone()
+                            }
+                        }
+                    }
+                }
+                continue
+            }
             match step(mut view, event, data) {
                 .Stay => {},
+                .ToggleTreemap => view.treemap = !view.treemap,
+                .Duplicates => return .Duplicates,
                 // -R selects the item in Finder. It never opens or runs it.
                 .Reveal(target) => {
                     note = if capture("/usr/bin/open", ["-R", target]) is .Some(_) { "Shown in Finder" } else { "Finder could not show this item" }
@@ -418,16 +504,15 @@ priv fn marked_keys(home: str, marks: Map<str, Mark>) -> Vec<str> {
 
 priv fn explore(start: str, home: str, color: bool, initial_note: str = "") -> Visit
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, walk.DarwinBulkSys, std.tasks.Tasks,
-            std.sys.Clock, std.sys.Stdio, std.sys.Process } {
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+            std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() {
         std.sys.Stdio.eprintln("Cannot open the interactive terminal. Use purge-mac explore --json.")
         return Visit { code: 2 }
     }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(color, false), dims.ws_col, dims.ws_row)
     let path = start.clone()
     let next_note = initial_note.clone()
     // Finished levels stay in memory, so going back does not scan again.
@@ -462,6 +547,37 @@ priv fn explore(start: str, home: str, color: bool, initial_note: str = "") -> V
             .Quit => return Visit { code: if result.1.done { 0 } else { 130 } },
             .Stage => return Visit { path: path.clone(), keys: marked_keys(home, marks) },
             .Rescan => finished = Map.new(),
+            .Duplicates => {
+                let groups = find_duplicates(path, 65_536, 20_000)
+                if groups.is_empty() {
+                    next_note = "✓ No duplicate files (≥ 64 KiB) found in this folder"
+                } else {
+                    let drows: Vec<(str, str)> = []
+                    let total_save: u64 = 0
+                    let total_dups: u64 = 0
+                    for g in groups {
+                        let extra = g.paths.len().saturating_sub(1)
+                        let save = g.size.saturating_mul(extra)
+                        total_save = total_save.saturating_add(save)
+                        total_dups += extra
+                        drows.push(("ok", "  ${pad(size(save), 10)}  ${g.paths.len()} identical copies (${size(g.size)} each)"))
+                        for p in g.paths { drows.push(("muted", "              ${safe_label(p)}")) }
+                    }
+                    let dnote = "Uses APFS clonefile: every copy stays intact and readable while duplicate blocks are freed."
+                    if tui_confirm("Deduplicate $total_dups files (${size(total_save)})", drows, dnote, "APFS deduplicate", color) {
+                        let done_n: u64 = 0
+                        let saved_b: u64 = 0
+                        for g in groups {
+                            let (dn, sb) = dedup_group_apfs(g)
+                            done_n += dn
+                            saved_b = saved_b.saturating_add(sb)
+                        }
+                        next_note = if done_n > 0 { "✓ APFS-deduplicated $done_n files · saved ${size(saved_b)} (all copies intact)" }
+                            else { "! APFS clonefile unavailable or files changed" }
+                        finished = Map.new()
+                    }
+                }
+            },
             .Open(target) => {
                 let parts = target.split("/")
                 picks.insert(path.clone(), parts[parts.len() - 1].clone())

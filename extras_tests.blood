@@ -99,7 +99,7 @@ priv layer FakeTuner(works: bool): Tuner {
 test "upkeep tasks run only fixed tools after confirmation" {
     for quiet in [true, false] {
         let tasks = upkeep(quiet)
-        assert tasks.len() == 15
+        assert tasks.len() == 17
         for task in tasks {
             assert upkeep_key(task.key)
             for step in task.steps {
@@ -111,7 +111,7 @@ test "upkeep tasks run only fixed tools after confirmation" {
             }
         }
     }
-    provide { std.sys.SystemFs, FakeTuner(true), std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, FakeTuner(true), std.sys.Stdio.Capture } {
         // A preview and a wrong answer change nothing.
         assert run_upkeep(upkeep(false)[2], false, false)? == 0 && !Tuner.quiet_finder()
         std.sys.Stdio.CaptureControl.set_tty(true)
@@ -128,9 +128,9 @@ test "upkeep tasks run only fixed tools after confirmation" {
         std.sys.Stdio.CaptureControl.feed_text("run audio\n")
         assert run_upkeep(upkeep(false)[8], false, true)? == 0
     }
-    provide { std.sys.SystemFs, FakeTuner(false), std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, FakeTuner(false), std.sys.Stdio.Capture } {
         std.sys.Stdio.CaptureControl.set_tty(true)
-        for i in 0u64..15 {
+        for i in 0u64..17 {
             std.sys.Stdio.CaptureControl.feed_text("run ${upkeep(false)[i].key}\n")
             assert run_upkeep(upkeep(false)[i], false, true)? == 1
         }
@@ -169,7 +169,7 @@ test "upkeep_tier classifies all 15 tasks and run_auto_upkeep skips missing snap
             _ => assert false,
         }
     }
-    assert auto_n == 5 && admin_n == 3 && manual_n == 7
+    assert auto_n == 5 && admin_n == 3 && manual_n == 9
     provide { std.sys.SystemFs, FakeTuner(true) } {
         let (res_no_snap, pending_no_snap) = run_auto_upkeep(tasks, false)
         assert pending_no_snap.len() == 2

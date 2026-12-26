@@ -20,6 +20,15 @@ test "tui_visible filters, sorts by size or name, and separates blocked items" {
     s.filter = ""
     s.show_blocked = true
     assert tui_visible(items, s) == [2u64]
+
+    // Fuzzy subsequence matching finds compact abbreviations.
+    let apps: Vec<TuiItem> = [
+        TuiItem { key: "c", name: "ChatGPT.app", bytes: 500 },
+        TuiItem { key: "d", name: "DataGrip.app", bytes: 900 },
+        TuiItem { key: "o", name: "Obsidian.app", bytes: 300 },
+    ]
+    assert tui_visible(apps, MultiState { filter: "cgpt" }) == [0u64]
+    assert tui_visible(apps, MultiState { filter: "dg" }) == [1u64]
 }
 
 test "tui_multi_step supports arrows, Space multi-select, select-all, filter and Enter" {

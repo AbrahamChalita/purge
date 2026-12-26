@@ -115,7 +115,7 @@ test "navigation opens folders only, goes up, wraps, filters and reveals" {
     // While typing, command letters belong to the filter.
     let typed: Vec<u32> = ['/', 'D', 'q', terminal.KEY_BACKSPACE, 'i']
     for c in typed { assert step(mut view, press(c), data) is .Stay }
-    assert view.typing && view.filter == "Di" && visible(data, view).len() == 1
+    assert view.typing && view.filter == "Di" && data.rows[visible(data, view)[0]].name == "disk.dmg"
     let _ = step(mut view, press(terminal.KEY_ENTER), data)
     assert !view.typing && step(mut view, press('o'), data) is .Reveal(_)
     assert step(mut view, press(terminal.KEY_ESCAPE), data) is .Stay

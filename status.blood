@@ -332,9 +332,9 @@ priv fn paint_status(mut screen: terminal.Screen, box: Machine, r: Reading, hist
         }
         tui_put(mut screen, mut rx, y, row.1, plain)
         y += 1
-        if row.0 == "CPU" && height >= 20 {
+        if row.0 == "CPU" && height >= 18 {
             let sx: u64 = 10
-            tui_put(mut screen, mut sx, y, spark(history, std.num.min(STATUS_HISTORY, cols.saturating_sub(12))), accent)
+            tui_put(mut screen, mut sx, y, tui_braille_spark(history, std.num.min(STATUS_HISTORY, cols.saturating_sub(12))), accent)
             y += 1
         }
     }
@@ -356,15 +356,14 @@ priv fn paint_status(mut screen: terminal.Screen, box: Machine, r: Reading, hist
 priv fn watch(ui: Screen) -> u8
     needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Stdio, std.sys.Process, LoadSys } {
     let box = machine()
-    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let host = tui_open_host()
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() {
         std.sys.Stdio.eprintln("Cannot open the interactive terminal. Use purge-mac status --json.")
         return 2
     }
     let dims = host.size()
-    let look = terminal.Look { theme: .Dark, depth: if ui.color { .C16 } else { .Mono } }
-    let screen = terminal.Screen.new(look, dims.ws_col, dims.ws_row)
+    let screen = terminal.Screen.new(tui_look(ui.color, false), dims.ws_col, dims.ws_row)
     let input: [u8; 4096] = [0u8; 4096]
     let last = Counters {}
     let r = sample(box, mut last)
@@ -394,6 +393,11 @@ priv fn watch(ui: Screen) -> u8
         loop {
             let event = screen.read_event_at(input[0..n.to_u64()], host.now())
             if event is .None { break }
+            if event is .Background { light, .. } {
+                screen.look = tui_look(ui.color, light)
+                screen.dirty = true
+                continue
+            }
             if event is .Key { code, mods, kind, .. } {
                 if kind == terminal.KEY_RELEASE { continue }
                 if event.types('q') || code == terminal.KEY_ESCAPE || ((mods & terminal.MOD_CTRL) != 0 && code == 'c') { return 0 }

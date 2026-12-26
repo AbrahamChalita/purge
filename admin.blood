@@ -17,6 +17,8 @@ priv enum AdminJob {
     RestartBluetooth,
     ReindexSpotlight,
     ThinSnapshots,
+    CopyTouchIdTemplate,
+    EnableTouchIdPam,
 }
 
 priv const ADMIN_NOTE: str = "sudo asks for your password. Purge never sees or stores it."
@@ -42,6 +44,8 @@ priv fn admin_command(job: AdminJob) -> Option<Vec<str>> {
         .RestartBluetooth => .Some(["/usr/bin/killall", "bluetoothd"]),
         .ReindexSpotlight => .Some(["/usr/bin/mdutil", "-E", "/"]),
         .ThinSnapshots => .Some(["/usr/bin/tmutil", "thinlocalsnapshots", "/", "10000000000", "4"]),
+        .CopyTouchIdTemplate => .Some(["/bin/cp", "-n", "/etc/pam.d/sudo_local.template", "/etc/pam.d/sudo_local"]),
+        .EnableTouchIdPam => .Some(["/usr/bin/sed", "-i", "", "-e", "s/^#auth/auth/", "/etc/pam.d/sudo_local"]),
     }
 }
 

@@ -217,7 +217,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     if cmd == "menu" {
         return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, true), LoadSys, LiveTuner(true), LiveUpdate, LiveSlim, terminal.HostSys, std.os.ExitCleanup, QuietProgress,
-                         walk.DarwinBulkSys, std.tasks.PoolTasks, PolicySys } { menu(home, dev, ui)? }
+                         walk.DarwinBulkSys, std.tasks.PoolTasks, PolicySys, ApfsSys } { menu(home, dev, ui)? }
     }
     if cmd == "update" {
         let arch = if arg == .Some("--archive") { extra ?? "" } else { "" }
@@ -247,10 +247,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         }
     }
     if cmd == "installers" {
-        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), QuietProgress, terminal.HostSys, std.os.ExitCleanup } { installers(home, dev, ui, json)? }
+        return provide { std.os.Libc, MoveSys, PolicySys, LiveTools(home, dev, ui, false), QuietProgress, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } { installers(home, dev, ui, json)? }
     }
     if cmd == "services" {
-        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, arg is .None), terminal.HostSys, std.os.ExitCleanup } { services_command(home, dev, ui, json)? }
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, arg is .None), std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } { services_command(home, dev, ui, json)? }
     }
     if cmd == "status" {
         return provide { std.os.Libc, terminal.HostSys, std.os.ExitCleanup, LoadSys } { status(ui, json)? }
@@ -271,7 +271,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         }
     }
     if change || cmd == "history" {
-        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, admin || arg is .None), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, terminal.HostSys, std.os.ExitCleanup } {
+        return provide { std.os.Libc, MoveSys, LiveTools(home, dev, ui, admin || arg is .None), QuietProgress, walk.DarwinBulkSys, std.tasks.PoolTasks, ApfsSys, terminal.HostSys, std.os.ExitCleanup } {
             actions(home, dev, cmd, arg ?? "", apply, ui)?
         }
     }
