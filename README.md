@@ -1,17 +1,30 @@
 # purge-mac
 
 [![CI](https://github.com/AbrahamChalita/purge/actions/workflows/ci.yml/badge.svg)](https://github.com/AbrahamChalita/purge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AbrahamChalita/purge)](https://github.com/AbrahamChalita/purge/releases/latest)
 ![Language](https://img.shields.io/badge/written%20in-Blood%200.0.21-5b6ef5)
 ![Platform](https://img.shields.io/badge/macOS-Apple%20Silicon%2015%2B-black)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 A fast, stage-first Mac cleanup and app removal tool written in [Blood 0.0.21](https://github.com/anomalyco/blood/tree/v0.0.21) and inspired by [Mole](https://github.com/tw93/Mole). Inspect storage, clean caches, remove verified apps and leftovers, and undo any mistake with one key.
 
-Use `./purge-mac` explicitly: macOS ships a separate `/usr/sbin/purge` command.
-
-> **Experimental · Apple Silicon macOS · source only.** No public release tag has been published yet.
+Use `purge-mac` explicitly: macOS ships a separate `/usr/sbin/purge` command.
 
 ## Install
+
+### Homebrew *(Apple Silicon macOS 15+)*
+
+```sh
+brew install abrahamchalita/tap/purge-mac
+```
+
+### Release installer
+
+```sh
+curl -fsSL https://github.com/AbrahamChalita/purge/releases/latest/download/install.sh | sh
+```
+
+Installs to `~/.local/bin` without `sudo` or editing shell configs, verifies the release SHA-256, keeps `purge-mac.previous` on upgrades, and refuses `--uninstall` while items remain staged. Binaries are signed ad hoc (not notarized); verify build provenance with `gh attestation verify FILE --repo AbrahamChalita/purge`.
 
 ### Build from source
 
@@ -24,15 +37,7 @@ blood build purge.main -o ./purge-mac
 ./purge-mac
 ```
 
-Start with a read-only command such as `./purge-mac scan` or `./purge-mac orphans`.
-
-### Release installer *(available once `v0.1.0` is published)*
-
-```sh
-curl -fsSL https://github.com/AbrahamChalita/purge/releases/latest/download/install.sh | sh
-```
-
-Installs to `~/.local/bin` without `sudo` or editing shell configs, verifies the release SHA-256, keeps `purge-mac.previous` on upgrades, and refuses `--uninstall` while items remain staged. Binaries are signed ad hoc (not notarized); verify build provenance with `gh attestation verify FILE --repo AbrahamChalita/purge`.
+Start with a read-only command such as `purge-mac scan` or `purge-mac orphans`.
 
 ## What it does
 
