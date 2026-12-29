@@ -1,0 +1,259 @@
+namespace purge
+
+priv fn uninstall_picker(mut state: MultiState, key: u32, items: Vec<TuiItem>) {
+    tui_multi_step_ex(mut state, key_ev(key, 0), items, ["Apps", "Leftovers", "Services"], false, false, true, "")
+}
+
+test "Uninstall reviews the current app or explicit marks, never hidden tabs or blocked rows" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "local.zed", name: "Zed", group: "Apps", bytes: 100 },
+        TuiItem { key: "local.bruno", name: "Bruno", group: "Apps", bytes: 200 },
+        TuiItem { key: "local.warp", name: "Warp", group: "Apps", blocked: "Multiple copies" },
+        TuiItem { key: "other", name: "Old data", group: "Leftovers" },
+    ]
+    let cursor: u64 = 0
+    assert tui_home_step(mut cursor, key_ev('2', 0)) == "uninstall"
+    let state = MultiState { separate_tabs: true }
+    uninstall_picker(mut state, 'j', items)
+    uninstall_picker(mut state, 't', items)
+    uninstall_picker(mut state, 'x', items)
+    assert !state.done && state.selected.is_empty()
+    uninstall_picker(mut state, terminal.KEY_ENTER, items)
+    assert tui_multi_result(items, state) == ["local.zed"]
+
+    state = MultiState { separate_tabs: true }
+    uninstall_picker(mut state, ' ', items)
+    uninstall_picker(mut state, 'j', items)
+    assert !state.done && tui_multi_result(items, state).is_empty()
+    uninstall_picker(mut state, terminal.KEY_ENTER, items)
+    assert tui_multi_result(items, state) == ["local.bruno"]
+
+    state = MultiState { separate_tabs: true }
+    uninstall_picker(mut state, ' ', items)
+    uninstall_picker(mut state, terminal.KEY_TAB, items)
+    assert state.tab == 1 && state.selected.is_empty()
+    uninstall_picker(mut state, ' ', items)
+    tui_change_tab(mut state, 0)
+    assert state.selected.is_empty()
+    uninstall_picker(mut state, 'b', items)
+    uninstall_picker(mut state, ' ', items)
+    uninstall_picker(mut state, terminal.KEY_ENTER, items)
+    assert !state.done && state.selected.is_empty()
+    uninstall_picker(mut state, 'b', items)
+    uninstall_picker(mut state, ' ', items)
+    uninstall_picker(mut state, 'j', items)
+    uninstall_picker(mut state, ' ', items)
+    uninstall_picker(mut state, terminal.KEY_ENTER, items)
+    assert tui_multi_result(items, state) == ["local.zed", "local.bruno"]
+}
+
+test "Uninstall reveals marks outside the filter before review or clears them to use the current row" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "local.zed", name: "Zed", group: "Apps", bytes: 300 },
+        TuiItem { key: "local.bruno", name: "Bruno", group: "Apps", bytes: 200 },
+    ]
+    let state = MultiState { separate_tabs: true, sort_by_size: false, cursor: 1 }
+    let keys: Vec<u32> = [' ', '/', 'b', terminal.KEY_ENTER]
+    for key in keys { uninstall_picker(mut state, key, items) }
+    assert state.filter == "b" && state.selected.contains("local.zed")
+    assert tui_hidden_marks(items, state, tui_visible(items, state)) == 1
+    uninstall_picker(mut state, terminal.KEY_ENTER, items)
+    assert !state.done && state.filter.is_empty() && state.cursor == 1 && !state.sort_by_size
+    assert items[tui_visible(items, state)[state.cursor]].key == "local.zed"
+    uninstall_picker(mut state, terminal.KEY_ENTER, items)
+    assert tui_multi_result(items, state) == ["local.zed"]
+
+    state = MultiState { separate_tabs: true }
+    for key in keys { uninstall_picker(mut state, key, items) }
+    uninstall_picker(mut state, 'c', items)
+    assert state.filter == "b" && state.selected.is_empty()
+    uninstall_picker(mut state, terminal.KEY_ENTER, items)
+    assert tui_multi_result(items, state) == ["local.bruno"]
+}
+
+test "returning from Inspect or cancelling review preserves the focused app, filter and sort" {
+    let items: Vec<TuiItem> = [
+        TuiItem { key: "local.zed", name: "Zed", group: "Apps", bytes: 300 },
+        TuiItem { key: "local.bruno", name: "Bruno", group: "Apps", bytes: 200 },
+    ]
+    let state = MultiState { separate_tabs: true }
+    let keys: Vec<u32> = ['s', '/', 'b', terminal.KEY_ENTER, 'i']
+    for key in keys { uninstall_picker(mut state, key, items) }
+    assert state.inspect && tui_multi_result(items, state).is_empty()
+    resume_uninstall_picker(mut state)
+    assert !state.done && !state.inspect && !state.sort_by_size && state.filter == "b"
+    uninstall_picker(mut state, terminal.KEY_ENTER, items)
+    assert tui_multi_result(items, state) == ["local.bruno"]
+    resume_uninstall_picker(mut state)
+    assert state.selected.is_empty() && !state.done && state.filter == "b"
+    uninstall_picker(mut state, terminal.KEY_ESCAPE, items)
+    uninstall_picker(mut state, 'j', items)
+    uninstall_picker(mut state, ' ', items)
+    uninstall_picker(mut state, 'i', items)
+    resume_uninstall_picker(mut state)
+    assert state.cursor == 1 && state.selected.contains("local.zed")
+    assert items[tui_visible(items, state)[state.cursor]].key == "local.zed"
+}
+
+priv fn uninstall_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home = recovery_fixture(path)?
+    for name in ["Zed", "Bruno", "Warp"] {
+        let contents = "$home/Applications/$name.app/Contents"
+        std.sys.Fs.make_dir_all(contents)?
+        std.sys.write_text("$contents/Info.plist", name)?
+    }
+    std.sys.Fs.make_dir_all("$home/Library/Application Support/Zed")?
+    std.sys.write_text("$home/Library/Application Support/Zed/private", "keep")?
+    std.sys.Fs.make_dir_all("$home/Library/Logs/dev.zed.Zed")?
+    std.sys.write_text("$home/Library/Logs/dev.zed.Zed/run.log", "log")?
+    move home
+}
+
+test "one uninstall decision sends just the current app to Trash and undo ignores prior staged work" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-uninstall")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = uninstall_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let prior = stage_test(home, dev)?
+        let app = "$home/Applications/Zed.app"
+        let inode = std.sys.Fs.lstat(app)?.inode
+        let review = review_batch(home, dev, "clean", ["local.zed"])
+        let cancel = tui_confirm_uninstall_step(key_ev(terminal.KEY_ESCAPE, 0), true)
+        assert execute_uninstall(home, dev, review, cancel, Screen {}).ids.is_empty()
+        assert std.sys.Fs.lstat(app)?.inode == inode && std.sys.Fs.list("$home/$VAULT")?.len() == 1
+        let action = tui_confirm_uninstall_step(key_ev(terminal.KEY_ENTER, 0), true)
+        let result = execute_uninstall(home, dev, review, action, Screen {})
+        assert result.apps == 1 && !result.failed && result.ids.len() == 1
+        let id = result.ids[0]
+        assert result.rows[0].1.contains("In Trash: ~/Applications/Zed.app")
+        assert path_state(app, .Dir) is .Missing
+        assert path_state("$home/$VAULT/$id/payload.app", .Dir) is .Missing
+        assert std.sys.Fs.lstat("$home/.Trash/Purge-$id.app")?.inode == inode
+        assert std.sys.Fs.read_text("$home/Library/Application Support/Zed/private")? == "keep"
+        assert std.sys.Fs.read_text("$home/Library/Logs/dev.zed.Zed/run.log")? == "log"
+        assert path_state("$home/Applications/Bruno.app", .Dir) is .Present
+        assert std.sys.Fs.read_text("$home/$VAULT/$prior/payload/README")? == "placeholder"
+        let (restored, _, failed) = undo_ids_direct(home, dev, result.ids, Screen {})
+        assert restored == 1 && failed == 0 && std.sys.Fs.lstat(app)?.inode == inode
+        assert std.sys.Fs.read_text("$home/$VAULT/$prior/payload/README")? == "placeholder"
+    }
+}
+
+test "unavailable Trash and a newly protected app both stop before the first move" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-uninstall-block")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = uninstall_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let review = review_batch(home, dev, "clean", ["local.zed"])
+        let missing = execute_uninstall(home, dev, review, "trash", Screen {})
+        assert missing.failed && missing.rows[0].1.contains("Trash unavailable")
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        std.sys.Fs.make_dir_all("$home/$PROTECT_DIR")?
+        std.sys.write_text("$home/$PROTECT_REL", "~/Applications/Zed.app/Contents\n")?
+        let blocked = execute_uninstall(home, dev, review, "trash", Screen {})
+        assert blocked.failed && blocked.ids.is_empty() && blocked.rows[0].1.contains("Protected")
+        assert path_state("$home/$VAULT", .Dir) is .Missing
+        assert std.sys.Fs.read_text("$home/Applications/Zed.app/Contents/Info.plist")? == "Zed"
+    }
+}
+
+test "uninstall stops on a stale bundle, reports partial results and preserves the rest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-uninstall-stale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = uninstall_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let plan = review_batch(home, dev, "clean", ["local.zed", "local.bruno", "local.warp"])
+        std.sys.write_text("$home/Applications/Bruno.app/Contents/new", "updated")?
+        let result = execute_uninstall(home, dev, plan, "trash", Screen {})
+        assert result.failed && result.apps == 1 && result.ids.len() == 1
+        assert result.rows[0].1.contains("Zed.app") && result.rows[1].1.contains("Changed after review")
+        assert result.rows[2].1.contains("Not attempted") && result.rows[2].1.contains("Warp.app")
+        assert path_state("$home/.Trash/Purge-${result.ids[0]}.app", .Dir) is .Present
+        assert std.sys.Fs.read_text("$home/Applications/Bruno.app/Contents/new")? == "updated"
+        assert path_state("$home/Applications/Warp.app", .Dir) is .Present
+        assert undo_ids_direct(home, dev, result.ids, Screen {}).0 == 1
+    }
+}
+
+test "optional extras must match the reviewed snapshot, even after an app is in Trash" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-uninstall-extra")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = uninstall_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let .Some(logs) = desk_item(2, "dev.zed.Zed") else { assert false; return }
+        let plan = review_batch(home, dev, "clean", ["local.zed", logs.key.clone()])
+        std.sys.write_text("$home/Library/Logs/dev.zed.Zed/new.log", "new")?
+        let result = execute_uninstall(home, dev, plan, "trash", Screen {})
+        assert result.failed && result.apps == 1 && result.ids.len() == 1
+        assert result.rows[1].1.contains("Changed after review")
+        assert std.sys.Fs.read_text("$home/Library/Logs/dev.zed.Zed/new.log")? == "new"
+        assert undo_ids_direct(home, dev, result.ids, Screen {}).0 == 1
+    }
+}
+
+test "explicit permanent deletion never deletes the first app if a later selection went stale" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-uninstall-explicit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = uninstall_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        let mode = tui_confirm_uninstall_step(key_ev('x', 0), false)
+        assert mode == "delete" && tui_confirm_delete_step(key_ev(terminal.KEY_ENTER, 0)) == 0
+        assert tui_confirm_delete_step(key_ev('y', 0)) == 1
+        let plan = review_batch(home, dev, "clean", ["local.zed", "local.bruno"])
+        std.sys.write_text("$home/Applications/Bruno.app/Contents/new", "change")?
+        provide { DeleteTestTools("$home/$VAULT/") } {
+            let result = execute_uninstall(home, dev, plan, mode, Screen {})
+            assert result.failed && result.apps == 0 && result.rows[1].1.contains("Not deleted")
+            let records = std.sys.Fs.list_lossless("$home/$VAULT")?
+            assert records.entries.len() == 1
+            assert path_state("$home/$VAULT/${records.entries[0].name}/payload.app", .Dir) is .Present
+            assert path_state("$home/Applications/Bruno.app", .Dir) is .Present
+            let single = review_batch(home, dev, "clean", ["local.warp"])
+            let deleted = execute_uninstall(home, dev, single, mode, Screen {})
+            assert !deleted.failed && deleted.apps == 1 && deleted.ids.is_empty()
+            assert path_state("$home/Applications/Warp.app", .Dir) is .Missing
+        }
+    }
+}
+
+priv layer RejectTrash: Tools {
+    fn idle(_key: str) -> bool { true }
+    fn authorize(_key: str, _path: str, staging: bool) -> str {
+        if staging { "" } else { "Second move refused" }
+    }
+    fn sealed(_key: str, _path: str) -> bool { true }
+    fn identity(_path: str) -> Option<AppIdentity> { .None }
+    fn admin_ready(_fresh: bool) -> str { "Not in tests." }
+    fn admin_move(_from: str, _to: str) -> bool { false }
+    fn delete_staged(_target: str) -> bool { assert false; false }
+    fn unload_service(_key: str, _path: str) -> Option<bool> { .None }
+    fn reload_service(_key: str, _path: str) -> bool { false }
+    fn unregister_bundle(_path: str) {}
+    fn register_bundle(_path: str) {}
+}
+
+test "a failed Trash transfer retains the new recovery ID and never falls back to deletion" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, MoveSys, TestTools(true), std.sys.Stdio.Capture, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("purge-uninstall-interrupted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = uninstall_fixture(tmp.path())?
+        let dev = std.sys.Fs.lstat(home)?.dev
+        std.sys.Fs.create_dir_mode("$home/.Trash", 0o700)?
+        let plan = review_batch(home, dev, "clean", ["local.zed"])
+        let result = provide { RejectTrash } { execute_uninstall(home, dev, plan, "trash", Screen {}) }
+        assert result.failed && result.apps == 0 && result.ids.len() == 1
+        assert result.rows[0].1.contains("Recovery") && result.rows[0].1.contains("Second move refused")
+        assert std.sys.Fs.list("$home/.Trash")?.is_empty()
+        assert path_state("$home/$VAULT/${result.ids[0]}/payload.app", .Dir) is .Present
+        assert undo_ids_direct(home, dev, result.ids, Screen {}).0 == 1
+        assert std.sys.Fs.read_text("$home/Applications/Zed.app/Contents/Info.plist")? == "Zed"
+    }
+}

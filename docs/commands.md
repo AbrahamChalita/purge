@@ -6,6 +6,7 @@ Back to [README](../README.md) · See also [Safety & recovery](safety.md).
 
 ## Contents
 
+- [Uninstall apps from the menu](#uninstall-apps-from-the-menu)
 - [Protect files and folders](#protect-files-and-folders)
 - [Stage a developer cache and undo a move](#stage-a-developer-cache-and-undo-a-move)
 - [Clean rebuildable project folders](#clean-rebuildable-project-folders)
@@ -19,6 +20,17 @@ Back to [README](../README.md) · See also [Safety & recovery](safety.md).
 - [Self-update](#self-update)
 - [Slim universal apps](#slim-universal-apps)
 - [Measure developer caches](#measure-developer-caches)
+
+## Uninstall apps from the menu
+
+1. Run `purge-mac`, press **`2`** for **Uninstall** and highlight an app. Use `/` to search and Enter to finish typing. **`i`** inspects the current app.
+2. Press **Enter** to review that app. For a batch, mark apps with **Space** first: Enter reviews **only the marks**, not an extra highlighted row. If a search hides marks, Enter reveals them before review. Press **`c`** to clear marks without losing the search. Switching tabs clears marks. `Leftovers` and `Services` have their own removal options.
+3. Check the app paths and any listed launch jobs. App data stays in place by default. **`d`** adds eligible extras to the review and shows their paths; press it again to exclude them. **Esc** cancels and returns to the list.
+4. Press **Enter** to **move to Trash** (`t` also works). That's the final decision. No separate command or Recovery step is needed. A running app may need permission to quit first; administrator-owned items require a password for each move.
+
+The result lists what moved and any failures. Press **`u`** to undo this uninstall, or use **`R`** from home later. Emptying Trash ends recovery and frees space. **`x`** is a separate, permanent option for user-owned items and requires another confirmation.
+
+The command-line workflows are different: [`remove APP`](safety.md#remove-a-verified-app) previews or stages an app, while [`uninstall APP`](safety.md#review-an-uninstall) guides a manual removal.
 
 ## Protect files and folders
 
