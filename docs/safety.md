@@ -55,6 +55,8 @@ How it works:
 
 ## Remove a verified app
 
+For direct removal, use [Uninstall in the menu](commands.md#uninstall-apps-from-the-menu): **`2` → highlight → Enter to review → Enter to move to Trash**. Only the reviewed items go to Trash. The **`remove` command below still stages** instead.
+
 ```sh
 ./purge-mac remove bruno           # Preview only
 ./purge-mac remove bruno --apply   # Verify again, then ask for confirmation
@@ -84,7 +86,11 @@ Publisher identity is derived from the reviewed bundle, never accepted from the 
 
 The bundle and every entry must belong to you, or all of them to `root` for an [administrator-owned app](#administrator-actions). They must be on the same volume, be free of group/world write bits and privileged mode bits, and contain no hard-linked files. Global moves require a standard `/Users/<login>` home and the root-owned, admin-group `/Applications` directory on the same volume without world write permission. Local moves use your own `~/Applications` directory. Full review also blocks another installed copy, a running app or helper, related/indexed jobs and incomplete checks. A particular release may fail these checks; prefer the vendor uninstaller when available.
 
-The bundle moves to `~/.purge-mac/ID/payload.app`; `trash` uses `~/.Trash/Purge-ID.app`. Do not launch either copy. Recovery verifies the private receipt, parent route, payload fingerprint and bundle identity before and after the move. Staging accepts only the derived original application path; recovery accepts only the private payload or Trash endpoint derived from the key and operation ID. Signature and layout are rechecked at the endpoint. In the interactive **Uninstall (`2`)** TUI, you can also unload and stage removable external launch jobs, inspect deep details with **`i`** (APFS reclaimable bytes, entitlement-verified exclusive App Group Containers, `.pkg` `lsbom` files, BTM entries), and press **`d`** on the review screen to include eligible safe caches/logs and exclusive `Group Containers` so a single **`u`** undo restores everything together. On CLI, generic removal moves only the bundle.
+Staging moves the bundle out of Applications to `~/.purge-mac/ID/payload.app`. **Menu Uninstall** automatically continues to `~/.Trash/Purge-ID.app` using only the new record IDs. It never finishes older staged work. Do not launch either copy. Recovery verifies the private receipt, parent route, payload fingerprint and bundle identity. Only the derived original, private payload and Trash paths qualify. Signature and layout are rechecked at the endpoint.
+
+In the app picker, **`i`** inspects APFS reclaimable bytes, exclusive App Group Containers, package receipts and background items. The review lists any eligible launch jobs that would be unloaded and removed. **`d`** opts into extra paths such as eligible caches, logs and exclusive Group Containers. Check the list: these can contain personal data. No extra paths discovered after confirmation are added.
+
+The batch stops at the first move failure. Earlier items may already be in Trash; a failed transfer may leave a payload in private recovery. Inspect the result and **`R`** (Recovery) before retrying. **`u`** attempts to restore only this uninstall's records in reverse order. Undo requires intact payloads and vacant original paths. Purge never empties Trash or falls back to permanent deletion.
 
 While a catalog app bundle is staged and no installed copy is detected, `clean cache.bruno` and `clean logs.bruno` can separately review the exact `~/Library/Caches/com.usebruno.app` and `~/Library/Logs/com.usebruno.app` directories. Substitute another catalog alias as needed. Only recognized URL cache files and flat `.log` / `.log.gz` layouts qualify. Each directory has its own confirmation and undo record. Restore these folders **before** restoring the app. An installed copy blocks operations on these folders. Profiles, settings, arbitrary Application Support files, credentials, shared locations and uncertain leftovers stay in place.
 
